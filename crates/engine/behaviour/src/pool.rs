@@ -26,8 +26,9 @@ pub const BUS_PARALLEL_THRESHOLD: usize = 4;
 pub const PART_PARALLEL_THRESHOLD: usize = 2;
 /// Environment variable overriding total RT thread count (`1` = deterministic serial).
 pub const RT_THREADS_ENV: &str = "KONTRA_RT_THREADS";
-/// Post-job spin iterations (~50–150 µs, zero `Instant::now()` on RT path) before parking.
-const WORKER_SPIN_ITERS: u32 = 4_000;
+/// Post-job spin iterations (~200 µs, zero `Instant::now()` on RT path) before parking,
+/// keeping workers hot across 64-sample spans within one audio block.
+const WORKER_SPIN_ITERS: u32 = 16_000;
 
 /// RAII guard enabling hardware FTZ+DAZ (x86_64 MXCSR `0x8040` / aarch64 FPCR `1<<24`).
 pub struct DenormalGuard {
@@ -433,7 +434,9 @@ impl RtPool {
             .0
             .num_tasks
             .store(num_tasks, Ordering::Relaxed);
-        shared.dispatch.0.running.store(true, Ordering::SeqCst);
+        // Relaxed is sound: `epoch.fetch_add(1, SeqCst)` publishes `running == true`
+        // (and all job metadata) with full release semantics before any worker wakes.
+        shared.dispatch.0.running.store(true, Ordering::Relaxed);
         shared.dispatch.0.epoch.fetch_add(1, Ordering::SeqCst);
 
         let guard = JoinGuard { shared };
@@ -457,9 +460,17 @@ impl RtPool {
             }
         }
         let _in_region = InRegionGuard(IN_WORKER.with(|flag| flag.replace(true)));
+        let mut local_done = 0u32;
         while let Some(task_idx) = claim_task(shared, num_tasks) {
             f(0, task_idx as usize);
-            shared.completion.0.done.fetch_add(1, Ordering::AcqRel);
+            local_done += 1;
+        }
+        if local_done != 0 {
+            shared
+                .completion
+                .0
+                .done
+                .fetch_add(local_done, Ordering::AcqRel);
         }
         drop(_in_region);
         while shared.completion.0.done.load(Ordering::Acquire) < num_tasks {
@@ -614,6 +625,7 @@ fn worker_loop(shared: &Shared, worker_index: usize) {
             #[expect(unsafe_code, reason = "reading published closure pointer while active")]
             let job = unsafe { *shared.dispatch.0.job.get() };
             if let Some(f) = job {
+                let mut local_done = 0u32;
                 while let Some(task_idx) = claim_task(shared, num_tasks) {
                     if let Err(payload) =
                         catch_unwind(AssertUnwindSafe(|| f(worker_slot, task_idx as usize)))
@@ -625,7 +637,14 @@ fn worker_loop(shared: &Shared, worker_index: usize) {
                             *shared.completion.0.panic_payload.get() = Some(payload);
                         }
                     }
-                    shared.completion.0.done.fetch_add(1, Ordering::AcqRel);
+                    local_done += 1;
+                }
+                if local_done != 0 {
+                    shared
+                        .completion
+                        .0
+                        .done
+                        .fetch_add(local_done, Ordering::AcqRel);
                 }
             }
         }
@@ -691,10 +710,18 @@ pub fn with_active_pool<R>(f: impl FnOnce(&RtPool) -> R) -> R {
 }
 
 /// Cache-line-isolated per-chunk voice scratch and stereo bus/chain/group/aux accumulation buffers.
+pub type BatchBufs = [[[f32; 2]; 64]; 8];
+pub type TargetAndBatch<'a> = (Option<&'a mut [[f32; 2]]>, &'a BatchBufs, &'a BatchBufs);
+pub type TargetAndScalar<'a> = (Option<&'a mut [[f32; 2]]>, Option<&'a [[f32; 2]]>);
+
 #[repr(align(128))]
 pub struct WorkerVoiceScratch {
     pub scratch: Scratch,
     pub fx_spare: Box<[[f32; 2]]>,
+    /// Reusable per-worker 8-voice SIMD batch buffers (eliminates 8 KB stack zeroing per batch).
+    pub batch_bufs: Box<[[[f32; 2]; 64]; 8]>,
+    pub batch_amp_bufs: Box<[[[f32; 2]; 64]; 8]>,
+    pub scalar_out: Box<[[f32; 2]]>,
     pub bus_mix: Box<[Box<[[f32; 2]]>]>,
     pub bus_dirty_len: Box<[usize]>,
     pub dirty_buses: Vec<usize>,
@@ -703,9 +730,33 @@ pub struct WorkerVoiceScratch {
     /// Sparse per-chunk targets `(kind, target_idx, dirty_len, private_bus_or_max)` for chains/groups.
     pub sparse_keys: Box<[(u8, usize, usize, usize)]>,
     pub sparse_bufs: Box<[Box<[[f32; 2]]>]>,
+    /// O(1) index tables from chain (`kind == 0`) or group (`kind == 2`) to `sparse_keys` slot (`u16::MAX` = absent).
+    pub chain_lut: Box<[u16]>,
+    pub group_lut: Box<[u16]>,
     pub sparse_len: usize,
     pub missing_frames: u64,
     pub graph_redirected: bool,
+}
+
+macro_rules! resolve_target {
+    ($self:expr, $kind:expr, $idx:expr, $private_bus:expr, $len:expr) => {
+        Self::resolve_target_mut(
+            &mut $self.bus_mix,
+            &mut $self.bus_dirty_len,
+            &mut $self.dirty_buses,
+            &mut $self.aux_mix,
+            &mut $self.aux_dirty,
+            &mut $self.sparse_keys,
+            &mut $self.sparse_bufs,
+            &mut $self.chain_lut,
+            &mut $self.group_lut,
+            &mut $self.sparse_len,
+            $kind,
+            $idx,
+            $private_bus,
+            $len,
+        )
+    };
 }
 
 impl WorkerVoiceScratch {
@@ -714,6 +765,9 @@ impl WorkerVoiceScratch {
         Self {
             scratch: Scratch::allocate(),
             fx_spare: vec![[0.0; 2]; max_span].into_boxed_slice(),
+            batch_bufs: Box::new([[[0.0; 2]; 64]; 8]),
+            batch_amp_bufs: Box::new([[[0.0; 2]; 64]; 8]),
+            scalar_out: vec![[0.0; 2]; max_span].into_boxed_slice(),
             bus_mix: (0..num_buses)
                 .map(|_| vec![[0.0; 2]; max_span].into_boxed_slice())
                 .collect::<Vec<_>>()
@@ -724,9 +778,23 @@ impl WorkerVoiceScratch {
             aux_dirty: [0; crate::script_state::AUX_CHANNELS],
             sparse_keys: Box::default(),
             sparse_bufs: Box::default(),
+            chain_lut: Box::default(),
+            group_lut: Box::default(),
             sparse_len: 0,
             missing_frames: 0,
             graph_redirected: false,
+        }
+    }
+
+    #[inline]
+    pub fn reset_sparse_lut(&mut self, kind: u8, idx: usize) {
+        let lut = if kind == 0 {
+            &mut self.chain_lut
+        } else {
+            &mut self.group_lut
+        };
+        if let Some(slot) = lut.get_mut(idx) {
+            *slot = u16::MAX;
         }
     }
 
@@ -742,6 +810,35 @@ impl WorkerVoiceScratch {
     }
 
     #[inline]
+    pub fn target_and_batch_mut(
+        &mut self,
+        kind: u8,
+        idx: usize,
+        private_bus: usize,
+        len: usize,
+    ) -> TargetAndBatch<'_> {
+        (
+            resolve_target!(self, kind, idx, private_bus, len),
+            &self.batch_bufs,
+            &self.batch_amp_bufs,
+        )
+    }
+
+    #[inline]
+    pub fn target_and_scalar_mut(
+        &mut self,
+        kind: u8,
+        idx: usize,
+        private_bus: usize,
+        len: usize,
+    ) -> TargetAndScalar<'_> {
+        (
+            resolve_target!(self, kind, idx, private_bus, len),
+            self.scalar_out.get(..len),
+        )
+    }
+
+    #[inline]
     pub fn scratch_and_target_mut(
         &mut self,
         kind: u8,
@@ -749,61 +846,110 @@ impl WorkerVoiceScratch {
         private_bus: usize,
         len: usize,
     ) -> (&mut Scratch, Option<&mut [[f32; 2]]>) {
-        let target = match kind {
+        (
+            &mut self.scratch,
+            resolve_target!(self, kind, idx, private_bus, len),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn resolve_target_mut<'a>(
+        bus_mix: &'a mut [Box<[[f32; 2]]>],
+        bus_dirty_len: &mut [usize],
+        dirty_buses: &mut Vec<usize>,
+        aux_mix: &'a mut [Box<[[f32; 2]]>; crate::script_state::AUX_CHANNELS],
+        aux_dirty: &mut [usize; crate::script_state::AUX_CHANNELS],
+        sparse_keys: &mut [(u8, usize, usize, usize)],
+        sparse_bufs: &'a mut [Box<[[f32; 2]]>],
+        chain_lut: &mut [u16],
+        group_lut: &mut [u16],
+        sparse_len: &mut usize,
+        kind: u8,
+        idx: usize,
+        private_bus: usize,
+        len: usize,
+    ) -> Option<&'a mut [[f32; 2]]> {
+        match kind {
             1 => {
-                if let Some(d) = self.bus_dirty_len.get_mut(idx) {
-                    if *d == 0 && self.dirty_buses.len() < self.dirty_buses.capacity() {
-                        self.dirty_buses.push(idx);
+                if let Some(d) = bus_dirty_len.get_mut(idx) {
+                    if *d == 0 && dirty_buses.len() < dirty_buses.capacity() {
+                        dirty_buses.push(idx);
                     }
                     *d = (*d).max(len);
                 }
-                self.bus_mix.get_mut(idx).and_then(|b| b.get_mut(..len))
+                bus_mix.get_mut(idx).and_then(|b| b.get_mut(..len))
             }
             3 => {
-                if let Some(d) = self.aux_dirty.get_mut(idx) {
+                if let Some(d) = aux_dirty.get_mut(idx) {
                     *d = (*d).max(len);
                 }
-                self.aux_mix.get_mut(idx).and_then(|b| b.get_mut(..len))
+                aux_mix.get_mut(idx).and_then(|b| b.get_mut(..len))
             }
             _ => {
-                let mut found = None;
-                for si in 0..self.sparse_len {
-                    if let Some((sk, sidx, sd, spb)) = self.sparse_keys.get_mut(si)
-                        && *sk == kind
-                        && *sidx == idx
-                    {
-                        *sd = (*sd).max(len);
-                        if private_bus != usize::MAX {
-                            *spb = private_bus;
+                let lut = if kind == 0 { chain_lut } else { group_lut };
+                let si = if let Some(lut_entry) = lut.get_mut(idx) {
+                    let cur = *lut_entry;
+                    if cur != u16::MAX {
+                        let si = usize::from(cur);
+                        if let Some((_, _, sd, spb)) = sparse_keys.get_mut(si) {
+                            *sd = (*sd).max(len);
+                            if private_bus != usize::MAX {
+                                *spb = private_bus;
+                            }
                         }
-                        found = Some(si);
-                        break;
-                    }
-                }
-                let si = match found {
-                    Some(si) => Some(si),
-                    None => {
-                        let si = self.sparse_len;
-                        if let Some(entry) = self.sparse_keys.get_mut(si) {
+                        Some(si)
+                    } else {
+                        let si = *sparse_len;
+                        if let Some(entry) = sparse_keys.get_mut(si) {
                             *entry = (kind, idx, len, private_bus);
-                            self.sparse_len = si + 1;
+                            *sparse_len = si + 1;
+                            if let Ok(si16) = u16::try_from(si)
+                                && si16 != u16::MAX
+                            {
+                                *lut_entry = si16;
+                            }
                             Some(si)
                         } else {
                             None
                         }
                     }
+                } else {
+                    let mut found = None;
+                    for si in 0..*sparse_len {
+                        if let Some((sk, sidx, sd, spb)) = sparse_keys.get_mut(si)
+                            && *sk == kind
+                            && *sidx == idx
+                        {
+                            *sd = (*sd).max(len);
+                            if private_bus != usize::MAX {
+                                *spb = private_bus;
+                            }
+                            found = Some(si);
+                            break;
+                        }
+                    }
+                    match found {
+                        Some(si) => Some(si),
+                        None => {
+                            let si = *sparse_len;
+                            if let Some(entry) = sparse_keys.get_mut(si) {
+                                *entry = (kind, idx, len, private_bus);
+                                *sparse_len = si + 1;
+                                Some(si)
+                            } else {
+                                None
+                            }
+                        }
+                    }
                 };
-                si.and_then(|i| self.sparse_bufs.get_mut(i).and_then(|b| b.get_mut(..len)))
+                si.and_then(|i| sparse_bufs.get_mut(i).and_then(|b| b.get_mut(..len)))
             }
-        };
-        (&mut self.scratch, target)
+        }
     }
 
+    #[cfg(test)]
     #[inline]
-    #[allow(
-        dead_code,
-        reason = "used by pool unit tests and deterministic bus reduction callers"
-    )]
     pub fn mix_into_bus(&mut self, bus: usize, src: &[[f32; 2]]) {
         let len = src.len();
         if len > 0
@@ -844,12 +990,26 @@ impl VoicePoolScratch {
         &mut self.slots
     }
 
-    #[allow(
-        dead_code,
-        reason = "convenience wrapper around ensure_targets for bus-only callers"
-    )]
-    pub fn ensure_buses(&mut self, num_buses: usize, max_span: usize) {
-        self.ensure_targets(num_buses, self.sparse_cap(), max_span);
+    pub fn ensure_sparse_luts(&mut self, chains_len: usize, groups_len: usize) {
+        let chains_ok = self
+            .slots
+            .first()
+            .is_some_and(|s| s.chain_lut.len() >= chains_len);
+        let groups_ok = self
+            .slots
+            .first()
+            .is_some_and(|s| s.group_lut.len() >= groups_len);
+        if chains_ok && groups_ok {
+            return;
+        }
+        for slot in &mut self.slots {
+            if !chains_ok {
+                slot.chain_lut = vec![u16::MAX; chains_len].into_boxed_slice();
+            }
+            if !groups_ok {
+                slot.group_lut = vec![u16::MAX; groups_len].into_boxed_slice();
+            }
+        }
     }
 
     pub fn ensure_targets(&mut self, num_buses: usize, sparse_cap: usize, max_span: usize) {
@@ -868,6 +1028,7 @@ impl VoicePoolScratch {
         for slot in &mut self.slots {
             if span_grew {
                 slot.fx_spare = vec![[0.0; 2]; span].into_boxed_slice();
+                slot.scalar_out = vec![[0.0; 2]; span].into_boxed_slice();
                 slot.aux_mix = std::array::from_fn(|_| vec![[0.0; 2]; span].into_boxed_slice());
                 slot.aux_dirty = [0; crate::script_state::AUX_CHANNELS];
             }
@@ -893,10 +1054,7 @@ impl VoicePoolScratch {
     }
 
     /// Reduces slots `0..active_slots` in strict ascending order `0, 1, 2, ...` into `dst_buses`.
-    #[allow(
-        dead_code,
-        reason = "used by pool unit tests for standalone bus reduction verification"
-    )]
+    #[cfg(test)]
     pub fn reduce_into_buses(
         &mut self,
         active_slots: usize,
@@ -982,12 +1140,21 @@ pub fn parallel_voice_slices_with_scratch<
         *slot = head;
         rem = tail;
     }
-    let mask = (1u64 << num_chunks) - 1;
     if let (Some(active_chunks), Some(active_scratch)) = (
         chunks.get_mut(..num_chunks),
         scratch.slots.get_mut(..num_chunks),
     ) {
-        pool.parallel_for_mask_mut_zip(active_chunks, active_scratch, mask, 2, |c, slice, ws| {
+        let (ptr_c, ptr_s) = (
+            DisjointSlicePtr::new(active_chunks),
+            DisjointSlicePtr::new(active_scratch),
+        );
+        pool.parallel_for(num_chunks, 2, |c| {
+            // SAFETY: Each `c in 0..num_chunks` runs once inside synchronous `parallel_for`.
+            #[expect(
+                unsafe_code,
+                reason = "disjoint mutable chunk + worker scratch inside fork-join"
+            )]
+            let (slice, ws) = unsafe { (ptr_c.get_mut_unchecked(c), ptr_s.get_mut_unchecked(c)) };
             f(c, slice, ws);
         });
     }
@@ -1020,10 +1187,7 @@ pub fn parallel_voice_chunks<F: Fn(usize, Range<usize>) + Sync>(
 }
 
 /// Like [`parallel_voice_chunks`], passing each chunk its exclusive `&mut WorkerVoiceScratch`.
-#[allow(
-    dead_code,
-    reason = "wired into filters.rs::render_span during integration"
-)]
+#[cfg(test)]
 pub fn parallel_voice_chunks_with_scratch<
     F: Fn(usize, Range<usize>, &mut WorkerVoiceScratch) + Sync,
 >(

@@ -134,6 +134,8 @@ pub struct Note {
     /// "From script" modulator values, `(index, value)`, ±1 000 000.
     // ponytail: four indices per note; a ring when a library sends more.
     pub mod_values: [Option<(u16, Ramp)>; 4],
+    /// Fast O(1) flag set once any per-note script modulator value is written.
+    pub has_mod_values: bool,
     /// The first script slot that sees the note: 0 for a host note, one past
     /// the slot that played it.
     pub first: u8,
@@ -200,6 +202,7 @@ impl Note {
             custom: [0; 16],
             zone_slot: -1,
             mod_values: [None; 4],
+            has_mod_values: false,
             first: 0,
             pass: 0,
             marks: 0,
@@ -233,6 +236,7 @@ impl Note {
         frames: u64,
         from: i32,
     ) {
+        self.has_mod_values = true;
         set_ramp(&mut self.mod_values, index, value, now, frames, from);
     }
 

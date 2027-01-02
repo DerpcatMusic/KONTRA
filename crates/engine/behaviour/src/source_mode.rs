@@ -576,6 +576,13 @@ fn apply_to_voice_ex(
     if cfg.mode.uses_custom_dsp() {
         voice.set_sample_interpolation(SampleInterpolation::Native);
         voice.set_source_hook(None);
+        let apply_spec = |voice: &mut Voice, spec: &SourceModeSpec| {
+            if live_update {
+                voice.update_source_mode(Some(spec));
+            } else {
+                voice.configure_source_mode(Some(spec));
+            }
+        };
         match cfg.mode {
             SourceMode::BeatMachine => {
                 let smooth_min_ms = cfg.smooth.clamp(0.0, 1.0) * 4.0;
@@ -605,19 +612,15 @@ fn apply_to_voice_ex(
                     voice.configure_beat_machine(&bm);
                 }
             }
-            SourceMode::Tm1 => {
-                let spec = SourceModeSpec::TimeMachine1(TimeMachine1Spec {
+            SourceMode::Tm1 => apply_spec(
+                voice,
+                &SourceModeSpec::TimeMachine1(TimeMachine1Spec {
                     speed: cfg.speed_scale,
                     grain_ms: 12.0 + cfg.grain_length.clamp(0.0, 1.0) * 80.0,
                     smooth: cfg.smooth.clamp(0.0, 1.0),
                     out_rate,
-                });
-                if live_update {
-                    voice.update_source_mode(Some(&spec));
-                } else {
-                    voice.configure_source_mode(Some(&spec));
-                }
-            }
+                }),
+            ),
             SourceMode::Tm2 => {
                 let grain_ms = match cfg.tm2_grain_ms {
                     Some(saved_ms) => {
@@ -631,77 +634,63 @@ fn apply_to_voice_ex(
                     }
                 };
                 let transient_copy = cfg.tm2_transient_copy.unwrap_or(cfg.transient_size > 0.01);
-                let spec = SourceModeSpec::TimeMachine2(TimeMachine2Spec {
-                    speed: cfg.speed_scale,
-                    grain_ms: grain_ms.clamp(4.0, 160.0),
-                    transient_copy,
-                    out_rate,
-                });
-                if live_update {
-                    voice.update_source_mode(Some(&spec));
-                } else {
-                    voice.configure_source_mode(Some(&spec));
-                }
+                apply_spec(
+                    voice,
+                    &SourceModeSpec::TimeMachine2(TimeMachine2Spec {
+                        speed: cfg.speed_scale,
+                        grain_ms: grain_ms.clamp(4.0, 160.0),
+                        transient_copy,
+                        out_rate,
+                    }),
+                );
             }
             SourceMode::TmPro => {
-                let spec = SourceModeSpec::TimeMachinePro(TimeMachineProSpec {
-                    speed: cfg.speed_scale,
-                    keep_formants: cfg.keep_formants,
-                    formant_shift: (cfg.formant_shift.clamp(0.0, 1.0) - 0.5) * 4.0,
-                    envelope_order: cfg.envelope_order.clamp(0.0, 1.0),
-                    out_rate,
-                });
-                if live_update {
-                    voice.update_source_mode(Some(&spec));
-                } else {
-                    voice.configure_source_mode(Some(&spec));
-                }
+                apply_spec(
+                    voice,
+                    &SourceModeSpec::TimeMachinePro(TimeMachineProSpec {
+                        speed: cfg.speed_scale,
+                        keep_formants: cfg.keep_formants,
+                        formant_shift: (cfg.formant_shift.clamp(0.0, 1.0) - 0.5) * 4.0,
+                        envelope_order: cfg.envelope_order.clamp(0.0, 1.0),
+                        out_rate,
+                    }),
+                );
                 if let Some(eng) = voice.source_mode_engine_mut() {
                     eng.set_tmpro_hq(cfg.tmpro_hq);
                 }
             }
-            SourceMode::ToneMachine => {
-                let spec = SourceModeSpec::ToneMachine(ToneMachineSpec {
+            SourceMode::ToneMachine => apply_spec(
+                voice,
+                &SourceModeSpec::ToneMachine(ToneMachineSpec {
                     speed: cfg.speed_scale,
                     formant: (cfg.formant.clamp(0.0, 1.0) - 0.5) * 4.0,
                     smooth: cfg.smooth.clamp(0.0, 1.0),
                     dc_filter: cfg.tone_dc_filter,
                     out_rate,
-                });
-                if live_update {
-                    voice.update_source_mode(Some(&spec));
-                } else {
-                    voice.configure_source_mode(Some(&spec));
-                }
-            }
-            SourceMode::S1200 => {
-                let spec = SourceModeSpec::Vintage(VintageDacSpec {
+                }),
+            ),
+            SourceMode::S1200 => apply_spec(
+                voice,
+                &SourceModeSpec::Vintage(VintageDacSpec {
                     model: VintageModel::S1200,
                     filter_mode: cfg.s1200_filter as u8,
                     out_rate,
-                });
-                if live_update {
-                    voice.update_source_mode(Some(&spec));
-                } else {
-                    voice.configure_source_mode(Some(&spec));
-                }
-            }
+                }),
+            ),
             SourceMode::Mp60 => {
                 let filter_mode = if cfg.s1200_filter == VintageFilter::None {
                     5
                 } else {
                     cfg.s1200_filter as u8
                 };
-                let spec = SourceModeSpec::Vintage(VintageDacSpec {
-                    model: VintageModel::Mp60,
-                    filter_mode,
-                    out_rate,
-                });
-                if live_update {
-                    voice.update_source_mode(Some(&spec));
-                } else {
-                    voice.configure_source_mode(Some(&spec));
-                }
+                apply_spec(
+                    voice,
+                    &SourceModeSpec::Vintage(VintageDacSpec {
+                        model: VintageModel::Mp60,
+                        filter_mode,
+                        out_rate,
+                    }),
+                );
             }
             SourceMode::Plain | SourceMode::Dfd | SourceMode::Wavetable => {}
         }
@@ -804,6 +793,16 @@ pub fn attach_group_mode_with_mods(
     base_reverse: bool,
     deltas: SourceModDeltas,
 ) {
+    if held.is_empty() && !deltas.has_grain_speed && !deltas.has_play_direction {
+        if voice.is_source_mode_active() {
+            voice.configure_source_mode(None);
+        }
+        if voice.source_hook().is_some() {
+            voice.set_source_hook(None);
+        }
+        voice.set_sample_interpolation(SampleInterpolation::Native);
+        return;
+    }
     let slice_frames = region_end.saturating_sub(region_start);
     let mut cfg = SourceConfig::for_slot(rate as f32, slice_frames, held, player);
     cfg.formant_shift = (cfg.formant_shift + deltas.formant_shift).clamp(0.0, 1.0);

@@ -48,6 +48,10 @@ pub struct Rack {
     /// Per slot, last `(EffectKind, tempo.to_bits())` passed to `Processor::set`
     /// so unchanged spans skip redundant coefficient/delay recomputation.
     last_wet: Box<[Option<(ir::EffectKind, u32)>]>,
+    /// Bitmasks for slots `0..64` tracking steady-state `(dry == 0.0, output == 1.0)`
+    /// wet processors eligible for zero-copy in-place processing directly on `io`.
+    wet_seen: u64,
+    wet_unit: u64,
     /// Bitmask of slots `0..64` targeted by at least one `EffectParam` mod route.
     effect_mod_mask: u64,
     /// True if any `EffectParam` mod route targets a slot index `>= 64`.
@@ -367,6 +371,8 @@ impl Rack {
             // instead of convolving silence for a whole response first.
             quiet: vec![usize::MAX; slots.len()].into(),
             last_wet: vec![None; slots.len()].into(),
+            wet_seen: 0,
+            wet_unit: 0,
             effect_mod_mask,
             has_high_effect_mods,
             send_live_mask,
@@ -492,6 +498,11 @@ impl Rack {
         dsp.set_phase_stagger(self.phase_stagger.wrapping_mul(3).wrapping_add(n));
         if let Some(cached) = self.last_wet.get_mut(n) {
             *cached = None;
+        }
+        if n < 64 {
+            let bit = 1u64 << n;
+            self.wet_seen &= !bit;
+            self.wet_unit &= !bit;
         }
         Ok((std::mem::replace(slot, effect), std::mem::replace(old, dsp)))
     }
@@ -731,38 +742,34 @@ impl Rack {
                 }
             }
         }
-        match l.wave {
-            ir::Wave::Sine => {
-                // Error <= (2*pi*hz*sub_dt)^2 / 8 < 1e-4 when hz*sub_dt <= 0.0045.
-                let max_sub_dt = 0.0045 / hz;
-                if dt <= max_sub_dt {
-                    len
-                } else {
-                    ((max_sub_dt / step).floor() as usize).clamp(1, len)
-                }
+        let stride_for = |max_sub_dt: f32| {
+            if dt <= max_sub_dt {
+                len
+            } else {
+                ((max_sub_dt / step).floor() as usize).clamp(1, len)
             }
+        };
+        let table_linear_stride = || {
+            if t.table.len() <= 2 || (c1 - c0) * (t.table.len() - 1) as f64 <= 1.0 {
+                len
+            } else {
+                1
+            }
+        };
+        match l.wave {
+            // Sine: error <= (2*pi*hz*sub_dt)^2 / 8 < 1e-4; SmoothRandom: |f''| <= 11.55,
+            // error <= 1.45*(hz*sub_dt)^2 < 3e-5 when hz*sub_dt <= 0.0045.
+            ir::Wave::Sine | ir::Wave::SmoothRandom => stride_for(0.0045 / hz),
             ir::Wave::Triangle => {
-                // Piecewise linear between corners at phase 0.25 and 0.75.
                 if (2.0 * c_lo + 0.5).floor() == (2.0 * c_hi + 0.5).floor() {
-                    if t.table.len() <= 2 {
-                        len
-                    } else {
-                        let bins = (c1 - c0) * (t.table.len() - 1) as f64;
-                        if bins <= 1.0 { len } else { 1 }
-                    }
+                    table_linear_stride()
                 } else {
                     1
                 }
             }
             ir::Wave::Saw | ir::Wave::Ramp => {
-                // Piecewise linear between integer cycle wraps.
                 if c_lo.floor() == c_hi.floor() {
-                    if t.table.len() <= 2 {
-                        len
-                    } else {
-                        let bins = (c1 - c0) * (t.table.len() - 1) as f64;
-                        if bins <= 1.0 { len } else { 1 }
-                    }
+                    table_linear_stride()
                 } else {
                     1
                 }
@@ -782,17 +789,6 @@ impl Rack {
                     1
                 }
             }
-            ir::Wave::SmoothRandom => {
-                // Quintic Perlin noise has |f''(c)| <= 11.55 globally (even across integer
-                // cycle boundaries where s'' = 0), so error <= 1.45 * (hz * sub_dt)^2 < 3e-5
-                // when hz * sub_dt <= 0.0045.
-                let max_sub_dt = 0.0045 / hz;
-                if dt <= max_sub_dt {
-                    len
-                } else {
-                    ((max_sub_dt / step).floor() as usize).clamp(1, len)
-                }
-            }
             ir::Wave::Chaos { .. } => len,
             ir::Wave::Multi { .. } => 1,
             ir::Wave::Curve(ref curve) => {
@@ -806,26 +802,17 @@ impl Rack {
                 if knots.len() < 2 {
                     return len;
                 }
-                let p0 = c_lo.rem_euclid(1.0) as f32;
-                let p1 = c_hi.rem_euclid(1.0) as f32;
+                let (p0, p1) = (c_lo.rem_euclid(1.0) as f32, c_hi.rem_euclid(1.0) as f32);
                 if p0 > p1 || (p0 < first.x && p1 >= first.x) || (p0 <= last.x && p1 > last.x) {
                     return 1;
                 }
                 let seg0 = curve.segment_at(p0);
-                let seg1 = curve.segment_at(p1);
-                if seg0 != seg1 {
+                if seg0 != curve.segment_at(p1) {
                     return 1;
                 }
                 match knots.get(seg0).map(|k| k.mode) {
                     Some(ir::MsegMode::Hold | ir::MsegMode::Step) => len,
-                    Some(ir::MsegMode::Linear) => {
-                        if t.table.len() <= 2 {
-                            len
-                        } else {
-                            let bins = (c1 - c0) * (t.table.len() - 1) as f64;
-                            if bins <= 1.0 { len } else { 1 }
-                        }
-                    }
+                    Some(ir::MsegMode::Linear) => table_linear_stride(),
                     Some(ir::MsegMode::Smooth | ir::MsegMode::SCurve) | None => 1,
                 }
             }
@@ -1079,28 +1066,26 @@ impl Rack {
         }
     }
 
-    /// Safe tail-sleep countdown (0.5 s) for infinite-tail processors (`memory() == None`)
-    /// after both input and internal state/output stay below -140 dBFS.
-    #[inline]
-    fn tail_sleep_frames(&self) -> usize {
-        (self.rate as usize / 2).max(1)
-    }
-
     /// Silence frames required before a wet processor may sleep, honoring
     /// explicit processor memory or safe reverb predelay + tail margin.
     #[inline]
-    fn slot_sleep_frames(&self, kind: &ir::EffectKind, memory: Option<usize>) -> usize {
+    fn slot_sleep_frames_at(rate: u32, kind: &ir::EffectKind, memory: Option<usize>) -> usize {
         if let Some(m) = memory {
             return m;
         }
-        let tail = self.tail_sleep_frames();
+        let tail = (rate as usize / 2).max(1);
         match kind {
             ir::EffectKind::Reverb(r) if r.predelay_ms > 0.0 => {
-                let pre = ((r.predelay_ms / 1000.0) * self.rate as f32).ceil() as usize;
+                let pre = ((r.predelay_ms / 1000.0) * rate as f32).ceil() as usize;
                 tail.max(pre.saturating_add(4096))
             }
             _ => tail,
         }
+    }
+
+    #[inline]
+    fn slot_sleep_frames(&self, kind: &ir::EffectKind, memory: Option<usize>) -> usize {
+        Self::slot_sleep_frames_at(self.rate, kind, memory)
     }
 
     /// Returns `true` when every active (non-bypassed) slot is currently silent
@@ -1169,6 +1154,183 @@ impl Rack {
         }
     }
 
+    #[inline]
+    fn slot_is_dynamics(&self, n: usize) -> bool {
+        self.slots.get(n).and_then(Option::as_ref).is_some_and(|e| {
+            matches!(
+                e.kind,
+                ir::EffectKind::Compressor(_)
+                    | ir::EffectKind::Gate(_)
+                    | ir::EffectKind::MultibandComp(_)
+                    | ir::EffectKind::Transient(_)
+            )
+        })
+    }
+
+    #[inline]
+    fn bus_sidechain_key<'a>(
+        slots: &[Option<ir::Effect>],
+        earlier_buses: &'a [crate::bus::BusState],
+        n: usize,
+        len: usize,
+    ) -> Option<(u16, &'a [[f32; 2]])> {
+        let e = slots.get(n).and_then(Option::as_ref)?;
+        let bus = match &e.kind {
+            ir::EffectKind::Compressor(c) => c.sidechain_bus?,
+            ir::EffectKind::Gate(g) => g.sidechain_bus?,
+            ir::EffectKind::MultibandComp(m) => m.sidechain_bus?,
+            ir::EffectKind::Transient(t) => t.sidechain_bus?,
+            _ => return None,
+        };
+        earlier_buses
+            .get(usize::from(bus))?
+            .mix
+            .get(..len)
+            .map(|m| (bus, m))
+    }
+
+    #[cold]
+    #[allow(clippy::too_many_arguments)]
+    fn process_slot_scaled_sc(
+        &mut self,
+        n: usize,
+        io: &mut [[f32; 2]],
+        src: Option<&[[f32; 2]]>,
+        scale: f32,
+        taps: &mut [Box<[[f32; 2]]>],
+        tempo: f32,
+        io_silent: bool,
+        io_exact: bool,
+        has_next: bool,
+    ) -> (bool, bool) {
+        let mut sc_buf = [[0.0f32; 2]; MAX_SPAN as usize];
+        let sc_src = src.unwrap_or(io);
+        let sc_len = sc_src.len().min(sc_buf.len());
+        for (dst, &[l, r]) in sc_buf.iter_mut().take(sc_len).zip(sc_src.iter()) {
+            *dst = [l * scale, r * scale];
+        }
+        self.process_slot(
+            n,
+            io,
+            sc_buf.get(..sc_len),
+            taps,
+            tempo,
+            io_silent,
+            io_exact,
+            has_next,
+        )
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn run_slot_with_bus_sc(
+        &mut self,
+        n: usize,
+        io: &mut [[f32; 2]],
+        earlier_buses: &[crate::bus::BusState],
+        pgm_scale: f32,
+        pgm_scaled: bool,
+        taps: &mut [Box<[[f32; 2]]>],
+        tempo: f32,
+        io_silent: bool,
+        io_exact: bool,
+        has_next: bool,
+    ) -> (bool, bool) {
+        if let Some((bus, key)) = Self::bus_sidechain_key(&self.slots, earlier_buses, n, io.len()) {
+            let g = self.sidechain_scale(u8::try_from(bus).ok());
+            if (g - 1.0).abs() > 1e-6 {
+                return self.process_slot_scaled_sc(
+                    n,
+                    io,
+                    Some(key),
+                    g,
+                    taps,
+                    tempo,
+                    io_silent,
+                    io_exact,
+                    has_next,
+                );
+            }
+            return self.process_slot(n, io, Some(key), taps, tempo, io_silent, io_exact, has_next);
+        }
+        if pgm_scaled && self.slot_is_dynamics(n) {
+            return self.process_slot_scaled_sc(
+                n, io, None, pgm_scale, taps, tempo, io_silent, io_exact, has_next,
+            );
+        }
+        self.process_slot(n, io, None, taps, tempo, io_silent, io_exact, has_next)
+    }
+
+    /// Fast-path accessor for a single-slot, unmodulated `Dsp::Bells` (`Eq`/`EqPass`)
+    /// rack. Retunes in place (skipping unchanged bands) and returns `(eq, levels, matrix)`
+    /// so callers can execute 8/4-wide SIMD EQ batches directly on stereo buffers.
+    #[inline]
+    pub fn single_bells_fast(
+        &mut self,
+    ) -> Option<(&mut filters::VoiceEq, &mut Levels, [[f32; 2]; 2])> {
+        if self.slots.len() > 64 {
+            return None;
+        }
+        let mask = self.active_mask_low();
+        if mask.count_ones() != 1 {
+            return None;
+        }
+        let n = mask.trailing_zeros() as usize;
+        if self.slot_has_mod(n) {
+            return None;
+        }
+        let e = self.slots.get(n)?.as_ref()?;
+        let rate = self.rate;
+        let mat = effects::matrix(e);
+        let dsp = self.dsp.get_mut(n)?;
+        let levels = self.levels.get_mut(n)?;
+        match (dsp, &e.kind) {
+            (Dsp::Bells(eq), ir::EffectKind::Eq(bells)) => {
+                eq.retune(*bells, rate);
+                Some((eq, levels, mat))
+            }
+            (
+                Dsp::Bells(eq),
+                ir::EffectKind::EqPass {
+                    bands,
+                    hp_hz,
+                    lp_hz,
+                },
+            ) => {
+                eq.retune_pass(*bands, *hp_hz, *lp_hz, rate);
+                Some((eq, levels, mat))
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn for_each_active_slot(
+        &mut self,
+        low: bool,
+        mut mask: u64,
+        mut run: impl FnMut(&mut Self, usize, bool),
+    ) {
+        if low {
+            while mask != 0 {
+                let n = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                run(self, n, mask != 0);
+            }
+        } else {
+            for n in 0..self.slots.len() {
+                if self
+                    .slots
+                    .get(n)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|e| !e.bypass)
+                {
+                    run(self, n, true);
+                }
+            }
+        }
+    }
+
     /// Processes `io` with per-slot external sidechain keys resolved against `earlier_buses`.
     pub(crate) fn process_with_sidechain_buses(
         &mut self,
@@ -1181,126 +1343,43 @@ impl Rack {
             return;
         }
         let len = io.len();
-        let bus_key = |slots: &[Option<ir::Effect>], n: usize| -> Option<(u16, &[[f32; 2]])> {
-            let e = slots.get(n).and_then(Option::as_ref)?;
-            let bus = match &e.kind {
-                ir::EffectKind::Compressor(c) => c.sidechain_bus?,
-                ir::EffectKind::Gate(g) => g.sidechain_bus?,
-                ir::EffectKind::MultibandComp(m) => m.sidechain_bus?,
-                ir::EffectKind::Transient(t) => t.sidechain_bus?,
-                _ => return None,
-            };
-            earlier_buses
-                .get(usize::from(bus))?
-                .mix
-                .get(..len)
-                .map(|m| (bus, m))
-        };
-        let is_dynamics = |slots: &[Option<ir::Effect>], n: usize| -> bool {
-            slots.get(n).and_then(Option::as_ref).is_some_and(|e| {
-                matches!(
-                    e.kind,
-                    ir::EffectKind::Compressor(_)
-                        | ir::EffectKind::Gate(_)
-                        | ir::EffectKind::MultibandComp(_)
-                        | ir::EffectKind::Transient(_)
-                )
-            })
-        };
-        let mut sc_buf = [[0.0f32; 2]; MAX_SPAN as usize];
-        let pgm_scale = self.sidechain_scale(None);
-        if self.slots.len() <= 64 {
-            let mut mask = self.active_mask_low();
-            if mask == 0 {
+        let low = self.slots.len() <= 64;
+        let mask = if low { self.active_mask_low() } else { 0 };
+        if low && mask == 0 {
+            return;
+        }
+        let (pgm_scale, mut io_silent, mut io_exact) =
+            (self.sidechain_scale(None), is_silent(io), true);
+        let pgm_scaled = (pgm_scale - 1.0).abs() > 1e-6;
+        if io_silent && self.is_asleep() {
+            let mut sc_active = false;
+            self.for_each_active_slot(low, mask, |this, n, _| {
+                if !sc_active
+                    && Self::bus_sidechain_key(&this.slots, earlier_buses, n, len)
+                        .is_some_and(|(_, k)| !is_silent(k))
+                {
+                    sc_active = true;
+                }
+            });
+            if !sc_active {
+                self.tick_asleep(len);
                 return;
             }
-            let mut io_silent = is_silent(io);
-            if io_silent && self.is_asleep() {
-                let mut m = mask;
-                let mut sc_active = false;
-                while m != 0 {
-                    let n = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    if bus_key(&self.slots, n).is_some_and(|(_, k)| !is_silent(k)) {
-                        sc_active = true;
-                        break;
-                    }
-                }
-                if !sc_active {
-                    self.tick_asleep(len);
-                    return;
-                }
-            }
-            while mask != 0 {
-                let n = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                let sc_len = len.min(sc_buf.len());
-                let sc: Option<&[[f32; 2]]> = if let Some((bus, key)) = bus_key(&self.slots, n) {
-                    let g = self.sidechain_scale(u8::try_from(bus).ok());
-                    if (g - 1.0).abs() > 1e-6 {
-                        for (dst, &[l, r]) in sc_buf.iter_mut().take(sc_len).zip(key.iter()) {
-                            *dst = [l * g, r * g];
-                        }
-                        sc_buf.get(..sc_len)
-                    } else {
-                        Some(key)
-                    }
-                } else if (pgm_scale - 1.0).abs() > 1e-6 && is_dynamics(&self.slots, n) {
-                    for (dst, &[l, r]) in sc_buf.iter_mut().take(sc_len).zip(io.iter()) {
-                        *dst = [l * pgm_scale, r * pgm_scale];
-                    }
-                    sc_buf.get(..sc_len)
-                } else {
-                    None
-                };
-                io_silent = self.process_slot(n, io, sc, taps, tempo, io_silent);
-            }
-        } else {
-            let mut io_silent = is_silent(io);
-            if io_silent && self.is_asleep() {
-                let sc_active = (0..self.slots.len()).any(|n| {
-                    self.slots
-                        .get(n)
-                        .and_then(Option::as_ref)
-                        .is_some_and(|e| !e.bypass)
-                        && bus_key(&self.slots, n).is_some_and(|(_, k)| !is_silent(k))
-                });
-                if !sc_active {
-                    self.tick_asleep(len);
-                    return;
-                }
-            }
-            for n in 0..self.slots.len() {
-                if self
-                    .slots
-                    .get(n)
-                    .and_then(Option::as_ref)
-                    .is_some_and(|e| !e.bypass)
-                {
-                    let sc_len = len.min(sc_buf.len());
-                    let sc: Option<&[[f32; 2]]> = if let Some((bus, key)) = bus_key(&self.slots, n)
-                    {
-                        let g = self.sidechain_scale(u8::try_from(bus).ok());
-                        if (g - 1.0).abs() > 1e-6 {
-                            for (dst, &[l, r]) in sc_buf.iter_mut().take(sc_len).zip(key.iter()) {
-                                *dst = [l * g, r * g];
-                            }
-                            sc_buf.get(..sc_len)
-                        } else {
-                            Some(key)
-                        }
-                    } else if (pgm_scale - 1.0).abs() > 1e-6 && is_dynamics(&self.slots, n) {
-                        for (dst, &[l, r]) in sc_buf.iter_mut().take(sc_len).zip(io.iter()) {
-                            *dst = [l * pgm_scale, r * pgm_scale];
-                        }
-                        sc_buf.get(..sc_len)
-                    } else {
-                        None
-                    };
-                    io_silent = self.process_slot(n, io, sc, taps, tempo, io_silent);
-                }
-            }
         }
+        self.for_each_active_slot(low, mask, |this, n, has_next| {
+            (io_silent, io_exact) = this.run_slot_with_bus_sc(
+                n,
+                io,
+                earlier_buses,
+                pgm_scale,
+                pgm_scaled,
+                taps,
+                tempo,
+                io_silent,
+                io_exact,
+                has_next,
+            );
+        });
     }
 
     /// Processes `io` with an optional external sidechain detector signal `sidechain`.
@@ -1314,75 +1393,31 @@ impl Rack {
         if io.is_empty() || self.slots.is_empty() {
             return;
         }
-        let pgm_scale = self.sidechain_scale(None);
-        let scale_active = (pgm_scale - 1.0).abs() > 1e-6;
-        let mut sc_buf = [[0.0f32; 2]; MAX_SPAN as usize];
-        let is_dynamics = |slots: &[Option<ir::Effect>], n: usize| -> bool {
-            slots.get(n).and_then(Option::as_ref).is_some_and(|e| {
-                matches!(
-                    e.kind,
-                    ir::EffectKind::Compressor(_)
-                        | ir::EffectKind::Gate(_)
-                        | ir::EffectKind::MultibandComp(_)
-                        | ir::EffectKind::Transient(_)
-                )
-            })
-        };
-        if self.slots.len() <= 64 {
-            let mut mask = self.active_mask_low();
-            if mask == 0 {
-                return;
-            }
-            let mut io_silent = is_silent(io);
-            if io_silent && sidechain.is_none_or(is_silent) && self.is_asleep() {
-                self.tick_asleep(io.len());
-                return;
-            }
-            while mask != 0 {
-                let n = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                let sc: Option<&[[f32; 2]]> = if scale_active && is_dynamics(&self.slots, n) {
-                    let src = sidechain.unwrap_or(&*io);
-                    let sc_len = src.len().min(sc_buf.len());
-                    for (dst, &[l, r]) in sc_buf.iter_mut().take(sc_len).zip(src.iter()) {
-                        *dst = [l * pgm_scale, r * pgm_scale];
-                    }
-                    sc_buf.get(..sc_len)
-                } else {
-                    sidechain
-                };
-                io_silent = self.process_slot(n, io, sc, taps, tempo, io_silent);
-            }
-        } else {
-            let mut io_silent = is_silent(io);
-            if io_silent && sidechain.is_none_or(is_silent) && self.is_asleep() {
-                self.tick_asleep(io.len());
-                return;
-            }
-            for n in 0..self.slots.len() {
-                if self
-                    .slots
-                    .get(n)
-                    .and_then(Option::as_ref)
-                    .is_some_and(|e| !e.bypass)
-                {
-                    let sc: Option<&[[f32; 2]]> = if scale_active && is_dynamics(&self.slots, n) {
-                        let src = sidechain.unwrap_or(&*io);
-                        let sc_len = src.len().min(sc_buf.len());
-                        for (dst, &[l, r]) in sc_buf.iter_mut().take(sc_len).zip(src.iter()) {
-                            *dst = [l * pgm_scale, r * pgm_scale];
-                        }
-                        sc_buf.get(..sc_len)
-                    } else {
-                        sidechain
-                    };
-                    io_silent = self.process_slot(n, io, sc, taps, tempo, io_silent);
-                }
-            }
+        let low = self.slots.len() <= 64;
+        let mask = if low { self.active_mask_low() } else { 0 };
+        if low && mask == 0 {
+            return;
         }
+        let (pgm_scale, mut io_silent, mut io_exact) =
+            (self.sidechain_scale(None), is_silent(io), true);
+        let scale_active = (pgm_scale - 1.0).abs() > 1e-6;
+        if io_silent && sidechain.is_none_or(is_silent) && self.is_asleep() {
+            self.tick_asleep(io.len());
+            return;
+        }
+        self.for_each_active_slot(low, mask, |this, n, has_next| {
+            (io_silent, io_exact) = if scale_active && this.slot_is_dynamics(n) {
+                this.process_slot_scaled_sc(
+                    n, io, sidechain, pgm_scale, taps, tempo, io_silent, io_exact, has_next,
+                )
+            } else {
+                this.process_slot(n, io, sidechain, taps, tempo, io_silent, io_exact, has_next)
+            };
+        });
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn process_slot(
         &mut self,
         n: usize,
@@ -1391,9 +1426,11 @@ impl Rack {
         taps: &mut [Box<[[f32; 2]]>],
         tempo: f32,
         mut io_silent: bool,
-    ) -> bool {
+        io_exact: bool,
+        has_next: bool,
+    ) -> (bool, bool) {
         let Some(base) = self.slots.get(n).and_then(Option::as_ref) else {
-            return io_silent;
+            return (io_silent, io_exact);
         };
         let mut modulated = None;
         if self.slot_has_mod(n) {
@@ -1409,56 +1446,55 @@ impl Rack {
             }
         }
         let e = modulated.as_ref().unwrap_or(base);
-        let sleep_tail = self.slot_sleep_frames(&e.kind, None);
+        let rate = self.rate;
         let (Some(dsp), Some(levels), Some(quiet)) = (
             self.dsp.get_mut(n),
             self.levels.get_mut(n),
             self.quiet.get_mut(n),
         ) else {
-            return io_silent;
+            return (io_silent, io_exact);
         };
+        let mut out_exact = io_exact;
+        let mut ran_linear = false;
         match (dsp, &e.kind) {
             (Dsp::Eq(f), kind) => {
                 if io_silent && f.iter().all(filters::Stage::is_silent) {
                     levels.idle_matrix(effects::matrix(e), io.len());
-                    return true;
+                    return (true, true);
                 }
                 if let Some(cached) = self.last_wet.get_mut(n) {
-                    let unchanged = cached
-                        .as_ref()
-                        .is_some_and(|(prev_kind, _)| prev_kind == kind);
-                    if !unchanged {
+                    if !cached.as_ref().is_some_and(|(prev, _)| prev == kind) {
                         for stage in f.iter_mut() {
-                            filters::retune(stage, kind, self.rate);
+                            filters::retune(stage, kind, rate);
                         }
                         *cached = Some((kind.clone(), 0));
                     }
                 } else {
                     for stage in f.iter_mut() {
-                        filters::retune(stage, kind, self.rate);
+                        filters::retune(stage, kind, rate);
                     }
                 }
                 filters::run(f, io);
-                io_silent = is_silent(io);
+                ran_linear = true;
             }
             (Dsp::Filter(svf), ir::EffectKind::Filter(f)) => {
                 if io_silent && svf.is_silent() {
                     levels.idle_matrix(effects::matrix(e), io.len());
-                    return true;
+                    return (true, true);
                 }
-                svf.retune(filters::shape(f), self.rate);
+                svf.retune(filters::shape(f), rate);
                 svf.process(io);
-                io_silent = is_silent(io);
+                ran_linear = true;
             }
             // ponytail: retuned once a span; per-sample if a sweep zippers.
             (Dsp::Bells(eq), ir::EffectKind::Eq(bells)) => {
                 if io_silent && eq.is_silent() {
                     levels.idle_matrix(effects::matrix(e), io.len());
-                    return true;
+                    return (true, true);
                 }
-                eq.retune(*bells, self.rate);
+                eq.retune(*bells, rate);
                 eq.process(io);
-                io_silent = is_silent(io);
+                ran_linear = true;
             }
             (
                 Dsp::Bells(eq),
@@ -1470,11 +1506,11 @@ impl Rack {
             ) => {
                 if io_silent && eq.is_silent() {
                     levels.idle_matrix(effects::matrix(e), io.len());
-                    return true;
+                    return (true, true);
                 }
-                eq.retune_pass(*bands, *hp_hz, *lp_hz, self.rate);
+                eq.retune_pass(*bands, *hp_hz, *lp_hz, rate);
                 eq.process(io);
-                io_silent = is_silent(io);
+                ran_linear = true;
             }
             // The wet path from the input, then the dry level, then the wet at the output gain.
             (Dsp::Wet(processor, wet), kind) => {
@@ -1494,13 +1530,27 @@ impl Rack {
                 }
                 let max_chunk = wet.len();
                 if max_chunk == 0 {
-                    return io_silent;
+                    return (io_silent, io_exact);
                 }
-                let sleep_after = processor.memory().unwrap_or(sleep_tail);
+                let sleep_after = Self::slot_sleep_frames_at(rate, kind, processor.memory());
+                let bit = if n < 64 { 1u64 << n } else { 0 };
+                let unit_levels = e.dry == 0.0 && e.output == 1.0;
+                let can_in_place = bit != 0
+                    && unit_levels
+                    && ((self.wet_unit & bit) != 0 || (self.wet_seen & bit) == 0);
+                if bit != 0 {
+                    self.wet_seen |= bit;
+                    if can_in_place {
+                        self.wet_unit |= bit;
+                    } else {
+                        self.wet_unit &= !bit;
+                    }
+                }
                 let mut all_out_silent = true;
                 let mut offset = 0;
                 while offset < io.len() {
                     let end = (offset + max_chunk).min(io.len());
+                    let whole_span = offset == 0 && end == io.len();
                     let (Some(io_chunk), Some(wet_chunk)) =
                         (io.get_mut(offset..end), wet.get_mut(..end - offset))
                     else {
@@ -1511,7 +1561,13 @@ impl Rack {
                     // silence stored for longer than it remembers: its state is
                     // silent, so its clocks move on alone.
                     let deaf = processor.deaf();
-                    let chunk_silent = io_silent || is_silent(io_chunk);
+                    let chunk_silent = if io_silent {
+                        true
+                    } else if whole_span && io_exact {
+                        false
+                    } else {
+                        is_silent(io_chunk)
+                    };
                     let key_silent = key_chunk.is_none_or(is_silent);
                     let still = deaf || (chunk_silent && key_silent);
                     if still && *quiet >= sleep_after {
@@ -1529,30 +1585,45 @@ impl Rack {
                         offset = end;
                         continue;
                     }
-                    wet_chunk.copy_from_slice(io_chunk);
-                    if let Some(key) = key_chunk {
-                        processor.process_sidechain(wet_chunk, key);
+                    let wet_silent = if can_in_place && !deaf {
+                        levels.idle(0.0, 1.0, io_chunk.len());
+                        if let Some(key) = key_chunk {
+                            processor.process_sidechain(io_chunk, key);
+                        } else {
+                            processor.process(io_chunk);
+                        }
+                        let ws = is_silent(io_chunk);
+                        if !ws {
+                            all_out_silent = false;
+                        }
+                        ws
                     } else {
-                        processor.process(wet_chunk);
-                    }
+                        wet_chunk.copy_from_slice(io_chunk);
+                        if let Some(key) = key_chunk {
+                            processor.process_sidechain(wet_chunk, key);
+                        } else {
+                            processor.process(wet_chunk);
+                        }
+                        let ws = is_silent(wet_chunk);
+                        if !(chunk_silent && ws) {
+                            levels.mix(io_chunk, wet_chunk, e.dry, e.output);
+                            all_out_silent = false;
+                        } else {
+                            levels.idle(e.dry, e.output, io_chunk.len());
+                        }
+                        ws
+                    };
                     // Its state, not only what it let out: a closed filter or
                     // a zero output may hide a tail still ringing inside.
                     let settled = processor.written() < SILENT;
-                    let wet_silent = is_silent(wet_chunk);
                     *quiet = if still && settled && wet_silent {
                         quiet.saturating_add(io_chunk.len())
                     } else {
                         0
                     };
-                    if !(chunk_silent && wet_silent) {
-                        levels.mix(io_chunk, wet_chunk, e.dry, e.output);
-                        all_out_silent = false;
-                    } else {
-                        levels.idle(e.dry, e.output, io_chunk.len());
-                    }
                     offset = end;
                 }
-                return all_out_silent;
+                return (all_out_silent, all_out_silent);
             }
             (_, ir::EffectKind::Sends(send_levels)) if !io_silent => {
                 for (tap, &level) in taps.iter_mut().zip(send_levels) {
@@ -1564,12 +1635,19 @@ impl Rack {
             }
             _ => {}
         }
+        if ran_linear {
+            (io_silent, out_exact) = if has_next {
+                (is_silent(io), true)
+            } else {
+                (false, false)
+            };
+        }
         if io_silent {
             levels.idle_matrix(effects::matrix(e), io.len());
         } else {
             levels.matrix(io, effects::matrix(e));
         }
-        io_silent
+        (io_silent, out_exact)
     }
 
     /// Whether any slot is active (a send slot with nothing in it returns nothing).
@@ -1587,6 +1665,11 @@ impl Rack {
 /// stays under -120 dB after a slot's output gain.
 const SILENT: f32 = 1e-7;
 const SILENT_BITS: u32 = SILENT.to_bits();
+
+#[inline]
+pub fn is_silent_stereo(io: &[[f32; 2]]) -> bool {
+    is_silent(io)
+}
 
 #[inline]
 fn is_silent(io: &[[f32; 2]]) -> bool {

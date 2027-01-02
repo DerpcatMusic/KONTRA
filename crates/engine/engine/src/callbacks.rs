@@ -118,9 +118,7 @@ impl Engine {
 
     /// Runs slot `slot`'s callback at `entry` now.
     pub(crate) fn run_callback(&mut self, slot: u8, entry: u32, running: Running) -> Running {
-        self.run_with_opts_bridge(slot, running, false, None, |vm, context| {
-            vm.start(entry, context)
-        })
+        self.run_with_opts_bridge(slot, running, false, None, |vm, ctx| vm.start(entry, ctx))
     }
 
     /// Runs slot `slot`'s callback at `entry` now with an optional rack [`MultiBridge`].
@@ -131,36 +129,11 @@ impl Engine {
         running: Running,
         bridge: Option<&mut (dyn MultiBridge + 'b)>,
     ) -> Running {
-        self.run_with_opts_bridge(slot, running, false, bridge, |vm, context| {
-            vm.start(entry, context)
-        })
+        self.run_with_opts_bridge(slot, running, false, bridge, |vm, ctx| vm.start(entry, ctx))
     }
 
-    /// Runs slot `slot`'s callback at `entry`, deferring voice refresh flushing
-    /// to the caller's batch boundary.
     fn run_callback_deferred(&mut self, slot: u8, entry: u32, running: Running) -> Running {
-        self.run_with_opts_bridge(slot, running, true, None, |vm, context| {
-            vm.start(entry, context)
-        })
-    }
-
-    fn run_with(
-        &mut self,
-        slot: u8,
-        running: Running,
-        start: impl FnOnce(&mut Vm, u64) -> Option<kontra_vm::CoId>,
-    ) -> Running {
-        self.run_with_opts_bridge(slot, running, false, None, start)
-    }
-
-    fn run_with_opts(
-        &mut self,
-        slot: u8,
-        running: Running,
-        defer_flush: bool,
-        start: impl FnOnce(&mut Vm, u64) -> Option<kontra_vm::CoId>,
-    ) -> Running {
-        self.run_with_opts_bridge(slot, running, defer_flush, None, start)
+        self.run_with_opts_bridge(slot, running, true, None, |vm, ctx| vm.start(entry, ctx))
     }
 
     fn run_with_opts_bridge<'b>(
@@ -324,8 +297,8 @@ impl Engine {
         }
         for &(slot, id, scale, add) in &moved {
             let running = Running::new(CallbackContext::UiControl { id });
-            self.run_with_opts(slot, running, true, |vm, context| {
-                vm.control_mod(id, scale, add, context)
+            self.run_with_opts_bridge(slot, running, true, None, |vm, ctx| {
+                vm.control_mod(id, scale, add, ctx)
             });
         }
         if !moved.is_empty() && self.running.context.is_none() {
@@ -356,7 +329,9 @@ impl Engine {
                 return;
             }
             let running = Running::new(CallbackContext::UiControl { id });
-            self.run_with(slot, running, |vm, context| vm.control(id, val, context));
+            self.run_with_opts_bridge(slot, running, false, None, |vm, ctx| {
+                vm.control(id, val, ctx)
+            });
             return;
         }
         let own = script

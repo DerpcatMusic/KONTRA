@@ -63,17 +63,52 @@ fn rebuild(queue: &mut Queue, entries: impl Iterator<Item = Reverse<(Priority, u
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Mark {
+    epoch: u32,
     playing: bool,
     children: u32,
 }
 
+impl Mark {
+    #[inline]
+    fn get(marks: &[Self], slot: usize, epoch: u32) -> Option<(bool, u32)> {
+        let m = marks.get(slot)?;
+        Some(if m.epoch == epoch {
+            (m.playing, m.children)
+        } else {
+            (false, 0)
+        })
+    }
+    #[inline]
+    fn get_mut(marks: &mut [Self], slot: usize, epoch: u32) -> Option<&mut Self> {
+        let m = marks.get_mut(slot)?;
+        if m.epoch != epoch {
+            *m = Self {
+                epoch,
+                playing: false,
+                children: 0,
+            };
+        }
+        Some(m)
+    }
+}
+
 // Rebuild only for live generations. During retirement a child can be
 // removed before its parent is visited, so a boolean parent bit won't do.
-fn mark_notes(notes: &crate::Ledger, playing: impl Iterator<Item = NoteRef>, marks: &mut [Mark]) {
-    marks.fill(Mark::default());
+fn mark_notes(
+    notes: &crate::Ledger,
+    playing: impl Iterator<Item = NoteRef>,
+    marks: &mut [Mark],
+    epoch: &mut u32,
+) -> u32 {
+    *epoch = epoch.wrapping_add(1);
+    if *epoch == 0 {
+        marks.fill(Mark::default());
+        *epoch = 1;
+    }
+    let ep = *epoch;
     for r in playing {
         if notes.get(r).is_some()
-            && let Some(m) = marks.get_mut(r.slot())
+            && let Some(m) = Mark::get_mut(marks, r.slot(), ep)
         {
             m.playing = true;
         }
@@ -81,25 +116,27 @@ fn mark_notes(notes: &crate::Ledger, playing: impl Iterator<Item = NoteRef>, mar
     for (_, n) in notes.live() {
         if let Origin::Child(r) = n.origin
             && notes.get(r).is_some()
-            && let Some(m) = marks.get_mut(r.slot())
+            && let Some(m) = Mark::get_mut(marks, r.slot(), ep)
         {
             m.children += 1;
         }
     }
+    ep
 }
 
 fn victim(
     notes: &crate::Ledger,
     playing: impl Iterator<Item = NoteRef>,
     marks: &mut [Mark],
+    epoch: &mut u32,
 ) -> Option<NoteRef> {
-    mark_notes(notes, playing, marks);
+    let ep = mark_notes(notes, playing, marks, epoch);
     notes
         .live()
         .filter_map(|(r, n)| {
-            let mark = *marks.get(r.slot())?;
-            let protected = mark.playing || (n.origin == Origin::Host && !n.is_up());
-            (mark.children == 0).then_some((r, (protected, !n.released, n.at)))
+            let (is_playing, children) = Mark::get(marks, r.slot(), ep)?;
+            let protected = is_playing || (n.origin == Origin::Host && !n.is_up());
+            (children == 0).then_some((r, (protected, !n.released, n.at)))
         })
         .min_by_key(|&(_, priority)| priority)
         .map(|(r, _)| r)
@@ -116,12 +153,19 @@ impl Engine {
         note.voice_ordinal = self.voice_ordinal;
         note.legato_ordinal = next_legato;
         let inserted = self.notes.insert(note).or_else(|| {
+            let live_end = self.live_end.min(self.voices.len());
             let playing = self
                 .voices
                 .iter()
+                .take(live_end)
                 .filter(|s| s.voice.is_active() && !s.voice.is_ending())
                 .filter_map(|s| s.note);
-            let victim = victim(&self.notes, playing, &mut self.admission)?;
+            let victim = victim(
+                &self.notes,
+                playing,
+                &mut self.admission,
+                &mut self.mark_epoch,
+            )?;
             let fade = self.fade_frames();
             self.steal_where(fade, |s| s.note == Some(victim));
             if let Some(n) = self.notes.remove(victim) {
@@ -203,7 +247,8 @@ impl Engine {
                     let slot = self.voices.get(v)?;
                     if let Some(note) = slot.note {
                         let of = group(slot);
-                        for i in 0..self.voices.len() {
+                        let live_end = self.live_end.min(self.voices.len());
+                        for i in 0..live_end {
                             if self.voices.get(i).is_some_and(|s| {
                                 s.note == Some(note)
                                     && self.plan.zones.get(s.zone).map(|z| z.group) == of
@@ -280,7 +325,8 @@ impl Engine {
     }
 
     fn each_voice(&mut self, pick: impl Fn(&Slot) -> bool, mut act: impl FnMut(&mut Self, usize)) {
-        for index in 0..self.voices.len() {
+        let live_end = self.live_end.min(self.voices.len());
+        for index in 0..live_end {
             if self.voices.get(index).is_some_and(&pick) {
                 act(self, index);
             }
@@ -298,6 +344,7 @@ impl Engine {
         target: FadeTarget,
         curve: FadeCurve,
     ) {
+        let live_end = self.live_end.min(self.voices.len());
         for &note in notes {
             // Stopping fades end voices only; physical key state and children stay live until release.
             if let Some(n) = self.notes.get_mut(note)
@@ -305,7 +352,12 @@ impl Engine {
             {
                 n.fade = Some((target, frames, curve));
             }
-            for slot in self.voices.iter_mut().filter(|s| s.note == Some(note)) {
+            for slot in self
+                .voices
+                .iter_mut()
+                .take(live_end)
+                .filter(|s| s.note == Some(note))
+            {
                 slot.voice.fade_along(target, frames, curve);
             }
         }
@@ -335,16 +387,28 @@ impl Engine {
             }
             s.note
         });
-        mark_notes(&self.notes, sounding, &mut self.admission);
+        let ep = mark_notes(
+            &self.notes,
+            sounding,
+            &mut self.admission,
+            &mut self.mark_epoch,
+        );
         let has_scripts = !self.plan.scripts.is_empty();
         let keep_held = self.release_zones || has_scripts;
         let mut hits = std::mem::take(&mut self.hits);
-        self.notes.select(&mut hits, |_| true);
+        hits.clear();
+        for (r, _) in self.notes.live() {
+            if Mark::get(&self.admission, r.slot(), ep).is_some_and(|(playing, _)| !playing)
+                && hits.len() < hits.capacity()
+            {
+                hits.push(r);
+            }
+        }
         for &note in &hits {
-            let Some(mark) = self.admission.get(note.slot()) else {
+            let Some((playing, children)) = Mark::get(&self.admission, note.slot(), ep) else {
                 continue;
             };
-            if mark.playing || mark.children != 0 {
+            if playing || children != 0 {
                 continue;
             }
             let held = |n: &crate::ledger::Note| !n.is_up() || n.pedal_held || n.sostenuto_held;
@@ -362,9 +426,9 @@ impl Engine {
             {
                 if let Origin::Child(parent) = n.origin
                     && self.notes.get(parent).is_some()
-                    && let Some(m) = self.admission.get_mut(parent.slot())
+                    && let Some(m) = Mark::get_mut(&mut self.admission, parent.slot(), ep)
                 {
-                    m.children -= 1;
+                    m.children = m.children.saturating_sub(1);
                 }
                 self.ended.push(n.host);
             }
@@ -408,6 +472,7 @@ mod tests {
         n.origin = Origin::Host;
         let d = notes.insert(n).unwrap();
         let mut marks = [Mark::default(); 4];
+        let mut epoch = 0u32;
         for mask in 0..256 {
             let mut playing = vec![stale];
             for (i, r) in [a, b, c, d].into_iter().enumerate() {
@@ -427,7 +492,10 @@ mod tests {
                     )
                 })
                 .map(|(r, _)| r);
-            assert_eq!(victim(&notes, playing.into_iter(), &mut marks), expected);
+            assert_eq!(
+                victim(&notes, playing.into_iter(), &mut marks, &mut epoch),
+                expected
+            );
         }
     }
 

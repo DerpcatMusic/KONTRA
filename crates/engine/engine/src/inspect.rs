@@ -353,7 +353,8 @@ impl Engine {
                         {
                             *f = *base;
                         }
-                        if let Some((hz, damping)) = self.voice_filter(zone, unit.insert, note, age)
+                        if let Some((hz, damping)) =
+                            self.voice_filter_cached(zone, unit.insert, note, age, None)
                         {
                             (f.hz, f.damping) = (hz, damping);
                         }

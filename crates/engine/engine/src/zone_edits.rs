@@ -582,6 +582,14 @@ impl Engine {
             .zones
             .iter()
             .any(|z| z.trigger == crate::Trigger::Release);
+        self.has_repeat_cuts = self.plan.zones.iter().any(|z| z.repeat_cuts);
+        self.has_plan_special_bus = self.plan.buses.iter().any(|b| {
+            matches!(
+                b.output,
+                kontra_ir::Bus::BYPASS_INSERTS | kontra_ir::Bus::DIRECT_MAIN
+            )
+        });
+        self.refresh_fx_meters_flag();
         for &(e, took) in edits {
             self.queue_async(e.script, e.id, Exit::from(took));
         }
@@ -593,6 +601,7 @@ impl Engine {
             self.zone_index = Arc::new(crate::plan::ZoneIndex::new(&self.plan.zones));
             self.release_zones =
                 (self.plan.zones.iter()).any(|z| z.trigger == crate::Trigger::Release);
+            self.has_repeat_cuts = self.plan.zones.iter().any(|z| z.repeat_cuts);
         }
     }
 

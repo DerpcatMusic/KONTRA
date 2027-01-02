@@ -42,6 +42,8 @@ pub struct Chain {
     /// Its filters still ring: they last ran and were not silent after.
     /// Only running changes them, so a silent chain is known without a look.
     pub ringing: bool,
+    /// Last `(behaviour.cc_epoch, behaviour.channel)` synced into `group`'s rack.
+    pub synced_cc: (u64, u8),
 }
 
 impl Chain {
@@ -77,6 +79,7 @@ impl Chain {
             mix: vec![[0.0; 2]; MAX_SPAN as usize].into(),
             live: false,
             ringing: false,
+            synced_cc: (u64::MAX, u8::MAX),
         }
     }
 

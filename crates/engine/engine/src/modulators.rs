@@ -14,42 +14,7 @@ pub(crate) use kontra_plan::modulation::{
     smoothed_shared,
 };
 
-#[derive(Default)]
-pub(crate) struct Timed {
-    pub(crate) warp: Box<[f32]>,
-    pub(crate) lfo_phase: Box<[f32]>,
-    pub(crate) chaos: Box<[Chaos]>,
-    pub(crate) stretch: Box<[EnvScale]>,
-    pub(crate) follower_vals: Box<[f32]>,
-}
-
-impl Timed {
-    pub(crate) fn age<'a>(&'a self, timing: Age<'static>) -> Age<'a> {
-        Age {
-            warp: &self.warp,
-            lfo_phase: &self.lfo_phase,
-            chaos: &self.chaos,
-            stretch: &self.stretch,
-            followers: &self.follower_vals,
-            ..timing
-        }
-    }
-}
-
 impl Engine {
-    pub(crate) fn lend_timed(&mut self, i: usize) -> Timed {
-        let Some(s) = self.voices.get_mut(i) else {
-            return Timed::default();
-        };
-        Timed {
-            warp: std::mem::take(&mut s.warp),
-            lfo_phase: std::mem::take(&mut s.lfo_phase),
-            chaos: std::mem::take(&mut s.chaos),
-            stretch: std::mem::take(&mut s.stretch),
-            follower_vals: std::mem::take(&mut s.follower_vals),
-        }
-    }
-
     #[inline]
     pub(crate) fn age(&self, started: SampleTime, released: Option<SampleTime>) -> Age<'static> {
         let inv = 1.0 / self.rate as f32;
@@ -87,16 +52,14 @@ impl Engine {
         if end == 0 {
             return;
         }
-        let mut plan_ref: Option<std::sync::Arc<crate::Plan>> = None;
-        let (ramping, rate, law) = (
-            self.now.0 < self.ramping_until,
-            self.rate,
-            self.plan.route_pitch,
-        );
+        let (ramping, rate) = (self.now.0 < self.ramping_until, self.rate);
         let span = (MAX_SPAN - self.now.0 % MAX_SPAN) as f32 / rate as f32;
+        let mut voices = std::mem::take(&mut self.voices);
         let mut cache = std::mem::take(&mut self.group_span);
+        let mut eq_span = std::mem::take(&mut self.eq_span);
+        let mut next_warp = std::mem::take(&mut self.warp_scratch);
         cache.begin();
-        self.eq_span.begin();
+        eq_span.begin();
         let tracing = self.is_tracing();
         let glide_step = |cur: f32, to: f32, tau: f32| {
             if cur == to {
@@ -105,14 +68,14 @@ impl Engine {
                 voice_gain::glide(cur, to, tau, MAX_SPAN as f32, rate)
             }
         };
-        for i in 0..end {
-            let Some(slot) = self.voices.get(i).filter(|s| s.voice.is_active()) else {
+        for (i, slot) in voices.iter_mut().take(end).enumerate() {
+            if !slot.voice.is_active() {
                 continue;
-            };
+            }
             #[cfg(feature = "trace")]
             let pending = slot.pending_trace_cc.replace(0);
             let zone_idx = slot.zone;
-            let Some(zone_peek) = self.plan.zones.get(zone_idx) else {
+            let Some(zone) = self.plan.zones.get(zone_idx) else {
                 continue;
             };
             let (bend_gliding, pan_gliding, sliding) = (
@@ -120,9 +83,9 @@ impl Engine {
                 slot.pan[0] != slot.pan[1],
                 slot.slide.is_some(),
             );
-            let (group_idx, has_zone_env) =
-                (zone_peek.group as usize, !zone_peek.envelopes.is_empty());
+            let (group_idx, has_zone_env) = (zone.group as usize, !zone.envelopes.is_empty());
             let group = self.groups.get(group_idx);
+            let mod_idx = group.and_then(|g| self.group_mod_index(group_idx, g));
             let target_bits = match group {
                 Some(g)
                     if ramping
@@ -131,7 +94,6 @@ impl Engine {
                         || !g.lfos.is_empty()
                         || !g.followers.is_empty() =>
                 {
-                    let mod_idx = self.group_mod_index(group_idx, g);
                     cache
                         .bits(group_idx, || match mod_idx {
                             Some(idx) => idx.timed_target_bits(g, ramping, true),
@@ -150,8 +112,9 @@ impl Engine {
             let trace_pending = pending != 0;
             #[cfg(not(feature = "trace"))]
             let trace_pending = false;
-            let do_warp =
-                !slot.warp.is_empty() && group.is_some_and(|g| g.has_mod(mod_bits::LFO_PARAM));
+            let do_warp = !slot.warp.is_empty()
+                && group.is_some_and(|g| g.has_mod(mod_bits::LFO_PARAM))
+                && mod_idx.is_none_or(|idx| idx.has_lfo_warp());
             if !(bend_gliding
                 || pan_gliding
                 || sliding
@@ -161,20 +124,21 @@ impl Engine {
             {
                 continue;
             }
-            let Some(n) = slot.note.and_then(|n| self.notes.get(n).copied()) else {
+            let Some(n) = slot.note.and_then(|nr| self.notes.get(nr)) else {
                 continue;
             };
             let has_memo = has_zone_env
-                || group.is_some_and(|g| {
-                    !g.lfos.is_empty()
-                        || !g.envelopes.is_empty()
-                        || !g.shapers.is_empty()
-                        || !g.blends.is_empty()
-                });
-            let plan = plan_ref.get_or_insert_with(|| std::sync::Arc::clone(&self.plan));
-            let Some(zone) = plan.zones.get(zone_idx) else {
-                continue;
-            };
+                || mod_idx.map_or_else(
+                    || {
+                        group.is_some_and(|g| {
+                            !g.lfos.is_empty()
+                                || !g.envelopes.is_empty()
+                                || !g.shapers.is_empty()
+                                || !g.blends.is_empty()
+                        })
+                    },
+                    |idx| idx.needs_memo(),
+                );
             let real_gain = pan_gliding || (target_bits & (mod_bits::VOLUME | mod_bits::PAN)) != 0;
             let real_step = bend_gliding || sliding || (target_bits & mod_bits::PITCH) != 0;
             let (do_gain, do_step) = (real_gain || trace_pending, real_step || trace_pending);
@@ -182,37 +146,50 @@ impl Engine {
                 && group.is_some_and(|g| g.wavetable.is_some());
             let do_rack = !slot.rack.is_empty()
                 && (trace_pending || (target_bits & mod_bits::VOICE_RACK) != 0);
-            let mut next = if do_warp {
-                std::mem::take(&mut self.warp_scratch)
-            } else {
-                Box::default()
-            };
-            let mut timed = self.lend_timed(i);
-            let Some(slot) = self.voices.get(i) else {
-                continue;
-            };
             #[cfg(feature = "trace")]
             if pending != 0
                 && let Some(trace) = &self.trace
             {
                 trace.routes.begin_mask(i, slot.zone, pending);
             }
+            #[cfg(not(feature = "trace"))]
+            let _ = i;
             if has_memo {
                 self.memo.begin();
             }
-            if !timed.chaos.is_empty() {
-                self.chaos(zone, &mut timed.chaos, span);
-            }
-            let age = timed.age(self.slot_timing(slot));
-            if do_warp {
-                self.warp(zone, &n, age, span, &mut next);
-            }
-            let cached = if !tracing
-                && n.mod_values.iter().all(Option::is_none)
-                && (do_gain || do_step || do_rack || do_read)
+            if !slot.chaos.is_empty()
+                && mod_idx.map_or_else(
+                    || {
+                        group.is_some_and(|g| {
+                            g.lfos
+                                .iter()
+                                .any(|l| matches!(l.wave, ir::Wave::Chaos { .. }))
+                        })
+                    },
+                    |idx| idx.has_chaos_lfo(),
+                )
             {
-                cache.get_or_fill(group_idx, n.host.port_channel(), |dst| {
-                    self.fill_group_mod_cache(dst, zone, &n, age, span);
+                self.chaos(zone, &mut slot.chaos, span);
+            }
+            let timing = self.slot_timing(slot);
+            let age = Age {
+                warp: &slot.warp,
+                lfo_phase: &slot.lfo_phase,
+                chaos: &slot.chaos,
+                stretch: &slot.stretch,
+                followers: &slot.follower_vals,
+                ..timing
+            };
+            if do_warp {
+                self.warp(zone, n, age, span, &mut next_warp);
+            }
+            let need_mask = (u8::from(do_gain) * voice_gain::CACHE_GAIN)
+                | (u8::from(do_step) * voice_gain::CACHE_STEP)
+                | (u8::from(do_rack) * voice_gain::CACHE_RACK)
+                | (u8::from(do_read) * voice_gain::CACHE_READ);
+            let cached = if !tracing && !n.has_mod_values && need_mask != 0 {
+                cache.get_or_fill_masked(group_idx, n.host.port_channel(), need_mask, |dst, m| {
+                    self.fill_group_mod_cache_masked(dst, m, zone, n, age, span);
                 })
             } else {
                 None
@@ -225,7 +202,11 @@ impl Engine {
                 unpitched_pos: age.unpitched_pos + MAX_SPAN as f64,
                 ..age
             };
-            let to = cached.map_or_else(|| self.group_pan(zone), |c| c.level.pan);
+            let to = if do_gain {
+                cached.map_or_else(|| self.group_pan(zone), |c| c.level.pan)
+            } else {
+                slot.pan[1]
+            };
             let pan = if do_gain {
                 glide_step(slot.pan[0], to, GROUP_PAN_TAU_MS)
             } else {
@@ -236,24 +217,33 @@ impl Engine {
                 do_gain,
                 do_step,
                 zone,
-                &n,
+                n,
                 slot.factor,
                 age,
                 end_age,
                 pan,
+                Some(&mut slot.base_step_cache),
             );
             let gain_update = g.map(|(gain, lag)| (gain, lag, pan, to));
             let mix = ((target_bits & mod_bits::ZONE_MIX) != 0)
-                .then(|| self.voice_mix(zone, &n, age))
+                .then(|| self.voice_mix(zone, n, age))
                 .flatten();
             let read = do_read
-                .then(|| self.voice_read_cached(zone, &n, age, cached))
+                .then(|| self.voice_read_cached(zone, n, age, cached))
                 .flatten();
             let source_deltas = ((target_bits & mod_bits::SOURCE_PARAM) != 0)
-                .then(|| self.source_mod_deltas(zone, &n, age))
+                .then(|| self.source_mod_deltas(zone, n, age))
                 .flatten();
             if do_rack {
-                self.retune_rack_cached(i, zone, &n, age, cached, true);
+                self.retune_rack_slot(
+                    &mut slot.rack,
+                    Some(&mut eq_span),
+                    zone,
+                    n,
+                    age,
+                    cached,
+                    true,
+                );
             }
             if has_memo {
                 self.memo.end();
@@ -262,87 +252,44 @@ impl Engine {
             if let Some(trace) = &self.trace {
                 trace.routes.end();
             }
-            let rate_now = self.rate;
-            let tempo_now = f64::from(self.tempo);
-            if let Some(slot) = self.voices.get_mut(i) {
-                if real_gain && let Some((gain, lag, pan, to)) = gain_update {
-                    slot.voice.set_gain(gain);
-                    slot.voice.set_lag(lag);
-                    slot.pan = [pan, to];
-                }
-                if let Some(mix) = mix {
-                    slot.voice.set_mix(mix);
-                }
-                if let Some(read) = read {
-                    slot.voice.set_read(read);
-                }
-                if let Some(mut deltas) = source_deltas
-                    && !slot
-                        .note
-                        .is_some_and(|nr| self.extras.is_no_machine_event(nr.event_id()))
-                    && let Some(g) = self.groups.get(zone.group as usize)
-                {
-                    let unit = self
-                        .extras
-                        .group_speed_unit
-                        .get(zone.group as usize)
-                        .copied()
-                        .unwrap_or(0);
-                    kontra_behaviour::source_mode::apply_speed_unit(
-                        &mut deltas,
-                        unit,
-                        tempo_now,
-                        zone.region.end.saturating_sub(zone.region.start),
-                        rate_now,
-                    );
-                    kontra_behaviour::source_mode::attach_group_mode_with_mods(
-                        &mut slot.voice,
-                        rate_now,
-                        zone.region.start,
-                        zone.region.end,
-                        &g.held,
-                        Some(zone.slot),
-                        None,
-                        tempo_now,
-                        true,
-                        zone.region.reverse,
-                        deltas,
-                    );
-                }
-                if do_warp {
-                    self.warp_scratch = std::mem::replace(&mut timed.warp, next);
-                }
-                (
-                    slot.warp,
-                    slot.lfo_phase,
-                    slot.chaos,
-                    slot.stretch,
-                    slot.follower_vals,
-                ) = (
-                    timed.warp,
-                    timed.lfo_phase,
-                    timed.chaos,
-                    timed.stretch,
-                    timed.follower_vals,
+            if real_gain && let Some((gain, lag, pan, to)) = gain_update {
+                slot.voice.set_gain(gain);
+                slot.voice.set_lag(lag);
+                slot.pan = [pan, to];
+            }
+            if let Some(mix) = mix {
+                slot.voice.set_mix(mix);
+            }
+            if let Some(read) = read {
+                slot.voice.set_read(read);
+            }
+            if let Some(deltas) = source_deltas
+                && let Some(g) = group
+            {
+                crate::refresh::apply_slot_source_mode_with(
+                    slot,
+                    zone,
+                    g,
+                    &self.extras,
+                    self.tempo,
+                    self.rate,
+                    slot.note.map(|nr| nr.event_id()),
+                    None,
+                    true,
+                    deltas,
                 );
-                if real_step && let Some((step, bend)) = step_update {
-                    let mut at = 0.0;
-                    for (b, (st, tau_ms)) in slot.bend.iter_mut().zip(bend.lagging) {
-                        let cur = glide_step(b[0], st, tau_ms);
-                        *b = [cur, st];
-                        at += cur;
-                    }
-                    let target = voice_gain::bent(law, step, bend.instant + at);
-                    if slot.slide.is_some() {
-                        slot.voice.set_step(target);
-                        self.set_pitch(i, step, bend.instant + at);
-                    } else {
-                        slot.voice.ramp_step_to(target, crate::MAX_SPAN as u32);
-                    }
-                }
+            }
+            if do_warp {
+                std::mem::swap(&mut slot.warp, &mut next_warp);
+            }
+            if real_step && let Some((step, bend)) = step_update {
+                self.apply_slot_step(slot, step, bend, true, crate::MAX_SPAN as u32);
             }
         }
+        self.voices = voices;
         self.group_span = cache;
+        self.eq_span = eq_span;
+        self.warp_scratch = next_warp;
     }
 
     fn warp(&self, zone: &crate::Zone, note: &Note, age: Age, span: f32, out: &mut [f32]) {
@@ -356,74 +303,75 @@ impl Engine {
             return;
         };
         let mod_idx = self.group_mod_index(group_idx, g);
+        if mod_idx.is_some_and(|idx| !idx.has_lfo_warp()) {
+            return;
+        }
         let onset = Age::at_start(age.start_frame);
         for (n, (w, lfo)) in out.iter_mut().zip(&g.lfos).enumerate() {
-            let Some(_active) = u8::try_from(n).ok().and_then(|idx| {
-                self.evaluation
-                    .enter(crate::voice_gain::Dependency::LfoMotion, idx)
-            }) else {
+            let Ok(n_u8) = u8::try_from(n) else {
+                continue;
+            };
+            if mod_idx.is_some_and(|idx| !idx.lfo_needs_warp(n_u8)) {
+                continue;
+            }
+            let Some(_active) = self
+                .evaluation
+                .enter(crate::voice_gain::Dependency::LfoMotion, n_u8)
+            else {
                 continue;
             };
             let (mut hz, mut range, mut places) = (0.0, None, 0.0f32);
             let mut rated = [kontra_plan::modulation::hz(lfo, self.tempo); 2];
-            let mut step_mod = |m: &ir::Mod| {
-                let r = m.route;
-                let ir::ParamAddr::LfoParam { lfo: of, param } = r.target else {
-                    return;
-                };
-                if usize::from(of) != n {
-                    return;
-                }
-                match (param, r.law) {
-                    (ir::LfoParam::Division, _) => {
-                        places +=
-                            self.source(zone, r.source, note, age).unwrap_or(0.0) * r.depth * 29.0;
+            self.for_each_bucket_mod_exact(
+                g,
+                mod_idx,
+                |idx| idx.lfo_param_mods(n_u8),
+                |m, _| {
+                    let r = m.route;
+                    let ir::ParamAddr::LfoParam { lfo: of, param } = r.target else {
+                        return;
+                    };
+                    if usize::from(of) != n {
+                        return;
                     }
-                    (ir::LfoParam::Rate, ir::RouteLaw::Range([lo, hi])) => {
-                        let fixed = r.source.fixed_for_note();
-                        for (live, (rv, at)) in [false, true]
-                            .into_iter()
-                            .zip(rated.iter_mut().zip([onset, age]))
-                        {
-                            if !(live || fixed) {
-                                continue;
-                            }
-                            let e = self.source(zone, r.source, note, at).unwrap_or(0.0)
+                    match (param, r.law) {
+                        (ir::LfoParam::Division, _) => {
+                            places += self.source(zone, r.source, note, age).unwrap_or(0.0)
                                 * r.depth
-                                * r.span;
-                            if e != 0.0 {
-                                *rv *= kontra_dsp::core::math::fast_exp2_f32(e);
-                            }
-                            if let ir::Rate::Hz(_) = lfo.rate {
-                                *rv = rv.clamp(lo, hi.max(lo));
+                                * 29.0;
+                        }
+                        (ir::LfoParam::Rate, ir::RouteLaw::Range([lo, hi])) => {
+                            let fixed = r.source.fixed_for_note();
+                            for (live, (rv, at)) in [false, true]
+                                .into_iter()
+                                .zip(rated.iter_mut().zip([onset, age]))
+                            {
+                                if !(live || fixed) {
+                                    continue;
+                                }
+                                let e = self.source(zone, r.source, note, at).unwrap_or(0.0)
+                                    * r.depth
+                                    * r.span;
+                                if e != 0.0 {
+                                    *rv *= kontra_dsp::core::math::fast_exp2_f32(e);
+                                }
+                                if let ir::Rate::Hz(_) = lfo.rate {
+                                    *rv = rv.clamp(lo, hi.max(lo));
+                                }
                             }
                         }
+                        (ir::LfoParam::Hz, ir::RouteLaw::Range([lo, hi])) => {
+                            let input = self.source(zone, r.source, note, age);
+                            let value = input.unwrap_or(0.0) * r.depth * (hi - lo);
+                            #[cfg(feature = "trace")]
+                            self.trace_route(zone, m, input, value, crate::RouteUnit::LfoHertz);
+                            hz += value;
+                            range = Some([lo, hi.max(lo)]);
+                        }
+                        _ => {}
                     }
-                    (ir::LfoParam::Hz, ir::RouteLaw::Range([lo, hi])) => {
-                        let input = self.source(zone, r.source, note, age);
-                        let value = input.unwrap_or(0.0) * r.depth * (hi - lo);
-                        #[cfg(feature = "trace")]
-                        self.trace_route(zone, m, input, value, crate::RouteUnit::LfoHertz);
-                        hz += value;
-                        range = Some([lo, hi.max(lo)]);
-                    }
-                    _ => {}
-                }
-            };
-            if let Some(idx) = mod_idx
-                && let Ok(n_u8) = u8::try_from(n)
-            {
-                let (bucket, _) = idx.lfo_param_mods(n_u8);
-                for &ri in bucket {
-                    if let Some(m) = g.mods.get(usize::from(ri)).filter(|m| !m.bypass) {
-                        step_mod(m);
-                    }
-                }
-            } else {
-                for m in g.mods.iter().filter(|m| !m.bypass) {
-                    step_mod(m);
-                }
-            }
+                },
+            );
             let wrap = |v: f32| {
                 if lfo.clock.is_oneshot() {
                     v.clamp(-1.0, 1.0)
@@ -907,9 +855,21 @@ mod tests {
         };
 
         // Uncached reference (memo off)
-        let (ref_gain, _) = engine.voice_gain(&zone_ref, &note, 1.0, age, 0.0);
-        let (ref_step, ref_bend) = engine.step(&zone_ref, &note, end_age);
-        let ref_flt = engine.voice_filter(&zone_ref, 1, &note, age).expect("flt");
+        let (ref_gain, _) = engine
+            .voice_gain_and_step_cached(
+                None, true, false, &zone_ref, &note, 1.0, age, age, 0.0, None,
+            )
+            .0
+            .unwrap();
+        let (ref_step, ref_bend) = engine
+            .voice_gain_and_step_cached(
+                None, false, true, &zone_ref, &note, 1.0, end_age, end_age, 0.0, None,
+            )
+            .1
+            .unwrap();
+        let ref_flt = engine
+            .voice_filter_cached(&zone_ref, 1, &note, age, None)
+            .expect("flt");
         let ref_comb = engine
             .voice_comb_cached(&zone_ref, 2, &note, age, None)
             .expect("comb");
@@ -917,7 +877,15 @@ mod tests {
         // Cached + Memo evaluation
         engine.memo.begin();
         let mut cache = voice_gain::GroupModCache::default();
-        engine.fill_group_mod_cache(&mut cache, &zone_ref, &note, age, span);
+        engine.fill_group_mod_cache_masked(
+            &mut cache,
+            voice_gain::CACHE_ALL,
+            &zone_ref,
+            &note,
+            age,
+            span,
+        );
+        cache.filled_mask = voice_gain::CACHE_ALL;
         let (got_gain_opt, got_step_opt) = engine.voice_gain_and_step_cached(
             Some(&cache),
             true,
@@ -928,6 +896,7 @@ mod tests {
             age,
             end_age,
             0.0,
+            None,
         );
         let got_flt = engine
             .voice_filter_cached(&zone_ref, 1, &note, age, Some(&cache))

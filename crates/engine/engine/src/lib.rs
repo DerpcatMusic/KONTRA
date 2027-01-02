@@ -33,7 +33,6 @@ mod pgs;
 mod racks;
 mod recall;
 mod refresh;
-mod reshaped;
 mod route_tags;
 mod runtime;
 mod script_files;
@@ -218,6 +217,8 @@ struct Slot {
     followers: Box<[kontra_dsp::dynamics::EnvelopeFollower]>,
     /// Cached per-voice envelope follower output levels (`0..=1`).
     follower_vals: Box<[f32]>,
+    /// Cached `(semitones, rate_ratio, base_step)` to skip `exp2_f64` when pitch is unchanged.
+    base_step_cache: (f64, f64, f64),
     #[cfg(feature = "trace")]
     pending_trace_cc: std::cell::Cell<u128>,
 }
@@ -266,6 +267,14 @@ pub struct Engine {
     /// Whether the plan has zones that play on release (a scan of every zone,
     /// so kept, not asked each block).
     release_zones: bool,
+    /// Whether any zone in the plan has `repeat_cuts == true`.
+    has_repeat_cuts: bool,
+    /// Whether any group has `SIDECHAIN` modulation routes.
+    has_sidechain_mods: bool,
+    /// Whether any plan bus statically targets `BYPASS_INSERTS` or `DIRECT_MAIN`.
+    has_plan_special_bus: bool,
+    /// Whether any active insert/main/bus/group slot holds a dynamics meter target.
+    has_fx_meters: bool,
     /// The host keys held down (bit = key) as of this ledger version.
     keys_down: (u64, u128),
     /// Each zone's key range, packed: a note's start scans these, not the zones.
@@ -297,6 +306,7 @@ pub struct Engine {
     /// Scratch for ledger queries, capacity = note table size.
     hits: Vec<NoteRef>,
     admission: Box<[admit::Mark]>,
+    mark_epoch: u32,
     ended: Vec<HostNote>,
     stats: Stats,
     /// Each script slot's state; taken out while its callback runs.
@@ -448,6 +458,8 @@ pub struct Engine {
     lp_batch_bufs: Vec<[[f32; 2]; MAX_SPAN as usize]>,
     /// Pre-allocated 8-voice per-frame amp gain scratch buffers for `PreAmpExact` batching.
     lp_amp_bufs: Vec<[[f32; 2]; MAX_SPAN as usize]>,
+    /// Reusable SIMD voice batch buckets (avoids zeroing ~1.6 KB on the stack every span).
+    batch_buckets: filters::BatchBuckets,
     /// Pre-allocated per-worker voice scratch and bus/chain/group accumulation buffers for `RtPool`.
     voice_pool_scratch: racks::pool::VoicePoolScratch,
     /// Each portamento scope's latest note ([`glide`]).
@@ -466,8 +478,6 @@ pub struct Engine {
     /// has seen in its current count (voice_groups.rs). Sized at build.
     note_seen: Box<[u32]>,
     note_stamp: u32,
-    /// What each group's routes reshape, by group.
-    reshaped: Box<[reshaped::Reshaped]>,
     /// Precompiled per-group modulation bitmasks and dense target buckets.
     mod_index: Box<[kontra_plan::modulation::GroupModIndex]>,
     /// The routes each script `#key` tag names.
@@ -846,6 +856,7 @@ impl Engine {
                     start_frame: 0.0,
                     followers,
                     follower_vals: vec![0.0f32; max_followers].into_boxed_slice(),
+                    base_step_cache: (f64::NAN, 0.0, 1.0),
                     #[cfg(feature = "trace")]
                     pending_trace_cc: std::cell::Cell::new(0),
                 }
@@ -895,6 +906,12 @@ impl Engine {
         );
         let zone_index = Arc::new(plan::ZoneIndex::new(&plan.zones));
         let release_zones = plan.zones.iter().any(|z| z.trigger == Trigger::Release);
+        let has_repeat_cuts = plan.zones.iter().any(|z| z.repeat_cuts);
+        let has_sidechain_mods = shared.iter().any(|g| g.has_mod(mod_bits::SIDECHAIN));
+        let has_plan_special_bus = plan
+            .buses
+            .iter()
+            .any(|b| matches!(b.output, ir::Bus::BYPASS_INSERTS | ir::Bus::DIRECT_MAIN));
         // A plan without a graph of its own routes its buses: the lowered
         // graph, which a cyclic one also falls back to.
         use kontra_racks::graph::GraphRuntime;
@@ -958,6 +975,7 @@ impl Engine {
             ),
             hits: Vec::with_capacity(notes.capacity()),
             admission: vec![admit::Mark::default(); capacity].into_boxed_slice(),
+            mark_epoch: 0,
             ended: Vec::with_capacity(notes.capacity()),
             behaviour: Behaviour::new(&plan),
             notes,
@@ -978,6 +996,10 @@ impl Engine {
             block_turns: 0,
             fuel: 0,
             release_zones,
+            has_repeat_cuts,
+            has_sidechain_mods,
+            has_plan_special_bus,
+            has_fx_meters: false,
             keys_down: (u64::MAX, 0),
             zone_index,
             zones_edited: false,
@@ -1001,7 +1023,6 @@ impl Engine {
             deferred_ch_cc: [0; kontra_behaviour::CHANNELS],
             routes_moved: None,
             route_tags: route_tags::RouteTags::of_groups(&shared),
-            reshaped: shared.iter().map(reshaped::Reshaped::of).collect(),
             mod_index: shared
                 .iter()
                 .map(kontra_plan::modulation::GroupModIndex::of)
@@ -1016,6 +1037,7 @@ impl Engine {
             has_direct_out,
             lp_batch_bufs,
             lp_amp_bufs,
+            batch_buckets: filters::BatchBuckets::new(),
             voice_pool_scratch,
             glides: [glide::Latest::default(); glide::SCOPES],
             heard: [None; 2],
@@ -1171,6 +1193,7 @@ impl Engine {
         engine.building = false;
         engine.rebuild_racks();
         engine.build_chains();
+        engine.refresh_fx_meters_flag();
         engine.follow_knobs(true);
         engine
     }
@@ -1329,9 +1352,7 @@ impl Engine {
         for vm in self.vms.iter_mut().flatten() {
             vm.begin_block();
         }
-        if let Some(t) = t_script {
-            self.stage_ns[0] += u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        }
+        filters::add_ns(&mut self.stage_ns[0], t_script);
         let has_knob_mods = !self.plan.knob_mods.is_empty();
         while self.now < end {
             // One frame runs at most a queue's worth of resumes: a script
@@ -1371,9 +1392,7 @@ impl Engine {
             }
             self.flush_deferred_refreshes();
             self.flush_deferred_channel_refreshes();
-            if let Some(t) = t_disp {
-                self.stage_ns[0] += u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            }
+            filters::add_ns(&mut self.stage_ns[0], t_disp);
             let until = self
                 .queue
                 .next_at()
@@ -1385,22 +1404,16 @@ impl Engine {
             self.render_span(len);
             let t_ctrl = timing.then(std::time::Instant::now);
             self.advance_transport(len);
-            if let Some(t) = t_ctrl {
-                self.stage_ns[1] += u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            }
+            filters::add_ns(&mut self.stage_ns[1], t_ctrl);
             let from = (self.now.0 - start.0) as usize;
             let t_bus = timing.then(std::time::Instant::now);
             self.mix_out_multi(outputs, from, len);
             Reroute::step(&mut self.reroute, len);
-            if let Some(t) = t_bus {
-                self.stage_ns[5] += u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            }
+            filters::add_ns(&mut self.stage_ns[5], t_bus);
             if has_knob_mods {
                 let t_knob = timing.then(std::time::Instant::now);
                 self.follow_knobs(false);
-                if let Some(t) = t_knob {
-                    self.stage_ns[1] += u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                }
+                filters::add_ns(&mut self.stage_ns[1], t_knob);
             }
             self.now = until;
         }
@@ -1419,9 +1432,7 @@ impl Engine {
         }
         let t_end = timing.then(std::time::Instant::now);
         self.end_silent_notes();
-        if let Some(t) = t_end {
-            self.stage_ns[0] += u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        }
+        filters::add_ns(&mut self.stage_ns[0], t_end);
     }
 
     fn dispatch(&mut self, due: queue::Due, work: Work) {
@@ -1552,7 +1563,7 @@ impl Engine {
         self.masks.reset(note.slot());
         // A key played again fades active non-ending voices of that key that say so.
         let live_end = self.live_end.min(self.voices.len());
-        if live_end > 0 {
+        if self.has_repeat_cuts && live_end > 0 {
             let (fade, plan) = (self.fade_frames(), self.plan.clone());
             for i in 0..live_end {
                 let cut = self.voices.get(i).is_some_and(|s| {

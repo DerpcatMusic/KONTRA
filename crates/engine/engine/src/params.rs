@@ -1087,6 +1087,10 @@ impl Engine {
                     pb.output = stem;
                     pb.to_main = !matches!(stem, ir::Bus::BYPASS_INSERTS | ir::Bus::DIRECT_MAIN);
                 }
+                self.has_plan_special_bus =
+                    self.plan.buses.iter().any(|b| {
+                        matches!(b.output, ir::Bus::BYPASS_INSERTS | ir::Bus::DIRECT_MAIN)
+                    });
                 if let Some(ov) = self.bus_outputs.get_mut(b) {
                     *ov = None;
                 }
@@ -1392,6 +1396,9 @@ impl Engine {
     }
 
     pub(crate) fn refresh_all(&mut self, cc: Option<u8>) {
+        if cc.is_none() {
+            self.behaviour.bump_cc_epoch();
+        }
         if !self.is_tracing() && (self.in_dispatch || self.running.context.is_some()) {
             match cc {
                 None => self.deferred_refresh_all = true,

@@ -2,8 +2,6 @@
 //! balance and meter. The audio graph runs it as an
 //! [`ir::GraphNodeKind::InstrumentBus`] node.
 
-use std::any::Any;
-use std::ops::Range;
 use std::sync::Arc;
 
 use kontra_behaviour::pool as rt_pool;
@@ -197,6 +195,23 @@ pub struct BusState {
     mix_dirty: bool,
     /// True if any later bus reads this bus's mix as an external sidechain key.
     pub has_sidechain_reader: bool,
+}
+
+/// Fast chunked non-zero check for stereo buffers (treats `±0.0` as silent).
+#[must_use]
+#[inline]
+pub fn has_audio_stereo(buf: &[[f32; 2]]) -> bool {
+    let (chunks, rem) = buf.as_flattened().as_chunks::<8>();
+    for c in chunks {
+        let mut bits = 0u32;
+        for &x in c {
+            bits |= x.to_bits() & 0x7FFF_FFFF;
+        }
+        if bits != 0 {
+            return true;
+        }
+    }
+    rem.iter().any(|&x| (x.to_bits() & 0x7FFF_FFFF) != 0)
 }
 
 /// Replaces any non-finite (`NaN` / `±Inf`) stereo sample with `0.0` in-place.
@@ -481,7 +496,7 @@ impl StereoDelay {
         if self.max == 0 {
             return;
         }
-        let has_input = io.iter().any(|&[l, r]| l != 0.0 || r != 0.0);
+        let has_input = has_audio_stereo(io);
         if !has_input && self.tail == 0 {
             return;
         }
@@ -556,32 +571,20 @@ fn mix_bus_send_smoothed(
     pr: f32,
 ) {
     let Some(slot) = state else {
-        let (gl, gr) = (target * pl, target * pr);
-        for (o, m) in dst.iter_mut().zip(src.iter()) {
-            o[0] += m[0] * gl;
-            o[1] += m[1] * gr;
-        }
+        kontra_dsp::core::simd::mix_scaled_stereo(dst, src, target * pl, target * pr);
         return;
     };
     let level = match slot {
         Some(cur) => cur,
         None => {
             *slot = Some(target);
-            let (gl, gr) = (target * pl, target * pr);
-            for (o, m) in dst.iter_mut().zip(src.iter()) {
-                o[0] += m[0] * gl;
-                o[1] += m[1] * gr;
-            }
+            kontra_dsp::core::simd::mix_scaled_stereo(dst, src, target * pl, target * pr);
             return;
         }
     };
     if (*level - target).abs() <= 1e-6 {
         *level = target;
-        let (gl, gr) = (target * pl, target * pr);
-        for (o, m) in dst.iter_mut().zip(src.iter()) {
-            o[0] += m[0] * gl;
-            o[1] += m[1] * gr;
-        }
+        kontra_dsp::core::simd::mix_scaled_stereo(dst, src, target * pl, target * pr);
         return;
     }
     let mut cur = *level;
@@ -749,7 +752,56 @@ impl BusState {
         let resting = self.still >= self.settle;
         let frames = u32::try_from(len).unwrap_or(u32::MAX);
         self.still = self.still.saturating_add(frames);
-        resting && mix.iter().all(|m| *m == [0.0; 2])
+        resting && !has_audio_stereo(mix)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_sends(
+    bus: &mut BusState,
+    later: &mut [BusState],
+    at: usize,
+    live: &Live,
+    rate: u32,
+    len: usize,
+    filter: impl Fn(&ir::BusSend) -> bool,
+) {
+    let Some(mix) = bus.mix.get(..len) else {
+        return;
+    };
+    let step = 1.0 / rate as f32;
+    for (n, send) in bus.sends.iter().enumerate() {
+        if !filter(send) {
+            continue;
+        }
+        let Some(to) = send.bus.checked_sub(at + 1).and_then(|k| later.get_mut(k)) else {
+            continue;
+        };
+        to.mix_dirty = true;
+        let [[pl, _], [_, pr]] = balance(send.pan);
+        if bus.rack.send_moves(n) {
+            let scales = bus.scales.get_mut(..len).unwrap_or_default();
+            bus.rack.send_scales(live, n, step, scales);
+            for ((o, m), g) in to.mix.iter_mut().zip(mix.iter()).zip(scales.iter()) {
+                let level = send.level * g;
+                o[0] += m[0] * level * pl;
+                o[1] += m[1] * level * pr;
+            }
+            if let (Some(slot), Some(&last)) = (bus.send_levels.get_mut(n), scales.last()) {
+                *slot = Some(send.level * last);
+            }
+        } else {
+            let target = send.level * bus.rack.send_scale(n);
+            mix_bus_send_smoothed(
+                to.mix.get_mut(..len).unwrap_or_default(),
+                mix,
+                bus.send_levels.get_mut(n),
+                target,
+                bus.send_smooth,
+                pl,
+                pr,
+            );
+        }
     }
 }
 
@@ -780,10 +832,7 @@ pub fn run(
         // `has_external_sidechain()`, and active rack latency.
         bus.rack.follow(live);
         followed = true;
-        let mix_silent = bus
-            .mix
-            .get(..len)
-            .is_none_or(|m| m.iter().all(|f| *f == [0.0; 2]));
+        let mix_silent = bus.mix.get(..len).is_none_or(|m| !has_audio_stereo(m));
         if mix_silent && !bus.rack.has_external_sidechain() {
             if let Some(delays) = bus.delays {
                 let active = rack_latency(&bus.rack.slots, delays);
@@ -821,50 +870,15 @@ pub fn run(
                 *s = [m, m];
             }
         }
-        let mut scales = std::mem::take(&mut bus.scales);
-        let has_pre_fx = bus.sends.iter().any(|s| s.pre_fx);
-        if has_pre_fx {
+        if bus.sends.iter().any(|s| s.pre_fx) {
             if !followed {
                 bus.rack.follow(live);
                 followed = true;
             }
-            if let Some(mix) = bus.mix.get(..len)
-                && !mix.iter().all(|m| *m == [0.0; 2])
-            {
-                for (n, send) in bus.sends.iter().enumerate().filter(|(_, s)| s.pre_fx) {
-                    let Some(to) = send.bus.checked_sub(at + 1).and_then(|k| later.get_mut(k))
-                    else {
-                        continue;
-                    };
-                    to.mix_dirty = true;
-                    let [[pl, _], [_, pr]] = balance(send.pan);
-                    if bus.rack.send_moves(n) {
-                        let sc = scales.get_mut(..len).unwrap_or_default();
-                        bus.rack.send_scales(live, n, 1.0 / rate as f32, sc);
-                        for ((o, m), g) in to.mix.iter_mut().zip(mix.iter()).zip(sc.iter()) {
-                            let level = send.level * g;
-                            o[0] += m[0] * level * pl;
-                            o[1] += m[1] * level * pr;
-                        }
-                        if let (Some(slot), Some(&last)) = (bus.send_levels.get_mut(n), sc.last()) {
-                            *slot = Some(send.level * last);
-                        }
-                    } else {
-                        let target = send.level * bus.rack.send_scale(n);
-                        mix_bus_send_smoothed(
-                            to.mix.get_mut(..len).unwrap_or_default(),
-                            mix,
-                            bus.send_levels.get_mut(n),
-                            target,
-                            bus.send_smooth,
-                            pl,
-                            pr,
-                        );
-                    }
-                }
+            if bus.mix.get(..len).is_some_and(has_audio_stereo) {
+                dispatch_sends(bus, later, at, live, rate, len, |s| s.pre_fx);
             }
         }
-        bus.scales = scales;
         if let Some(mix) = bus.mix.get_mut(..len) {
             if !followed && !preprocessed {
                 bus.rack.follow(live);
@@ -883,62 +897,42 @@ pub fn run(
             // Sanitize before latency compensation so non-finite FX output cannot
             // poison `StereoDelay`'s ring buffer across subsequent blocks.
             sanitize_stereo(mix);
-            bus.compensate.process(mix);
-            sanitize_stereo(mix);
+            if bus.compensate.max > 0 {
+                bus.compensate.process(mix);
+                sanitize_stereo(mix);
+            }
         }
         if bus.idle(len) {
             return;
         }
     }
     bus.mix_dirty = true;
-    let Some(mix) = bus.mix.get_mut(..len) else {
-        return;
-    };
     for post in [false, true] {
-        if post {
+        if post && let Some(mix) = bus.mix.get_mut(..len) {
             let effective_gain = if bus.muted { 0.0 } else { bus.gain };
             bus.fader.process(mix, effective_gain, [1.0; 2]);
         }
-        let sends = bus.sends.iter().enumerate();
-        for (n, send) in sends.filter(|(_, s)| !s.pre_fx && s.post_fader == post) {
-            let Some(to) = send.bus.checked_sub(at + 1).and_then(|k| later.get_mut(k)) else {
-                continue;
-            };
-            to.mix_dirty = true;
-            let [[pl, _], [_, pr]] = balance(send.pan);
-            if bus.rack.send_moves(n) {
-                // An oscillator moves the level every frame, so the result
-                // does not depend on where blocks split.
-                let scales = bus.scales.get_mut(..len).unwrap_or_default();
-                bus.rack.send_scales(live, n, 1.0 / rate as f32, scales);
-                for ((o, m), g) in to.mix.iter_mut().zip(mix.iter()).zip(scales.iter()) {
-                    let level = send.level * g;
-                    o[0] += m[0] * level * pl;
-                    o[1] += m[1] * level * pr;
-                }
-                if let (Some(slot), Some(&last)) = (bus.send_levels.get_mut(n), scales.last()) {
-                    *slot = Some(send.level * last);
-                }
-                continue;
-            }
-            let target = send.level * bus.rack.send_scale(n);
-            mix_bus_send_smoothed(
-                to.mix.get_mut(..len).unwrap_or_default(),
-                mix,
-                bus.send_levels.get_mut(n),
-                target,
-                bus.send_smooth,
-                pl,
-                pr,
-            );
-        }
+        dispatch_sends(bus, later, at, live, rate, len, |s| {
+            !s.pre_fx && s.post_fader == post
+        });
     }
+    let Some(mix) = bus.mix.get_mut(..len) else {
+        return;
+    };
     let [[l, _], [_, r]] = balance(bus.pan);
     bus.balance.process(mix, 1.0, [l, r]);
-    sanitize_stereo(mix);
-    for m in mix.iter() {
-        bus.peak = [bus.peak[0].max(m[0].abs()), bus.peak[1].max(m[1].abs())];
+    let [mut pl, mut pr] = bus.peak;
+    for m in mix.iter_mut() {
+        if !m[0].is_finite() {
+            m[0] = 0.0;
+        }
+        if !m[1].is_finite() {
+            m[1] = 0.0;
+        }
+        pl = pl.max(m[0].abs());
+        pr = pr.max(m[1].abs());
     }
+    bus.peak = [pl, pr];
 }
 
 const PRIVATE_CHAINS: usize = 4096;
@@ -1395,10 +1389,7 @@ pub fn independent_active_bus_mask(buses: &[BusState], len: usize) -> u64 {
         {
             continue;
         }
-        let has_audio = bus
-            .mix
-            .get(..len)
-            .is_some_and(|m| m.iter().any(|&f| f != [0.0; 2]));
+        let has_audio = bus.mix.get(..len).is_some_and(has_audio_stereo);
         if (!has_audio && bus.rack.is_asleep())
             || (bus.is_asleep() && bus.is_output_silenced())
             || !rack_is_parallel_safe(&bus.rack)
@@ -1429,110 +1420,6 @@ fn rack_is_parallel_safe(rack: &Rack) -> bool {
         }
     }
     true
-}
-
-#[must_use]
-pub fn rt_pool_workers(handle: &(dyn Any + Send + Sync)) -> usize {
-    handle
-        .downcast_ref::<rt_pool::RtPool>()
-        .map_or(0, rt_pool::RtPool::workers)
-}
-
-pub fn with_rt_pool<R>(handle: &(dyn Any + Send + Sync), f: impl FnOnce() -> R) -> R {
-    if let Some(p) = handle.downcast_ref::<rt_pool::RtPool>() {
-        rt_pool::with_pool(p, f)
-    } else {
-        f()
-    }
-}
-
-pub fn rt_pool_parallel_for<F: Fn(usize) + Sync>(
-    handle: &(dyn Any + Send + Sync),
-    num_tasks: usize,
-    min_tasks: usize,
-    f: F,
-) {
-    if let Some(p) = handle.downcast_ref::<rt_pool::RtPool>() {
-        p.parallel_for(num_tasks, min_tasks, f);
-    } else {
-        for idx in 0..num_tasks {
-            f(idx);
-        }
-    }
-}
-
-pub fn rt_pool_parallel_for_mut<T: Send, F: Fn(usize, &mut T) + Sync>(
-    handle: &(dyn Any + Send + Sync),
-    items: &mut [T],
-    min_items: usize,
-    f: F,
-) {
-    if let Some(p) = handle.downcast_ref::<rt_pool::RtPool>() {
-        p.parallel_for_mut(items, min_items, f);
-    } else {
-        for (idx, item) in items.iter_mut().enumerate() {
-            f(idx, item);
-        }
-    }
-}
-
-pub fn rt_pool_parallel_for_mask_mut<T: Send, F: Fn(usize, &mut T) + Sync>(
-    handle: &(dyn Any + Send + Sync),
-    items: &mut [T],
-    mask: u64,
-    min_items: usize,
-    f: F,
-) {
-    if let Some(p) = handle.downcast_ref::<rt_pool::RtPool>() {
-        p.parallel_for_mask_mut(items, mask, min_items, f);
-    } else {
-        let mut bits = mask;
-        while bits != 0 {
-            let idx = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            if let Some(item) = items.get_mut(idx) {
-                f(idx, item);
-            }
-        }
-    }
-}
-
-pub fn rt_pool_parallel_for_mask_mut_zip<A: Send, B: Send, F: Fn(usize, &mut A, &mut B) + Sync>(
-    handle: &(dyn Any + Send + Sync),
-    a: &mut [A],
-    b: &mut [B],
-    mask: u64,
-    min_items: usize,
-    f: F,
-) {
-    if let Some(p) = handle.downcast_ref::<rt_pool::RtPool>() {
-        p.parallel_for_mask_mut_zip(a, b, mask, min_items, f);
-    } else {
-        let mut bits = mask;
-        while bits != 0 {
-            let idx = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            if let (Some(ia), Some(ib)) = (a.get_mut(idx), b.get_mut(idx)) {
-                f(idx, ia, ib);
-            }
-        }
-    }
-}
-
-pub fn rt_pool_parallel_voice_chunks<F: Fn(usize, Range<usize>) + Sync>(
-    handle: &(dyn Any + Send + Sync),
-    count: usize,
-    min_per_worker: usize,
-    f: F,
-) -> usize {
-    if let Some(p) = handle.downcast_ref::<rt_pool::RtPool>() {
-        rt_pool::parallel_voice_chunks(p, count, min_per_worker, f)
-    } else if count == 0 {
-        0
-    } else {
-        f(0, 0..count);
-        1
-    }
 }
 
 #[cfg(test)]

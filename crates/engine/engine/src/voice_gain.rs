@@ -4,9 +4,12 @@
 use ir::TableValue::{Inharmonic, ModAmount, ModTune, Position, Warp};
 use ir::{EnvStage as S, RouteLaw as L};
 use kontra_ir as ir;
+#[cfg(test)]
+pub(crate) use kontra_plan::modulation::CACHE_ALL;
 pub(crate) use kontra_plan::modulation::{
-    Bend, Dependency, Evaluation, GroupModCache, InsertCache, RACK_CACHE_SLOTS, apply_wt_shared,
-    bent, glide, group_cc_masks, lag_into, table_value, time_route, wt_slot,
+    Bend, CACHE_GAIN, CACHE_RACK, CACHE_READ, CACHE_STEP, Dependency, Evaluation, GroupModCache,
+    InsertCache, RACK_CACHE_SLOTS, apply_wt_shared, bent, exp2_f64, fast_curve_gain, glide,
+    group_cc_masks, lag_into, table_value, time_route, wt_slot,
 };
 use kontra_stream::Mix;
 use kontra_voice::{Ahdsr, Gain, LAGS, Lag, Lags, Read};
@@ -95,13 +98,30 @@ impl Engine {
         g: &Group,
         bits: u32,
         bucket: impl FnOnce(&kontra_plan::modulation::GroupModIndex) -> &[u16],
+        f: impl FnMut(usize, &ir::Mod, Option<&kontra_plan::modulation::GroupModIndex>),
+    ) {
+        self.for_each_buckets(group_idx, g, bits, |idx| [(true, bucket(idx))], f);
+    }
+
+    #[inline]
+    fn for_each_buckets<const N: usize>(
+        &self,
+        group_idx: usize,
+        g: &Group,
+        bits: u32,
+        buckets: impl FnOnce(&kontra_plan::modulation::GroupModIndex) -> [(bool, &[u16]); N],
         mut f: impl FnMut(usize, &ir::Mod, Option<&kontra_plan::modulation::GroupModIndex>),
     ) {
         if let Some(idx) = self.group_mod_index(group_idx, g) {
-            for &ri in bucket(idx) {
-                let i = usize::from(ri);
-                if let Some(m) = g.mods.get(i).filter(|m| !m.bypass) {
-                    f(i, m, Some(idx));
+            for (need, slice) in buckets(idx) {
+                if !need {
+                    continue;
+                }
+                for &ri in slice {
+                    let i = usize::from(ri);
+                    if let Some(m) = g.mods.get(i).filter(|m| !m.bypass) {
+                        f(i, m, Some(idx));
+                    }
                 }
             }
         } else if g.has_mod(bits) {
@@ -109,6 +129,28 @@ impl Engine {
                 if !m.bypass {
                     f(i, m, None);
                 }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn for_each_bucket_mod_exact(
+        &self,
+        g: &Group,
+        mod_idx: Option<&kontra_plan::modulation::GroupModIndex>,
+        bucket: impl FnOnce(&kontra_plan::modulation::GroupModIndex) -> (&[u16], bool),
+        mut f: impl FnMut(&ir::Mod, bool),
+    ) {
+        if let Some(idx) = mod_idx {
+            let (slice, exact) = bucket(idx);
+            for &ri in slice {
+                if let Some(m) = g.mods.get(usize::from(ri)).filter(|m| !m.bypass) {
+                    f(m, exact);
+                }
+            }
+        } else {
+            for m in g.mods.iter().filter(|m| !m.bypass) {
+                f(m, false);
             }
         }
     }
@@ -140,7 +182,10 @@ impl Engine {
                 self.unit(zone, source, note, age),
             ),
         };
-        (input, input.map_or(1.0, |x| curve.gain(intensity, x)))
+        (
+            input,
+            input.map_or(1.0, |x| fast_curve_gain(curve, intensity, x)),
+        )
     }
 
     #[inline]
@@ -280,7 +325,14 @@ impl Engine {
     }
 
     #[inline]
-    fn compute_base_step(&self, zone: &Zone, group: Option<&Group>, note: &Note, tune: f64) -> f64 {
+    fn compute_base_step_cached(
+        &self,
+        zone: &Zone,
+        group: Option<&Group>,
+        note: &Note,
+        tune: f64,
+        base_cache: Option<&mut (f64, f64, f64)>,
+    ) -> f64 {
         let keytrack = group.map_or(zone.keytrack, |g| g.keytrack);
         let semitones = (f64::from(note.key) - f64::from(zone.root)) * keytrack
             + zone.tune
@@ -293,119 +345,138 @@ impl Engine {
         } else {
             f64::from(zone.sample_rate) / f64::from(self.rate)
         };
-        if semitones == 0.0 {
+        if let Some(cached) = base_cache.as_deref()
+            && cached.0 == semitones
+            && cached.1 == ratio
+        {
+            return cached.2;
+        }
+        let step = if semitones == 0.0 {
             ratio
         } else {
-            (semitones * (1.0 / 12.0)).exp2() * ratio
+            exp2_f64(semitones * (1.0 / 12.0)) * ratio
+        };
+        if let Some(cached) = base_cache {
+            *cached = (semitones, ratio, step);
         }
+        step
     }
 
-    pub(crate) fn voice_gain(
-        &self,
-        zone: &Zone,
-        note: &Note,
-        factor: f32,
-        age: Age,
-        group_pan: f32,
-    ) -> (Gain, Lags) {
-        self.voice_gain_and_step_cached(None, true, false, zone, note, factor, age, age, group_pan)
-            .0
-            .unwrap_or((effects::IDENTITY, [Lag::NONE; LAGS]))
-    }
-
-    pub(crate) fn fill_group_mod_cache(
+    /// Lazily populates only the missing domain bits (`CACHE_GAIN`, `CACHE_STEP`,
+    /// `CACHE_RACK`, `CACHE_READ`) of `dst` for this span.
+    pub(crate) fn fill_group_mod_cache_masked(
         &self,
         dst: &mut GroupModCache,
+        missing: u8,
         zone: &Zone,
         note: &Note,
         age: Age,
         span: f32,
     ) {
         let (channel, group_idx) = (note.host.port_channel(), zone.group as usize);
-        let (mut pre_matrix, mut post_matrix) = (None, None);
-        let (mut vol_shared, mut vol_lags, mut vol_lag_k) = (1.0f32, [(1.0f32, 0.0f32); LAGS], 0);
-        let (mut has_voice_vol, mut pan_shared, mut has_voice_pan) = (false, 0.0f32, false);
-        let (mut pitch_shared, mut pitch_lag_k, mut has_voice_pitch) = (Bend::NONE, 0, false);
-        let mut free_lfo_mask = 0u32;
-        let mut wt_shared = [0.0f32; 8];
-        let mut wt_has_voice = false;
-        let mut has_wt_shared = false;
-        let (mut effect_valid, mut effect_any_route, mut effect_voice_route) = (0u8, 0u8, 0u8);
-        let mut inserts = [InsertCache::None; RACK_CACHE_SLOTS];
-        let end_age = Age {
-            held: age.held + span,
-            now: age.now + span,
-            ..age
-        };
+        let group = self.groups.get(group_idx);
+        let mod_idx = group.and_then(|g| self.group_mod_index(group_idx, g));
+        if dst.filled_mask == 0 {
+            dst.channel = channel;
+            dst.level = self.level(zone);
+            dst.voice_bits = 0;
+            dst.free_lfo_mask = match (group, mod_idx) {
+                (Some(g), Some(idx)) => idx.free_lfo_mask(g),
+                _ => 0,
+            };
+        }
+        let free_lfo_mask = dst.free_lfo_mask;
         let rt = |src, d, a| self.routed(zone, src, note, a).unwrap_or(0.0) * d;
-        let res_mul = |src, d| {
-            let ds = d * self.scale(zone, src, note, age);
-            self.unit(zone, src, note, age)
-                .map_or(1.0, |x| ir::Curve::Signed.gain(ds, x))
-        };
-        if let Some(g) = self.groups.get(group_idx) {
-            (pre_matrix, post_matrix) = self.fold_group_matrices(group_idx, g);
-            for (ins, slot_opt) in g.inserts.iter().take(RACK_CACHE_SLOTS).enumerate() {
-                let Some(eff) = slot_opt.as_ref().filter(|e| !e.bypass) else {
-                    continue;
-                };
-                if let Some(ic) = inserts.get_mut(ins) {
-                    *ic = match eff.kind {
-                        ir::EffectKind::Filter(_) => {
-                            InsertCache::Filter(false, [0.0, 0.0, 0.0, 1.0], (0.0, [0.0; 3]))
-                        }
-                        ir::EffectKind::Comb(_) => InsertCache::Comb(false, [0.0, 1.0], (0.0, 0.0)),
-                        ir::EffectKind::Clocked(c) => {
-                            InsertCache::Clocked(false, c.cutoff, c.resonance)
-                        }
-                        _ => InsertCache::None,
-                    };
-                }
-                effect_valid |= 1u8 << ins;
-            }
-            let mod_idx = self.group_mod_index(group_idx, g);
-            if let Some(idx) = mod_idx {
-                free_lfo_mask = idx.free_lfo_mask(g);
-            }
-            let mut visit_route = |i: usize, m: &ir::Mod| {
-                let r = m.route;
-                let shared = route_shared(g, mod_idx, i, r.source, free_lfo_mask);
-                match r.target {
-                    ir::ParamAddr::Volume => {
-                        let L::Gain(curve) = r.law else { return };
-                        let gv = if r.depth == 0.0 {
-                            Some(1.0)
-                        } else if shared {
-                            Some(
-                                self.eval_vol_route(g, zone, note, age, r.source, r.depth, curve)
+
+        if (missing & CACHE_GAIN) != 0 {
+            let (mut pre_matrix, mut post_matrix) = (None, None);
+            let (mut vol_shared, mut vol_lags, mut vol_lag_k) =
+                (1.0f32, [(1.0f32, 0.0f32); LAGS], 0);
+            let (mut has_voice_vol, mut pan_shared, mut has_voice_pan) = (false, 0.0f32, false);
+            if let Some(g) = group {
+                (pre_matrix, post_matrix) = self.fold_group_matrices(group_idx, g);
+                let mut visit_gain = |i: usize, m: &ir::Mod| {
+                    let r = m.route;
+                    let shared = route_shared(g, mod_idx, i, r.source, free_lfo_mask);
+                    match r.target {
+                        ir::ParamAddr::Volume => {
+                            let L::Gain(curve) = r.law else { return };
+                            let gv = if r.depth == 0.0 {
+                                Some(1.0)
+                            } else if shared {
+                                Some(
+                                    self.eval_vol_route(
+                                        g, zone, note, age, r.source, r.depth, curve,
+                                    )
                                     .1,
-                            )
-                        } else {
-                            has_voice_vol = true;
-                            None
-                        };
-                        if let Some(gv) = gv {
-                            if r.smooth_ms > 0.0 {
-                                lag_into(&mut vol_lags, &mut vol_lag_k, gv, r.smooth_ms, |a, b| {
-                                    a * b
-                                });
+                                )
                             } else {
-                                vol_shared *= gv;
+                                has_voice_vol = true;
+                                None
+                            };
+                            if let Some(gv) = gv {
+                                if r.smooth_ms > 0.0 {
+                                    lag_into(
+                                        &mut vol_lags,
+                                        &mut vol_lag_k,
+                                        gv,
+                                        r.smooth_ms,
+                                        |a, b| a * b,
+                                    );
+                                } else {
+                                    vol_shared *= gv;
+                                }
                             }
                         }
-                    }
-                    ir::ParamAddr::Pan if r.depth != 0.0 => {
-                        if shared {
-                            pan_shared += rt(r.source, r.depth, age);
-                        } else {
-                            has_voice_pan = true;
+                        ir::ParamAddr::Pan if r.depth != 0.0 => {
+                            if shared {
+                                pan_shared += rt(r.source, r.depth, age);
+                            } else {
+                                has_voice_pan = true;
+                            }
                         }
+                        _ => {}
                     }
-                    ir::ParamAddr::Pitch => {
+                };
+                self.for_each_buckets(
+                    group_idx,
+                    g,
+                    mod_bits::VOLUME | mod_bits::PAN,
+                    |idx| [(true, idx.vol_mods()), (true, idx.pan_mods())],
+                    |i, m, _| visit_gain(i, m),
+                );
+            }
+            dst.matrices = (pre_matrix, post_matrix);
+            dst.vol_shared = vol_shared;
+            dst.vol_lags = (vol_lags, vol_lag_k);
+            dst.pan_shared = pan_shared;
+            dst.voice_bits =
+                (dst.voice_bits & !3) | u8::from(has_voice_vol) | (u8::from(has_voice_pan) << 1);
+        }
+
+        if (missing & CACHE_STEP) != 0 {
+            let (mut pitch_shared, mut pitch_lag_k, mut has_voice_pitch) = (Bend::NONE, 0, false);
+            if let Some(g) = group {
+                let end_age = Age {
+                    held: age.held + span,
+                    now: age.now + span,
+                    ..age
+                };
+                self.for_each_bucket_mod(
+                    group_idx,
+                    g,
+                    mod_bits::PITCH,
+                    |idx| idx.pitch_mods(),
+                    |i, m, idx| {
+                        let r = m.route;
+                        if !matches!(r.target, ir::ParamAddr::Pitch) {
+                            return;
+                        }
+                        let shared = route_shared(g, idx, i, r.source, free_lfo_mask);
                         let st = if r.depth == 0.0 || r.span == 0.0 {
                             Some(0.0)
                         } else if matches!(r.source, ir::Source::PitchBend) {
-                            // Channel wheel only: `compute_base_step` already applies `expression_tune`.
+                            // Channel wheel only: `compute_base_step_cached` already applies `expression_tune`.
                             Some(
                                 self.behaviour.bend(channel)
                                     * self.scale(zone, r.source, note, end_age)
@@ -431,131 +502,174 @@ impl Engine {
                                 pitch_shared.instant += st;
                             }
                         }
-                    }
-                    ir::ParamAddr::Wavetable(value) if r.depth != 0.0 => {
-                        if shared {
-                            if let Some(slot) = wt_slot(value).and_then(|s| wt_shared.get_mut(s)) {
-                                *slot += rt(r.source, r.depth, age);
-                                has_wt_shared = true;
-                            }
-                        } else {
-                            wt_has_voice = true;
-                        }
-                    }
-                    ir::ParamAddr::FilterCutoff { insert } => match inserts
-                        .get_mut(usize::from(insert))
-                    {
-                        Some(InsertCache::Filter(hv, acc, _)) => match r.law {
-                            L::Linear if r.depth != 0.0 && shared => {
-                                acc[1] += rt(r.source, r.depth, age)
-                            }
-                            L::Linear if r.depth != 0.0 => *hv = true,
-                            L::Range([lo, hi]) if shared => {
-                                acc[0] += self.range_cutoff_delta(zone, r.source, note, age, lo, hi)
-                            }
-                            L::Range(_) => *hv = true,
-                            _ => {}
-                        },
-                        Some(InsertCache::Comb(hv, acc, _))
-                            if r.law == L::Linear && r.depth != 0.0 =>
-                        {
-                            if shared {
-                                acc[0] += rt(r.source, r.depth, age);
-                            } else {
-                                *hv = true;
-                            }
-                        }
-                        Some(InsertCache::Clocked(hv, cut, _)) if r.depth != 0.0 => {
-                            if shared {
-                                *cut += rt(r.source, r.depth, age);
-                            } else {
-                                *hv = true;
-                            }
-                        }
-                        _ => {}
                     },
-                    ir::ParamAddr::FilterResonance { insert } if r.depth != 0.0 => {
-                        let ins = usize::from(insert);
-                        match inserts.get_mut(ins) {
-                            Some(InsertCache::Filter(hv, acc, _)) if !shared => *hv = true,
-                            Some(InsertCache::Filter(_, acc, _)) => {
-                                let ladder = g.inserts.get(ins).and_then(Option::as_ref)
-                                    .is_some_and(|e| matches!(e.kind, ir::EffectKind::Filter(f) if f.ladder.is_some()));
-                                if ladder {
-                                    acc[3] *= res_mul(r.source, r.depth);
-                                } else {
-                                    acc[2] += rt(r.source, r.depth, age);
+                );
+            }
+            dst.pitch_shared = (pitch_shared, pitch_lag_k);
+            dst.voice_bits = (dst.voice_bits & !4) | (u8::from(has_voice_pitch) << 2);
+        }
+
+        if (missing & CACHE_READ) != 0 {
+            let mut wt_shared = [0.0f32; 8];
+            let mut wt_has_voice = false;
+            let mut has_wt_shared = false;
+            if let Some(g) = group
+                && g.wavetable.is_some()
+            {
+                self.for_each_bucket_mod(
+                    group_idx,
+                    g,
+                    mod_bits::WAVETABLE,
+                    |idx| idx.wt_mods(),
+                    |i, m, idx| {
+                        let r = m.route;
+                        if let ir::ParamAddr::Wavetable(value) = r.target
+                            && r.depth != 0.0
+                        {
+                            if route_shared(g, idx, i, r.source, free_lfo_mask) {
+                                if let Some(slot) =
+                                    wt_slot(value).and_then(|s| wt_shared.get_mut(s))
+                                {
+                                    *slot += rt(r.source, r.depth, age);
+                                    has_wt_shared = true;
+                                }
+                            } else {
+                                wt_has_voice = true;
+                            }
+                        }
+                    },
+                );
+            }
+            dst.wt_shared = wt_shared;
+            dst.wt_has_voice = wt_has_voice;
+            dst.has_wt_shared = has_wt_shared;
+        }
+
+        if (missing & CACHE_RACK) != 0 {
+            let (mut effect_valid, mut effect_any_route, mut effect_voice_route) = (0u8, 0u8, 0u8);
+            let mut inserts = [InsertCache::None; RACK_CACHE_SLOTS];
+            if let Some(g) = group
+                && !g.inserts.is_empty()
+            {
+                for (ins, slot_opt) in g.inserts.iter().take(RACK_CACHE_SLOTS).enumerate() {
+                    let Some(eff) = slot_opt.as_ref().filter(|e| !e.bypass) else {
+                        continue;
+                    };
+                    if let Some(ic) = inserts.get_mut(ins) {
+                        *ic = match eff.kind {
+                            ir::EffectKind::Filter(_) => {
+                                InsertCache::Filter(false, [0.0, 0.0, 0.0, 1.0], (0.0, [0.0; 3]))
+                            }
+                            ir::EffectKind::Comb(_) => {
+                                InsertCache::Comb(false, [0.0, 1.0], (0.0, 0.0))
+                            }
+                            ir::EffectKind::Clocked(c) => {
+                                InsertCache::Clocked(false, c.cutoff, c.resonance)
+                            }
+                            _ => InsertCache::None,
+                        };
+                    }
+                    effect_valid |= 1u8 << ins;
+                }
+                let res_mul = |src, d| {
+                    let ds = d * self.scale(zone, src, note, age);
+                    self.unit(zone, src, note, age)
+                        .map_or(1.0, |x| ir::Curve::Signed.gain(ds, x))
+                };
+                self.for_each_bucket_mod(
+                    group_idx,
+                    g,
+                    mod_bits::VOICE_RACK,
+                    |idx| idx.rack_mods(),
+                    |i, m, idx| {
+                        let r = m.route;
+                        let shared = route_shared(g, idx, i, r.source, free_lfo_mask);
+                        match r.target {
+                            ir::ParamAddr::FilterCutoff { insert } => {
+                                match inserts.get_mut(usize::from(insert)) {
+                                    Some(InsertCache::Filter(hv, acc, _)) => match r.law {
+                                        L::Linear if r.depth != 0.0 && shared => {
+                                            acc[1] += rt(r.source, r.depth, age)
+                                        }
+                                        L::Linear if r.depth != 0.0 => *hv = true,
+                                        L::Range([lo, hi]) if shared => {
+                                            acc[0] += self.range_cutoff_delta(
+                                                zone, r.source, note, age, lo, hi,
+                                            )
+                                        }
+                                        L::Range(_) => *hv = true,
+                                        _ => {}
+                                    },
+                                    Some(InsertCache::Comb(hv, acc, _))
+                                        if r.law == L::Linear && r.depth != 0.0 =>
+                                    {
+                                        if shared {
+                                            acc[0] += rt(r.source, r.depth, age);
+                                        } else {
+                                            *hv = true;
+                                        }
+                                    }
+                                    Some(InsertCache::Clocked(hv, cut, _)) if r.depth != 0.0 => {
+                                        if shared {
+                                            *cut += rt(r.source, r.depth, age);
+                                        } else {
+                                            *hv = true;
+                                        }
+                                    }
+                                    _ => {}
                                 }
                             }
-                            Some(InsertCache::Comb(hv, acc, _)) => {
-                                if shared {
-                                    acc[1] *= res_mul(r.source, r.depth);
-                                } else {
-                                    *hv = true;
+                            ir::ParamAddr::FilterResonance { insert } if r.depth != 0.0 => {
+                                let ins = usize::from(insert);
+                                match inserts.get_mut(ins) {
+                                    Some(InsertCache::Filter(hv, _, _)) if !shared => *hv = true,
+                                    Some(InsertCache::Filter(_, acc, _)) => {
+                                        let ladder = g
+                                            .inserts
+                                            .get(ins)
+                                            .and_then(Option::as_ref)
+                                            .is_some_and(|e| {
+                                                matches!(
+                                                    e.kind,
+                                                    ir::EffectKind::Filter(f) if f.ladder.is_some()
+                                                )
+                                            });
+                                        if ladder {
+                                            acc[3] *= res_mul(r.source, r.depth);
+                                        } else {
+                                            acc[2] += rt(r.source, r.depth, age);
+                                        }
+                                    }
+                                    Some(InsertCache::Comb(hv, acc, _)) => {
+                                        if shared {
+                                            acc[1] *= res_mul(r.source, r.depth);
+                                        } else {
+                                            *hv = true;
+                                        }
+                                    }
+                                    Some(InsertCache::Clocked(hv, _, res)) => {
+                                        if shared {
+                                            *res += rt(r.source, r.depth, age);
+                                        } else {
+                                            *hv = true;
+                                        }
+                                    }
+                                    _ => {}
                                 }
                             }
-                            Some(InsertCache::Clocked(hv, _, res)) => {
-                                if shared {
-                                    *res += rt(r.source, r.depth, age);
-                                } else {
-                                    *hv = true;
+                            ir::ParamAddr::EffectParam { insert, .. } if r.depth != 0.0 => {
+                                let ins = usize::from(insert);
+                                if ins < RACK_CACHE_SLOTS && (effect_valid & (1u8 << ins)) != 0 {
+                                    effect_any_route |= 1u8 << ins;
+                                    if !shared {
+                                        effect_voice_route |= 1u8 << ins;
+                                    }
                                 }
                             }
                             _ => {}
                         }
-                    }
-                    ir::ParamAddr::EffectParam { insert, .. } if r.depth != 0.0 => {
-                        let ins = usize::from(insert);
-                        if ins < RACK_CACHE_SLOTS && (effect_valid & (1u8 << ins)) != 0 {
-                            effect_any_route |= 1u8 << ins;
-                            if !shared {
-                                effect_voice_route |= 1u8 << ins;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            };
-            if let Some(idx) = mod_idx {
-                let wt_bucket = if g.wavetable.is_some() {
-                    idx.wt_mods()
-                } else {
-                    &[]
-                };
-                let rack_bucket = if g.inserts.is_empty() {
-                    &[]
-                } else {
-                    idx.rack_mods()
-                };
-                for bucket in [
-                    idx.vol_mods(),
-                    idx.pan_mods(),
-                    idx.pitch_mods(),
-                    wt_bucket,
-                    rack_bucket,
-                ] {
-                    for &ri in bucket {
-                        let i = usize::from(ri);
-                        if let Some(m) = g.mods.get(i).filter(|m| !m.bypass) {
-                            visit_route(i, m);
-                        }
-                    }
-                }
-            } else {
-                const ALL: u32 = mod_bits::VOLUME
-                    | mod_bits::PAN
-                    | mod_bits::PITCH
-                    | mod_bits::WAVETABLE
-                    | mod_bits::VOICE_RACK;
-                if g.has_mod(ALL) {
-                    for (i, m) in g.mods.iter().enumerate() {
-                        if !m.bypass {
-                            visit_route(i, m);
-                        }
-                    }
-                }
-            }
-            if !g.inserts.is_empty() {
+                    },
+                );
                 for (ins, slot_opt) in g.inserts.iter().take(RACK_CACHE_SLOTS).enumerate() {
                     let Some(eff) = slot_opt.as_ref().filter(|e| !e.bypass) else {
                         continue;
@@ -571,28 +685,11 @@ impl Engine {
                     }
                 }
             }
+            dst.effect_valid = effect_valid;
+            dst.effect_any_route = effect_any_route;
+            dst.effect_voice_route = effect_voice_route;
+            dst.inserts = inserts;
         }
-        let voice_bits = u8::from(has_voice_vol)
-            | (u8::from(has_voice_pan) << 1)
-            | (u8::from(has_voice_pitch) << 2);
-        *dst = GroupModCache {
-            channel,
-            level: self.level(zone),
-            matrices: (pre_matrix, post_matrix),
-            vol_shared,
-            vol_lags: (vol_lags, vol_lag_k),
-            pan_shared,
-            pitch_shared: (pitch_shared, pitch_lag_k),
-            voice_bits,
-            free_lfo_mask,
-            wt_shared,
-            wt_has_voice,
-            has_wt_shared,
-            effect_valid,
-            effect_any_route,
-            effect_voice_route,
-            inserts,
-        };
     }
 
     /// Fused single-pass voice gain + pitch step, reusing [`GroupModCache`] when present.
@@ -612,6 +709,7 @@ impl Engine {
         age: Age,
         end_age: Age,
         group_pan: f32,
+        base_cache: Option<&mut (f64, f64, f64)>,
     ) -> (Option<(Gain, Lags)>, Option<(f64, Bend)>) {
         let group_idx = zone.group as usize;
         let group = self.groups.get(group_idx);
@@ -642,114 +740,114 @@ impl Engine {
         {
             let (use_cache, free_lfo_mask) =
                 (cache.is_some(), cache.map_or(0, |c| c.free_lfo_mask));
-            let mut eval_one = |i: usize, m: &ir::Mod, idx| {
-                let r = m.route;
-                if use_cache && (r.depth == 0.0 || route_shared(g, idx, i, r.source, free_lfo_mask))
-                {
-                    return;
-                }
-                match r.target {
-                    ir::ParamAddr::Volume if need_vol => {
-                        if let L::Gain(curve) = r.law {
-                            let (input, gv) =
-                                self.eval_vol_route(g, zone, note, age, r.source, r.depth, curve);
-                            #[cfg(feature = "trace")]
-                            if !use_cache {
-                                self.trace_route(
-                                    zone,
-                                    m,
-                                    input,
-                                    gv,
-                                    crate::RouteUnit::GainMultiplier,
-                                );
-                            }
-                            #[cfg(not(feature = "trace"))]
-                            let _ = input;
-                            if r.smooth_ms > 0.0 {
-                                lag_into(&mut lags, &mut vol_k, gv, r.smooth_ms, |a, b| a * b);
-                            } else {
-                                mods *= gv;
-                            }
-                        }
-                    }
-                    ir::ParamAddr::Pan if need_pan => {
-                        if let Some(input) = self.routed(zone, r.source, note, age) {
-                            let v = input * r.depth;
-                            #[cfg(feature = "trace")]
-                            if !use_cache {
-                                self.trace_route(zone, m, Some(input), v, crate::RouteUnit::Pan);
-                            }
-                            pan += v;
-                        }
-                    }
-                    ir::ParamAddr::Pitch
-                        if need_pitch
-                            && (!use_cache
-                                || (r.span != 0.0
-                                    && !matches!(r.source, ir::Source::PitchBend))) =>
+            let eval_one =
+                |i: usize, m: &ir::Mod, idx: Option<&kontra_plan::modulation::GroupModIndex>| {
+                    let r = m.route;
+                    if use_cache
+                        && (r.depth == 0.0 || route_shared(g, idx, i, r.source, free_lfo_mask))
                     {
-                        let input = match r.source {
-                            // Channel wheel only: `compute_base_step` already applies `expression_tune`.
-                            ir::Source::PitchBend => Some(
-                                self.behaviour.bend(note.host.port_channel())
-                                    * self.scale(zone, r.source, note, end_age),
-                            ),
-                            _ => self.routed(zone, r.source, note, end_age),
-                        };
-                        let st = input.unwrap_or(0.0) * r.span * r.depth;
-                        #[cfg(feature = "trace")]
-                        if !use_cache {
-                            self.trace_route(zone, m, input, st, crate::RouteUnit::Semitones);
-                        }
-                        if r.smooth_ms > 0.0 {
-                            lag_into(&mut bend.lagging, &mut pitch_k, st, r.smooth_ms, |a, b| {
-                                a + b
-                            });
-                        } else {
-                            bend.instant += st;
-                        }
+                        return;
                     }
-                    _ => {}
-                }
-            };
-            if let Some(idx) = self.group_mod_index(group_idx, g) {
-                for (need, bucket) in [
-                    (need_vol, idx.vol_mods()),
-                    (need_pan, idx.pan_mods()),
-                    (need_pitch, idx.pitch_mods()),
-                ] {
-                    if !need {
-                        continue;
-                    }
-                    for &ri in bucket {
-                        let i = usize::from(ri);
-                        if let Some(m) = g.mods.get(i).filter(|m| !m.bypass) {
-                            eval_one(i, m, Some(idx));
+                    match r.target {
+                        ir::ParamAddr::Volume if need_vol => {
+                            if let L::Gain(curve) = r.law {
+                                let (input, gv) = self
+                                    .eval_vol_route(g, zone, note, age, r.source, r.depth, curve);
+                                #[cfg(feature = "trace")]
+                                if !use_cache {
+                                    self.trace_route(
+                                        zone,
+                                        m,
+                                        input,
+                                        gv,
+                                        crate::RouteUnit::GainMultiplier,
+                                    );
+                                }
+                                #[cfg(not(feature = "trace"))]
+                                let _ = input;
+                                if r.smooth_ms > 0.0 {
+                                    lag_into(&mut lags, &mut vol_k, gv, r.smooth_ms, |a, b| a * b);
+                                } else {
+                                    mods *= gv;
+                                }
+                            }
                         }
-                    }
-                }
-            } else {
-                let bits = if need_vol { mod_bits::VOLUME } else { 0 }
-                    | if need_pan { mod_bits::PAN } else { 0 }
-                    | if need_pitch { mod_bits::PITCH } else { 0 };
-                if g.has_mod(bits) {
-                    for (i, m) in g.mods.iter().enumerate() {
-                        if !m.bypass {
-                            eval_one(i, m, None);
+                        ir::ParamAddr::Pan if need_pan => {
+                            if let Some(input) = self.routed(zone, r.source, note, age) {
+                                let v = input * r.depth;
+                                #[cfg(feature = "trace")]
+                                if !use_cache {
+                                    self.trace_route(
+                                        zone,
+                                        m,
+                                        Some(input),
+                                        v,
+                                        crate::RouteUnit::Pan,
+                                    );
+                                }
+                                pan += v;
+                            }
                         }
+                        ir::ParamAddr::Pitch
+                            if need_pitch
+                                && (!use_cache
+                                    || (r.span != 0.0
+                                        && !matches!(r.source, ir::Source::PitchBend))) =>
+                        {
+                            let input = match r.source {
+                                // Channel wheel only: `compute_base_step` already applies `expression_tune`.
+                                ir::Source::PitchBend => Some(
+                                    self.behaviour.bend(note.host.port_channel())
+                                        * self.scale(zone, r.source, note, end_age),
+                                ),
+                                _ => self.routed(zone, r.source, note, end_age),
+                            };
+                            let st = input.unwrap_or(0.0) * r.span * r.depth;
+                            #[cfg(feature = "trace")]
+                            if !use_cache {
+                                self.trace_route(zone, m, input, st, crate::RouteUnit::Semitones);
+                            }
+                            if r.smooth_ms > 0.0 {
+                                lag_into(
+                                    &mut bend.lagging,
+                                    &mut pitch_k,
+                                    st,
+                                    r.smooth_ms,
+                                    |a, b| a + b,
+                                );
+                            } else {
+                                bend.instant += st;
+                            }
+                        }
+                        _ => {}
                     }
-                }
-            }
+                };
+            let bits = (if need_vol { mod_bits::VOLUME } else { 0 })
+                | (if need_pan { mod_bits::PAN } else { 0 })
+                | (if need_pitch { mod_bits::PITCH } else { 0 });
+            self.for_each_buckets(
+                group_idx,
+                g,
+                bits,
+                |idx| {
+                    [
+                        (need_vol, idx.vol_mods()),
+                        (need_pan, idx.pan_mods()),
+                        (need_pitch, idx.pitch_mods()),
+                    ]
+                },
+                eval_one,
+            );
         }
         let level = cache.map_or_else(|| self.level(zone), |c| c.level);
-        let dyn_scale = self
-            .extras
-            .group_dynamics
-            .get(group_idx)
-            .copied()
-            .flatten()
-            .map_or(1.0, |d| (1.0 - d) + d * (note.velocity as f32));
         let gain_res = do_gain.then(|| {
+            let dyn_scale = self
+                .extras
+                .group_dynamics
+                .get(group_idx)
+                .copied()
+                .flatten()
+                .map_or(1.0, |d| (1.0 - d) + d * (note.velocity as f32));
             let (ch, mats) = match cache {
                 Some(c) => (c.channel, c.matrices),
                 None => (
@@ -766,8 +864,12 @@ impl Engine {
                 (lags, vol_k),
             )
         });
-        let step_res =
-            do_step.then(|| (self.compute_base_step(zone, group, note, level.tune), bend));
+        let step_res = do_step.then(|| {
+            (
+                self.compute_base_step_cached(zone, group, note, level.tune, base_cache),
+                bend,
+            )
+        });
         (gain_res, step_res)
     }
 
@@ -799,10 +901,6 @@ impl Engine {
             },
         );
         moved.then_some(mix)
-    }
-
-    pub(crate) fn voice_read(&self, zone: &Zone, note: &Note, age: Age) -> Option<Read> {
-        self.voice_read_cached(zone, note, age, None)
     }
 
     pub(crate) fn voice_read_cached(
@@ -891,36 +989,44 @@ impl Engine {
 
     pub(crate) fn lfo_phase_offsets(&self, zone: &Zone, note: &Note, onset: Age, out: &mut [f32]) {
         out.fill(0.0);
-        let Some((g, reshaped)) = self.group(zone).zip(self.reshaped.get(zone.group as usize))
-        else {
+        let group_idx = zone.group as usize;
+        let Some(g) = self.groups.get(group_idx) else {
             return;
         };
         if !g.has_mod(mod_bits::LFO_PARAM) {
             return;
         }
+        let mod_idx = self.group_mod_index(group_idx, g);
+        if mod_idx.is_some_and(|idx| !idx.has_lfo_phase()) {
+            return;
+        }
         for (n, offset) in (0u8..=u8::MAX).zip(out.iter_mut()).take(g.lfos.len()) {
+            if mod_idx.is_some_and(|idx| !idx.lfo_needs_phase(n)) {
+                continue;
+            }
             let Some(_active) = self.evaluation.enter(Dependency::LfoMotion, n) else {
                 continue;
             };
-            for m in reshaped
-                .moving(n)
-                .filter_map(|i| g.mods.get(i))
-                .filter(|m| !m.bypass)
-            {
-                let r = m.route;
-                if r.target
-                    == (ir::ParamAddr::LfoParam {
-                        lfo: n,
-                        param: ir::LfoParam::Phase,
-                    })
-                {
-                    let input = self.source(zone, r.source, note, onset);
-                    let value = input.unwrap_or(0.0) * r.depth;
-                    #[cfg(feature = "trace")]
-                    self.trace_route(zone, m, input, value, crate::RouteUnit::PhaseCycles);
-                    *offset += value;
-                }
-            }
+            self.for_each_bucket_mod_exact(
+                g,
+                mod_idx,
+                |idx| idx.lfo_param_mods(n),
+                |m, _| {
+                    let r = m.route;
+                    if r.target
+                        == (ir::ParamAddr::LfoParam {
+                            lfo: n,
+                            param: ir::LfoParam::Phase,
+                        })
+                    {
+                        let input = self.source(zone, r.source, note, onset);
+                        let value = input.unwrap_or(0.0) * r.depth;
+                        #[cfg(feature = "trace")]
+                        self.trace_route(zone, m, input, value, crate::RouteUnit::PhaseCycles);
+                        *offset += value;
+                    }
+                },
+            );
         }
     }
 
@@ -938,61 +1044,53 @@ impl Engine {
         if g.has_mod(mod_bits::LFO_PARAM) && idx.is_none_or(|i| i.lfo_needs_read_routes(n)) {
             let _active = self.evaluation.enter(Dependency::LfoMotion, n)?;
             let onset = Age::at_start(age.start_frame);
-            let mut apply_lfo_mod = |m: &ir::Mod| {
-                let r = m.route;
-                let ir::ParamAddr::LfoParam { lfo: l, param } = r.target else {
-                    return;
-                };
-                if l != n {
-                    return;
-                }
-                match (param, r.law) {
-                    (ir::LfoParam::Rate, L::Range([lo, hi])) if r.source.fixed_for_note() => {
-                        let input = self.source(zone, r.source, note, onset);
-                        let e = input.unwrap_or(0.0) * r.depth * r.span;
-                        let f = if e == 0.0 {
-                            1.0
-                        } else {
-                            kontra_dsp::core::math::fast_exp2_f32(e)
-                        };
-                        #[cfg(feature = "trace")]
-                        self.trace_route(zone, m, input, f, crate::RouteUnit::RateMultiplier);
-                        lfo.rate = match lfo.rate {
-                            ir::Rate::Hz(hz) => ir::Rate::Hz((hz * f).clamp(lo, hi.max(lo))),
-                            ir::Rate::Beats(b) => ir::Rate::Beats(b / f),
-                            ir::Rate::Steps { beats, count } => ir::Rate::Beats(beats * count / f),
-                        };
+            self.for_each_bucket_mod_exact(
+                g,
+                idx,
+                |i| i.lfo_param_mods(n),
+                |m, _| {
+                    let r = m.route;
+                    let ir::ParamAddr::LfoParam { lfo: l, param } = r.target else {
+                        return;
+                    };
+                    if l != n {
+                        return;
                     }
-                    (ir::LfoParam::PulseWidth, _) => {
-                        let delta = self.source(zone, r.source, note, age).unwrap_or(0.0) * r.depth;
-                        if delta != 0.0 {
-                            match &mut lfo.wave {
-                                ir::Wave::Square { width } | ir::Wave::Multi { width, .. } => {
-                                    *width = (*width + delta).clamp(0.01, 0.99);
+                    match (param, r.law) {
+                        (ir::LfoParam::Rate, L::Range([lo, hi])) if r.source.fixed_for_note() => {
+                            let input = self.source(zone, r.source, note, onset);
+                            let e = input.unwrap_or(0.0) * r.depth * r.span;
+                            let f = if e == 0.0 {
+                                1.0
+                            } else {
+                                kontra_dsp::core::math::fast_exp2_f32(e)
+                            };
+                            #[cfg(feature = "trace")]
+                            self.trace_route(zone, m, input, f, crate::RouteUnit::RateMultiplier);
+                            lfo.rate = match lfo.rate {
+                                ir::Rate::Hz(hz) => ir::Rate::Hz((hz * f).clamp(lo, hi.max(lo))),
+                                ir::Rate::Beats(b) => ir::Rate::Beats(b / f),
+                                ir::Rate::Steps { beats, count } => {
+                                    ir::Rate::Beats(beats * count / f)
                                 }
-                                _ => {}
+                            };
+                        }
+                        (ir::LfoParam::PulseWidth, _) => {
+                            let delta =
+                                self.source(zone, r.source, note, age).unwrap_or(0.0) * r.depth;
+                            if delta != 0.0 {
+                                match &mut lfo.wave {
+                                    ir::Wave::Square { width } | ir::Wave::Multi { width, .. } => {
+                                        *width = (*width + delta).clamp(0.01, 0.99);
+                                    }
+                                    _ => {}
+                                }
                             }
                         }
+                        _ => {}
                     }
-                    _ => {}
-                }
-            };
-            if let Some(idx) = idx {
-                let (bucket, _) = idx.lfo_param_mods(n);
-                for &ri in bucket {
-                    if let Some(m) = g.mods.get(usize::from(ri)).filter(|m| !m.bypass) {
-                        apply_lfo_mod(m);
-                    }
-                }
-            } else if let Some(reshaped) = self.reshaped.get(group_idx) {
-                for m in reshaped
-                    .moving(n)
-                    .filter_map(|i| g.mods.get(i))
-                    .filter(|m| !m.bypass)
-                {
-                    apply_lfo_mod(m);
-                }
-            }
+                },
+            );
         } else if self.evaluation.depth.get() != 0 {
             // Preserve recursion and work budgets even for leaf nodes.
             let _active = self.evaluation.enter(Dependency::LfoMotion, n)?;
@@ -1003,7 +1101,8 @@ impl Engine {
     }
 
     fn envelope_value(&self, zone: &Zone, n: u8, note: &Note, age: Age) -> Option<f32> {
-        let g = self.group(zone)?;
+        let group_idx = zone.group as usize;
+        let g = self.groups.get(group_idx)?;
         let e = g.envelopes.get(usize::from(n))?;
         let stretch = age
             .stretch
@@ -1012,19 +1111,31 @@ impl Engine {
             .unwrap_or(modulators::EnvScale::UNITY);
         let tempo_sync = usize::from(n) < 32 && (g.env_tempo_sync_mask & (1u32 << n)) != 0;
         let mut flex = kontra_plan::modulation::FlexMod::IDENTITY;
-        if g.has_mod(mod_bits::ENV_STAGE)
-            && let Some(reshaped) = self.reshaped.get(zone.group as usize)
-        {
-            for m in reshaped
-                .enveloping(n)
-                .filter_map(|i| g.mods.get(i))
-                .filter(|m| !m.bypass)
-            {
-                flex.apply_route(
-                    m.route,
-                    |s| self.unit(zone, s, note, age),
-                    |s| self.source(zone, s, note, age),
-                    time_route,
+        if g.has_mod(mod_bits::ENV_STAGE) {
+            let mod_idx = self.group_mod_index(group_idx, g);
+            if mod_idx.is_none_or(|idx| idx.has_env_stage()) {
+                self.for_each_bucket_mod_exact(
+                    g,
+                    mod_idx,
+                    |idx| idx.env_stage_mods(n),
+                    |m, exact| {
+                        let ok = exact
+                            || matches!(
+                                m.route.target,
+                                ir::ParamAddr::FlexStageLevel { envelope, .. }
+                                    | ir::ParamAddr::FlexStageTime { envelope, .. }
+                                    | ir::ParamAddr::FlexStageSlope { envelope, .. }
+                                    if envelope == n
+                            );
+                        if ok {
+                            flex.apply_route(
+                                m.route,
+                                |s| self.unit(zone, s, note, age),
+                                |s| self.source(zone, s, note, age),
+                                time_route,
+                            );
+                        }
+                    },
                 );
             }
         }
@@ -1346,72 +1457,52 @@ impl Engine {
         let eval = || {
             let _active = self.evaluation.enter(dependency, index)?;
             let tracing = self.is_tracing();
-            let mut prod = 1.0f32;
-            let mut add = 0.0f32;
-            let mut fold_route = |m: &ir::Mod, exact: bool| {
-                let r = m.route;
-                let is_add = match r.target {
-                    ir::ParamAddr::RouteIntensity { of: target_of } if exact || target_of == of => {
-                        false
+            let (mut prod, mut add) = (1.0f32, 0.0f32);
+            self.for_each_bucket_mod_exact(
+                group,
+                mod_idx,
+                |idx| {
+                    if is_lfo {
+                        idx.intensity_lfo_mods(index)
+                    } else {
+                        idx.intensity_env_mods(index)
                     }
-                    ir::ParamAddr::LegacyAddIntensity { of: target_of }
-                        if exact || target_of == of =>
-                    {
-                        true
+                },
+                |m, exact| {
+                    let r = m.route;
+                    let is_add = match r.target {
+                        ir::ParamAddr::RouteIntensity { of: t } if exact || t == of => false,
+                        ir::ParamAddr::LegacyAddIntensity { of: t } if exact || t == of => true,
+                        _ => return,
+                    };
+                    if !tracing && r.depth == 0.0 {
+                        return;
                     }
-                    _ => return,
-                };
-                if !tracing && r.depth == 0.0 {
-                    return;
-                }
-                let Some(input) = self.unit(zone, r.source, note, age) else {
-                    return;
-                };
-                if is_add {
-                    let delta = input.clamp(0.0, 1.0) * r.depth;
+                    let Some(input) = self.unit(zone, r.source, note, age) else {
+                        return;
+                    };
+                    let val = if is_add {
+                        let d = input.clamp(0.0, 1.0) * r.depth;
+                        add += d;
+                        d
+                    } else {
+                        let x = if r.depth < 0.0 { 1.0 - input } else { input };
+                        let v = (1.0 - (1.0 - x.clamp(0.0, 1.0)) * r.depth.abs()).max(0.0);
+                        prod *= v;
+                        v
+                    };
                     #[cfg(feature = "trace")]
                     self.trace_route(
                         zone,
                         m,
                         Some(input),
-                        delta,
+                        val,
                         crate::RouteUnit::IntensityMultiplier,
                     );
-                    add += delta;
-                } else {
-                    let x = if r.depth < 0.0 { 1.0 - input } else { input };
-                    let value = (1.0 - (1.0 - x.clamp(0.0, 1.0)) * r.depth.abs()).max(0.0);
-                    #[cfg(feature = "trace")]
-                    self.trace_route(
-                        zone,
-                        m,
-                        Some(input),
-                        value,
-                        crate::RouteUnit::IntensityMultiplier,
-                    );
-                    prod *= value;
-                }
-            };
-            if let Some(idx) = mod_idx {
-                let (bucket, exact) = if is_lfo {
-                    idx.intensity_lfo_mods(index)
-                } else {
-                    idx.intensity_env_mods(index)
-                };
-                for &ri in bucket {
-                    if let Some(m) = group.mods.get(usize::from(ri)).filter(|m| !m.bypass) {
-                        fold_route(m, exact);
-                    }
-                }
-            } else if let Some(reshaped) = self.reshaped.get(group_idx) {
-                for m in reshaped
-                    .scaling(of)
-                    .filter_map(|i| group.mods.get(i))
-                    .filter(|m| !m.bypass)
-                {
-                    fold_route(m, false);
-                }
-            }
+                    #[cfg(not(feature = "trace"))]
+                    let _ = val;
+                },
+            );
             Some((prod + add).max(0.0))
         };
         if self.evaluation.depth.get() == 0 && !self.is_tracing() {
@@ -1421,52 +1512,58 @@ impl Engine {
         }
     }
 
-    pub(crate) fn step(&self, zone: &Zone, note: &Note, age: Age) -> (f64, Bend) {
-        self.voice_gain_and_step_cached(None, false, true, zone, note, 1.0, age, age, 0.0)
-            .1
-            .unwrap_or((1.0, Bend::NONE))
-    }
-
     pub(crate) fn loop_shift(&self, zone: &Zone, note: &Note, age: Age) -> [f32; 2] {
         let mut shift = [0.0; 2];
         let Some(g) = self.group(zone) else {
             return shift;
         };
-        for m in active_mods(g, mod_bits::LOOP_SHIFT) {
-            let r = m.route;
-            if let ir::ParamAddr::LoopShift { length } = r.target
-                && let Some(x) = self.source(zone, r.source, note, age)
-                && let Some(s) = shift.get_mut(usize::from(length))
-            {
-                let value = x * r.depth;
-                #[cfg(feature = "trace")]
-                self.trace_route(zone, m, Some(x), value, crate::RouteUnit::LoopFraction);
-                *s += value;
-            }
-        }
+        self.for_each_bucket_mod(
+            zone.group as usize,
+            g,
+            mod_bits::LOOP_SHIFT,
+            |idx| idx.loop_shift_mods(),
+            |_, m, _| {
+                let r = m.route;
+                if let ir::ParamAddr::LoopShift { length } = r.target
+                    && let Some(x) = self.source(zone, r.source, note, age)
+                    && let Some(s) = shift.get_mut(usize::from(length))
+                {
+                    let value = x * r.depth;
+                    #[cfg(feature = "trace")]
+                    self.trace_route(zone, m, Some(x), value, crate::RouteUnit::LoopFraction);
+                    *s += value;
+                }
+            },
+        );
         shift
     }
 
     pub(crate) fn start_offset(&self, zone: &Zone, note: &Note, age: Age) -> i64 {
         let Some(g) = self.group(zone) else { return 0 };
-        let x: f32 = active_mods(g, mod_bits::SAMPLE_START)
-            .filter_map(|m| {
+        let mut x = 0.0f32;
+        self.for_each_bucket_mod(
+            zone.group as usize,
+            g,
+            mod_bits::SAMPLE_START,
+            |idx| idx.sample_start_mods(),
+            |_, m, _| {
                 let r = m.route;
-                (r.target == ir::ParamAddr::SampleStart).then(|| {
-                    let x = self.source(zone, r.source, note, age)?;
-                    let value = x * r.depth;
+                if r.target == ir::ParamAddr::SampleStart
+                    && let Some(v) = self.source(zone, r.source, note, age)
+                {
+                    let value = v * r.depth;
                     #[cfg(feature = "trace")]
                     self.trace_route(
                         zone,
                         m,
-                        Some(x),
+                        Some(v),
                         value,
                         crate::RouteUnit::SampleStartFraction,
                     );
-                    Some(value)
-                })?
-            })
-            .sum();
+                    x += value;
+                }
+            },
+        );
         let range = zone.start_mod as f64;
         (f64::from(x) * range).round().clamp(-range, range) as i64
     }
@@ -1500,11 +1597,15 @@ impl Engine {
         out: &mut [modulators::EnvScale],
         release_only: bool,
     ) -> bool {
-        let Some((g, reshaped)) = self.group(zone).zip(self.reshaped.get(zone.group as usize))
-        else {
+        let group_idx = zone.group as usize;
+        let Some(g) = self.groups.get(group_idx) else {
             return false;
         };
         if !g.has_mod(mod_bits::ENV_STAGE) {
+            return false;
+        }
+        let mod_idx = self.group_mod_index(group_idx, g);
+        if mod_idx.is_some_and(|idx| !idx.has_env_stage()) {
             return false;
         }
         let mut any = false;
@@ -1526,55 +1627,63 @@ impl Engine {
             }
             let (mut ms, mut dbd_ms, mut sustain, mut break_offset, mut rel_hit) =
                 (base, base_dbd, 1.0f32, 0.0f32, false);
-            for m in reshaped
-                .enveloping(n)
-                .filter_map(|i| g.mods.get(i))
-                .filter(|m| !m.bypass)
-            {
-                let r = m.route;
-                let ir::ParamAddr::EnvelopeStage { stage, .. } = r.target else {
-                    continue;
-                };
-                if release_only && stage != S::Release {
-                    continue;
-                }
-                let Some(x) = self.unit(zone, r.source, note, age) else {
-                    continue;
-                };
-                match (stage, r.law) {
-                    (S::Sustain, L::Gain(curve)) if e.stages => sustain *= curve.gain(r.depth, x),
-                    (S::Break, _) if is_dbd => {
-                        let signed_x = self.source(zone, r.source, note, age).unwrap_or(x);
-                        break_offset += signed_x * r.depth;
+            self.for_each_bucket_mod_exact(
+                g,
+                mod_idx,
+                |idx| idx.env_stage_mods(n),
+                |m, _| {
+                    let r = m.route;
+                    let ir::ParamAddr::EnvelopeStage {
+                        envelope: Some(env_i),
+                        stage,
+                    } = r.target
+                    else {
+                        return;
+                    };
+                    if env_i != n || (release_only && stage != S::Release) {
+                        return;
                     }
-                    (S::Decay1, L::Time(ts)) if is_dbd && base_dbd[0] > 0.0 => {
-                        dbd_ms[0] = time_route(dbd_ms[0], x, r.depth, ts);
-                    }
-                    (S::Decay1, _) if is_dbd && base_dbd[0] > 0.0 => {
-                        dbd_ms[0] = (dbd_ms[0] * (1.0 + x * r.depth).max(0.05)).max(0.0);
-                    }
-                    (S::Decay2, L::Time(ts)) if is_dbd && base_dbd[1] > 0.0 => {
-                        dbd_ms[1] = time_route(dbd_ms[1], x, r.depth, ts);
-                    }
-                    (S::Decay2, _) if is_dbd && base_dbd[1] > 0.0 => {
-                        dbd_ms[1] = (dbd_ms[1] * (1.0 + x * r.depth).max(0.05)).max(0.0);
-                    }
-                    (_, L::Time(ts)) => {
-                        let (m, b, is_rel) = match stage {
-                            S::Attack => (&mut ms[0], base[0], false),
-                            S::Hold => (&mut ms[1], base[1], false),
-                            S::Decay => (&mut ms[2], base[2], false),
-                            S::Release => (&mut ms[3], base[3], true),
-                            S::Sustain | S::Decay1 | S::Break | S::Decay2 => continue,
-                        };
-                        if b > 0.0 {
-                            *m = time_route(*m, x, r.depth, ts);
-                            rel_hit |= is_rel;
+                    let Some(x) = self.unit(zone, r.source, note, age) else {
+                        return;
+                    };
+                    match (stage, r.law) {
+                        (S::Sustain, L::Gain(curve)) if e.stages => {
+                            sustain *= fast_curve_gain(curve, r.depth, x)
                         }
+                        (S::Break, _) if is_dbd => {
+                            let signed_x = self.source(zone, r.source, note, age).unwrap_or(x);
+                            break_offset += signed_x * r.depth;
+                        }
+                        (S::Decay1 | S::Decay2, law) if is_dbd => {
+                            let (b, d) = if stage == S::Decay2 {
+                                (base_dbd[1], &mut dbd_ms[1])
+                            } else {
+                                (base_dbd[0], &mut dbd_ms[0])
+                            };
+                            if b > 0.0 {
+                                *d = match law {
+                                    L::Time(ts) => time_route(*d, x, r.depth, ts),
+                                    _ => (*d * (1.0 + x * r.depth).max(0.05)).max(0.0),
+                                };
+                            }
+                        }
+                        (_, L::Time(ts)) => {
+                            let (m, b, is_rel) = match stage {
+                                S::Attack => (&mut ms[0], base[0], false),
+                                S::Hold => (&mut ms[1], base[1], false),
+                                S::Decay => (&mut ms[2], base[2], false),
+                                S::Release => (&mut ms[3], base[3], true),
+                                S::Sustain | S::Decay1 | S::Break | S::Decay2 => return,
+                            };
+                            if b > 0.0 {
+                                *m = time_route(*m, x, r.depth, ts);
+                                rel_hit |= is_rel;
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
-                }
-            }
+                },
+            );
             if release_only {
                 if rel_hit {
                     scale.release = ms[3] / base[3];
@@ -1635,7 +1744,7 @@ impl Engine {
             };
             match (stage, r.law) {
                 (S::Sustain, L::Gain(curve)) => {
-                    e.sustain = (e.sustain * curve.gain(r.depth, x)).clamp(0.0, 1.0)
+                    e.sustain = (e.sustain * fast_curve_gain(curve, r.depth, x)).clamp(0.0, 1.0)
                 }
                 (_, L::Time(scale)) => {
                     let frames = match stage {
@@ -1737,7 +1846,7 @@ impl Engine {
     }
 
     pub(crate) fn apply_sidechain_mods(&mut self) {
-        if !self.groups.iter().any(|g| g.has_mod(mod_bits::SIDECHAIN)) {
+        if !self.has_sidechain_mods {
             return;
         }
         let (mut bus_gains, mut pgm_gain) = ([1.0f32; 16], 1.0f32);
@@ -2114,7 +2223,21 @@ mod tests {
             kontra_time::SampleTime(0),
             kontra_behaviour::RrDraw::default(),
         );
-        let (gain, _) = engine.voice_gain(&zone, &note, 1.0, Age::START, 0.0);
+        let (gain, _) = engine
+            .voice_gain_and_step_cached(
+                None,
+                true,
+                false,
+                &zone,
+                &note,
+                1.0,
+                Age::START,
+                Age::START,
+                0.0,
+                None,
+            )
+            .0
+            .unwrap();
         assert!(
             (gain[0][0] - 1.0).abs() < 1e-6,
             "shaped LFO + RouteIntensity=0 on Volume must be unity 1.0, got {}",

@@ -838,7 +838,16 @@ pub fn lfo_at(l: &ir::Lfo, t: f32, held: f32, seed: u32, hz: f32) -> f32 {
         ir::Wave::Curve(ref curve) => curve.eval(p),
     };
     let fade = if l.fade_ms > 0.0 {
-        crate::par_laws::LFO_FADE_IN.eval_unclamped((held * 1000.0 / l.fade_ms).min(1.0))
+        let t = held * 1000.0 / l.fade_ms;
+        if t >= 1.0 {
+            1.0
+        } else if t == 0.0 {
+            0.0
+        } else {
+            // Exact match for `LFO_FADE_IN`: `0.3 * ((13/3)^t - 1)`.
+            const LOG2_13_3: f64 = 2.115_477_217_419_936;
+            (0.3 * (exp2_f64(f64::from(t) * LOG2_13_3) - 1.0)) as f32
+        }
     } else {
         1.0
     };
@@ -847,15 +856,92 @@ pub fn lfo_at(l: &ir::Lfo, t: f32, held: f32, seed: u32, hz: f32) -> f32 {
 
 /// `at` moved `frames` toward `to` as a one-pole of `tau_ms` (0: at once);
 /// there once within 1e-4.
+#[inline]
 pub fn glide(at: f32, to: f32, tau_ms: f32, frames: f32, rate: u32) -> f32 {
-    let tau = tau_ms * rate as f32 / 1000.0;
-    let next = at + (to - at) * (1.0 - (-frames / tau).exp());
+    if tau_ms <= 0.0 {
+        return to;
+    }
+    let tau = tau_ms * rate as f32 * 0.001;
+    let decay = exp2_f64(f64::from(-frames / tau) * std::f64::consts::LOG2_E) as f32;
+    let next = at + (to - at) * (1.0 - decay);
     if (to - next).abs() < 1e-4 { to } else { next }
 }
 
+/// Exact-to-2-ULP inline `2^x` in `f64` via degree-12 Estrin polynomial on `[-0.5, 0.5]`
+/// + IEEE-754 exponent shift (zero `libm` calls on the audio thread).
+#[inline]
+#[must_use]
+pub fn exp2_f64(x: f64) -> f64 {
+    if x == 0.0 {
+        return 1.0;
+    }
+    if x.abs() > 1000.0 || !x.is_finite() {
+        std::hint::cold_path();
+        return x.exp2();
+    }
+    let k = x.round();
+    let f = x - k;
+    let scale = f64::from_bits(((k as i64 + 1023) as u64) << 52);
+    const C: [f64; 13] = [
+        1.0,
+        std::f64::consts::LN_2,
+        0.240_226_506_959_100_7,
+        0.055_504_108_664_821_576,
+        0.009_618_129_107_628_477,
+        0.001_333_355_814_642_844_1,
+        0.000_154_035_303_933_816_06,
+        1.525_273_380_405_983_8e-5,
+        1.321_548_679_014_430_5e-6,
+        1.017_808_600_923_969_6e-7,
+        7.054_911_620_801_121e-9,
+        4.445_538_271_870_81e-10,
+        2.567_843_599_348_819_6e-11,
+    ];
+    let (f2, f4) = (f * f, (f * f) * (f * f));
+    let q0 = C[3].mul_add(f, C[2]).mul_add(f2, C[1].mul_add(f, C[0]));
+    let q1 = C[7].mul_add(f, C[6]).mul_add(f2, C[5].mul_add(f, C[4]));
+    let q2 = C[11].mul_add(f, C[10]).mul_add(f2, C[9].mul_add(f, C[8]));
+    scale * C[12].mul_add(f4, q2).mul_add(f4 * f4, q1.mul_add(f4, q0))
+}
+
+/// Fast, bit-accurate replacement for `ir::Curve::gain` that avoids `libm::powf`
+/// on `Decibels` routes via inline [`exp2_f64`].
+#[inline]
+#[must_use]
+pub fn fast_curve_gain(curve: ir::Curve, intensity: f32, x: f32) -> f32 {
+    match curve {
+        ir::Curve::Decibels(range) => {
+            let db_atten = -range * intensity * (1.0 - x.clamp(0.0, 1.0));
+            if db_atten == 0.0 {
+                1.0
+            } else {
+                exp2_f64(f64::from(db_atten) * (std::f64::consts::LOG2_10 / 20.0)) as f32
+            }
+        }
+        other => other.gain(intensity, x),
+    }
+}
+
 /// `step` raised by the pitch routes' `semitones`, through `law`.
+#[inline]
 pub fn bent(law: ir::Exp2, step: f64, semitones: f32) -> f64 {
-    step * law.of(f64::from(semitones) / 12.0)
+    if semitones == 0.0 {
+        return step;
+    }
+    let oct = f64::from(semitones) * (1.0 / 12.0);
+    match law {
+        ir::Exp2::Exact => step * exp2_f64(oct),
+        ir::Exp2::Quadratic { c } => {
+            let n = oct.floor();
+            let f = oct - n;
+            let pow2_n = if n.abs() <= 1000.0 && n.is_finite() {
+                f64::from_bits(((n as i64 + 1023) as u64) << 52)
+            } else {
+                n.exp2()
+            };
+            step * pow2_n * (1.0 + f - f64::from(c) * (f - f * f))
+        }
+    }
 }
 
 /// Target bits in [`mod_bits`] the engine updates on sounding voices while
@@ -1017,15 +1103,24 @@ pub struct GroupModIndex {
     intensity_overflow: Bucket,
     lfo_param: [Bucket; INDEXED_MODS],
     lfo_param_overflow: Bucket,
+    env_stage: [Bucket; INDEXED_MODS],
+    env_stage_overflow: Bucket,
     route_lfo_deps: Box<[u32]>,
     timed_routes: Box<[(u16, u32, u8)]>,
     pub cc_follows: u128,
     pub cc_pitch_follows: u128,
     has_lfo_param: bool,
+    has_env_stage: bool,
     // Hz, division and phase are folded by warp/onset, never at read time.
     lfo_reads: [u64; 4],
     pulse_reads: [u64; 4],
+    lfo_warp_mask: [u64; 4],
+    lfo_phase_mask: [u64; 4],
+    has_lfo_warp: bool,
+    has_lfo_phase: bool,
     has_intensity: bool,
+    needs_memo: bool,
+    has_chaos_lfo: bool,
 }
 
 fn leaf_lfo_deps(g: &Group, source: ir::Source) -> u32 {
@@ -1173,9 +1268,16 @@ impl GroupModIndex {
         let mut intensity_overflow = Vec::new();
         let mut lfo_param: [Vec<u16>; INDEXED_MODS] = std::array::from_fn(|_| Vec::new());
         let mut lfo_param_overflow = Vec::new();
+        let mut env_stage: [Vec<u16>; INDEXED_MODS] = std::array::from_fn(|_| Vec::new());
+        let mut env_stage_overflow = Vec::new();
         let mut route_lfo_deps = Vec::with_capacity(g.mods.len());
         let mut lfo_reads = [0u64; 4];
         let mut pulse_reads = [0u64; 4];
+        let mut lfo_warp_mask = [0u64; 4];
+        let mut lfo_phase_mask = [0u64; 4];
+        let mut has_lfo_warp = false;
+        let mut has_lfo_phase = false;
+        let mut timed_source_refs = 0u32;
         let mut timed_routes = Vec::new();
         let mut cc_follows = 0u128;
         let mut cc_pitch_follows = 0u128;
@@ -1183,6 +1285,16 @@ impl GroupModIndex {
         for (i, m) in g.mods.iter().enumerate() {
             let r = m.route;
             route_lfo_deps.push(source_lfo_deps(g, r.source));
+            if matches!(
+                r.source,
+                ir::Source::Lfo(_)
+                    | ir::Source::Envelope(_)
+                    | ir::Source::Shaped(_)
+                    | ir::Source::Blend(_)
+                    | ir::Source::ZoneEnvelope(_)
+            ) {
+                timed_source_refs = timed_source_refs.saturating_add(1);
+            }
             if let ir::ParamAddr::LfoParam { lfo, param } = r.target {
                 let word = usize::from(lfo / 64);
                 let bit = 1u64 << (lfo % 64);
@@ -1195,6 +1307,20 @@ impl GroupModIndex {
                     && let Some(mask) = pulse_reads.get_mut(word)
                 {
                     *mask |= bit;
+                }
+                if matches!(
+                    param,
+                    ir::LfoParam::Rate | ir::LfoParam::Hz | ir::LfoParam::Division
+                ) && let Some(mask) = lfo_warp_mask.get_mut(word)
+                {
+                    *mask |= bit;
+                    has_lfo_warp = true;
+                }
+                if param == ir::LfoParam::Phase
+                    && let Some(mask) = lfo_phase_mask.get_mut(word)
+                {
+                    *mask |= bit;
+                    has_lfo_phase = true;
                 }
             }
             let Ok(idx) = u16::try_from(i) else {
@@ -1288,10 +1414,19 @@ impl GroupModIndex {
                         lfo_param_overflow.push(idx);
                     }
                 }
-                ir::ParamAddr::EnvelopeStage { .. }
-                | ir::ParamAddr::FlexStageLevel { .. }
-                | ir::ParamAddr::FlexStageTime { .. }
-                | ir::ParamAddr::FlexStageSlope { .. }
+                ir::ParamAddr::EnvelopeStage {
+                    envelope: Some(n), ..
+                }
+                | ir::ParamAddr::FlexStageLevel { envelope: n, .. }
+                | ir::ParamAddr::FlexStageTime { envelope: n, .. }
+                | ir::ParamAddr::FlexStageSlope { envelope: n, .. } => {
+                    if let Some(b) = env_stage.get_mut(usize::from(n)) {
+                        b.push(idx);
+                    } else {
+                        env_stage_overflow.push(idx);
+                    }
+                }
+                ir::ParamAddr::EnvelopeStage { envelope: None, .. }
                 | ir::ParamAddr::StepModStepAmp { .. }
                 | ir::ParamAddr::SourceParam(_)
                 | ir::ParamAddr::SidechainLevel { .. }
@@ -1302,9 +1437,18 @@ impl GroupModIndex {
 
         let has_lfo_param =
             !lfo_param_overflow.is_empty() || lfo_param.iter().any(|v| !v.is_empty());
+        let has_env_stage =
+            !env_stage_overflow.is_empty() || env_stage.iter().any(|v| !v.is_empty());
         let has_intensity = !intensity_overflow.is_empty()
             || intensity_lfo.iter().any(|v| !v.is_empty())
             || intensity_env.iter().any(|v| !v.is_empty());
+        // Memo only pays off when a timed/derived source can be evaluated >= 2 times in one voice pass.
+        let needs_memo = timed_source_refs >= 2
+            || has_intensity
+            || has_lfo_param
+            || has_env_stage
+            || !g.shapers.is_empty()
+            || !g.blends.is_empty();
 
         let mut pool = Vec::new();
         let vol = push_bucket(&mut pool, &vol);
@@ -1322,6 +1466,8 @@ impl GroupModIndex {
         let intensity_overflow = push_bucket(&mut pool, &intensity_overflow);
         let lfo_param = lfo_param.map(|v| push_bucket(&mut pool, &v));
         let lfo_param_overflow = push_bucket(&mut pool, &lfo_param_overflow);
+        let env_stage = env_stage.map(|v| push_bucket(&mut pool, &v));
+        let env_stage_overflow = push_bucket(&mut pool, &env_stage_overflow);
 
         Self {
             mods_ptr: g.mods.as_ptr() as usize,
@@ -1358,14 +1504,26 @@ impl GroupModIndex {
             intensity_overflow,
             lfo_param,
             lfo_param_overflow,
+            env_stage,
+            env_stage_overflow,
             route_lfo_deps: route_lfo_deps.into_boxed_slice(),
             timed_routes: timed_routes.into_boxed_slice(),
             cc_follows,
             cc_pitch_follows,
             has_lfo_param,
+            has_env_stage,
             lfo_reads,
             pulse_reads,
+            lfo_warp_mask,
+            lfo_phase_mask,
+            has_lfo_warp,
+            has_lfo_phase,
             has_intensity,
+            needs_memo,
+            has_chaos_lfo: g
+                .lfos
+                .iter()
+                .any(|l| matches!(l.wave, ir::Wave::Chaos { .. })),
         }
     }
 
@@ -1507,6 +1665,62 @@ impl GroupModIndex {
     #[must_use]
     pub const fn has_intensity(&self) -> bool {
         self.has_intensity
+    }
+
+    /// Returns `(bucket, exact)` for envelope stage / FlexEnv stage routes targeting envelope `n`.
+    #[inline(always)]
+    #[must_use]
+    pub fn env_stage_mods(&self, n: u8) -> (&[u16], bool) {
+        match self.env_stage.get(usize::from(n)) {
+            Some(&b) => (self.slice(b), true),
+            None => (self.slice(self.env_stage_overflow), false),
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn has_env_stage(&self) -> bool {
+        self.has_env_stage
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn has_lfo_warp(&self) -> bool {
+        self.has_lfo_warp
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn lfo_needs_warp(&self, n: u8) -> bool {
+        self.lfo_warp_mask
+            .get(usize::from(n / 64))
+            .is_some_and(|m| m & (1 << (n % 64)) != 0)
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn has_lfo_phase(&self) -> bool {
+        self.has_lfo_phase
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn lfo_needs_phase(&self, n: u8) -> bool {
+        self.lfo_phase_mask
+            .get(usize::from(n / 64))
+            .is_some_and(|m| m & (1 << (n % 64)) != 0)
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn needs_memo(&self) -> bool {
+        self.needs_memo
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn has_chaos_lfo(&self) -> bool {
+        self.has_chaos_lfo
     }
 
     /// Computes the bitmask of LFOs `0..31` on `g` that are currently free-running,
@@ -1817,12 +2031,21 @@ pub enum InsertCache {
     Clocked(bool, f32, f32),
 }
 
+/// Domain bitmask flags for lazy per-domain filling of [`GroupModCache`].
+pub const CACHE_GAIN: u8 = 1 << 0;
+pub const CACHE_STEP: u8 = 1 << 1;
+pub const CACHE_RACK: u8 = 1 << 2;
+pub const CACHE_READ: u8 = 1 << 3;
+pub const CACHE_ALL: u8 = CACHE_GAIN | CACHE_STEP | CACHE_RACK | CACHE_READ;
+
 /// Per-group modulation values evaluated once per span and reused across voices.
 /// Kept compact and `Copy` (no heap/drop fields) so span caching never copies or
 /// drops `ir::EffectKind` payloads for groups without `EffectParam` routes.
 #[derive(Clone, Copy)]
 pub struct GroupModCache {
     pub channel: u8,
+    /// Bitmask of domains filled for the current epoch (`CACHE_GAIN | CACHE_STEP | CACHE_RACK | CACHE_READ`).
+    pub filled_mask: u8,
     pub level: Level,
     pub matrices: (Option<kontra_voice::Gain>, Option<kontra_voice::Gain>),
     pub vol_shared: f32,
@@ -1852,6 +2075,7 @@ impl Default for GroupModCache {
     fn default() -> Self {
         Self {
             channel: 0,
+            filled_mask: 0,
             level: Level::UNITY,
             matrices: (None, None),
             vol_shared: 1.0,
@@ -1909,8 +2133,40 @@ impl GroupSpanCache {
         Some(e.1)
     }
 
-    /// Returns the cached [`GroupModCache`] for group `g` on `channel`, filling it
-    /// in-place via `fill` on the first voice of the span (zero copy, zero drop).
+    /// Returns the cached [`GroupModCache`] for group `g` on `channel`, lazily
+    /// filling only the missing domain bits in `need_mask` (`CACHE_GAIN | CACHE_STEP | ...`).
+    #[inline]
+    pub fn get_or_fill_masked(
+        &mut self,
+        g: usize,
+        channel: u8,
+        need_mask: u8,
+        fill_missing: impl FnOnce(&mut GroupModCache, u8),
+    ) -> Option<&GroupModCache> {
+        let e = self.entries.get_mut(g)?;
+        if e.2 == self.epoch {
+            if e.3.channel != channel {
+                return None;
+            }
+            let missing = need_mask & !e.3.filled_mask;
+            if missing != 0 {
+                fill_missing(&mut e.3, missing);
+                e.3.filled_mask |= missing;
+            }
+            return Some(&e.3);
+        }
+        e.3.channel = channel;
+        e.3.filled_mask = 0;
+        e.2 = self.epoch;
+        if need_mask != 0 {
+            fill_missing(&mut e.3, need_mask);
+            e.3.filled_mask = need_mask;
+        }
+        Some(&e.3)
+    }
+
+    /// Returns the cached [`GroupModCache`] for group `g` on `channel`, filling all
+    /// domains in-place via `fill` on the first voice of the span (zero copy, zero drop).
     #[inline]
     pub fn get_or_fill(
         &mut self,
@@ -1918,13 +2174,7 @@ impl GroupSpanCache {
         channel: u8,
         fill: impl FnOnce(&mut GroupModCache),
     ) -> Option<&GroupModCache> {
-        let e = self.entries.get_mut(g)?;
-        if e.2 == self.epoch {
-            return (e.3.channel == channel).then_some(&e.3);
-        }
-        fill(&mut e.3);
-        e.2 = self.epoch;
-        Some(&e.3)
+        self.get_or_fill_masked(g, channel, CACHE_ALL, |dst, _| fill(dst))
     }
 
     /// Legacy test accessor returning mutable option-like view.
@@ -1935,6 +2185,69 @@ impl GroupSpanCache {
             e.1 = u32::MAX;
         }
         Some(&mut e.3)
+    }
+}
+
+pub type EqVal = Option<([ir::Bell; 4], Option<(Option<f32>, Option<f32>)>)>;
+
+#[derive(Clone, Copy)]
+pub enum EqSlotCache {
+    Unset,
+    VoiceDependent,
+    Shared(EqVal),
+}
+
+/// Epoch-tagged per-group cache for shared voice-EQ tuning (pre-allocated, zero RT alloc).
+#[derive(Default)]
+pub struct EqSpanCache {
+    epoch: u32,
+    entries: Box<[(u32, u8, [EqSlotCache; RACK_CACHE_SLOTS])]>,
+}
+
+impl EqSpanCache {
+    #[must_use]
+    pub fn new(groups: usize) -> Self {
+        Self {
+            epoch: 0,
+            entries: vec![(0, u8::MAX, [EqSlotCache::Unset; RACK_CACHE_SLOTS]); groups].into(),
+        }
+    }
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+    #[inline]
+    pub fn begin(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.entries.iter_mut().for_each(|e| e.0 = 0);
+            self.epoch = 1;
+        }
+    }
+    #[inline]
+    #[must_use]
+    pub fn get(&self, g: usize, ch: u8, ins: usize) -> Option<EqSlotCache> {
+        let e = self.entries.get(g)?;
+        (e.0 == self.epoch && e.1 == ch)
+            .then(|| e.2.get(ins).copied())
+            .flatten()
+    }
+    #[inline]
+    pub fn set(&mut self, g: usize, ch: u8, ins: usize, val: EqSlotCache) {
+        if let Some(e) = self.entries.get_mut(g) {
+            if e.0 != self.epoch || e.1 != ch {
+                *e = (self.epoch, ch, [EqSlotCache::Unset; RACK_CACHE_SLOTS]);
+            }
+            if let Some(slot) = e.2.get_mut(ins) {
+                *slot = val;
+            }
+        }
     }
 }
 
@@ -2067,16 +2380,18 @@ impl Memo {
         age: Age,
         f: impl FnOnce() -> Option<f32>,
     ) -> Option<f32> {
+        if !self.live.get() {
+            return f();
+        }
         let i = usize::from(n);
-        let slot = match kind {
+        let Some(slot) = (match kind {
             MemoKind::Lfo => self.lfo.get(i),
             MemoKind::Envelope => self.envelope.get(i),
             MemoKind::LfoScale => self.lfo_scale.get(i),
             MemoKind::EnvScale => self.env_scale.get(i),
             MemoKind::Shaped => self.shaped.get(i),
             MemoKind::Blend => self.blend.get(i),
-        };
-        let Some(slot) = slot.filter(|_| self.live.get()) else {
+        }) else {
             return f();
         };
         let (generation, key) = (

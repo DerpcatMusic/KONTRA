@@ -8,8 +8,9 @@ pub(crate) use kontra_effects::processors::{Dsp, Responses, convolver, processor
 use kontra_ir as ir;
 pub use kontra_racks::bus::PreparedRacks;
 pub(crate) use kontra_racks::bus::{
-    PreparedGroupRacks, cache_response, find_plan_response, independent_active_bus_mask,
-    locate_ir_sample, mark_active_buses, sanitize_stems, sanitize_stereo,
+    PreparedGroupRacks, cache_response, find_plan_response, has_audio_stereo,
+    independent_active_bus_mask, locate_ir_sample, mark_active_buses, sanitize_stems,
+    sanitize_stereo,
 };
 pub(crate) use kontra_racks::rack::{Live, Rack};
 use std::any::Any;
@@ -61,7 +62,23 @@ impl Engine {
             }
             std::mem::swap(&mut self.behaviour.knobs, knobs);
         }
+        self.refresh_fx_meters_flag();
         self.refresh_all(None);
+    }
+
+    pub(crate) fn refresh_fx_meters_flag(&mut self) {
+        let has_dyn = |slots: &[Option<ir::Effect>]| {
+            slots.iter().flatten().any(|e| {
+                matches!(
+                    e.kind,
+                    ir::EffectKind::Compressor(_) | ir::EffectKind::Limiter(_)
+                )
+            })
+        };
+        self.has_fx_meters = has_dyn(&self.plan.inserts)
+            || has_dyn(&self.plan.main)
+            || self.plan.buses.iter().any(|b| has_dyn(&b.inserts))
+            || self.groups.iter().any(|g| has_dyn(&g.inserts));
     }
 
     pub(crate) fn apply_group_racks(&mut self, g: &mut PreparedGroupRacks) {
@@ -134,6 +151,7 @@ impl Engine {
                 self.start_rack(i, z, &n, age);
             }
         }
+        self.refresh_fx_meters_flag();
     }
 }
 
@@ -249,18 +267,17 @@ impl Engine {
         };
         let parallel_mask = if !has_group_inputs && self.buses.len() >= pool::BUS_PARALLEL_THRESHOLD
         {
-            independent_active_bus_mask(&self.buses, len)
-        } else {
-            0
-        };
-        let ran_parallel = parallel_mask != 0
-            && pool::with_active_pool(|rt_pool| {
+            pool::with_active_pool(|rt_pool| {
                 if rt_pool.workers() == 0 || pool::is_in_rt_worker() {
-                    return false;
+                    return 0;
+                }
+                let mask = independent_active_bus_mask(&self.buses, len);
+                if mask == 0 {
+                    return 0;
                 }
                 rt_pool.parallel_for_mask_mut(
                     &mut self.buses,
-                    parallel_mask,
+                    mask,
                     pool::BUS_PARALLEL_THRESHOLD,
                     |_bi, bus| {
                         if bus.mono
@@ -278,8 +295,11 @@ impl Engine {
                         bus.rack_preprocessed = true;
                     },
                 );
-                true
-            });
+                mask
+            })
+        } else {
+            0
+        };
         let buses = kontra_racks::graph::Buses {
             buses: &mut self.buses,
             live: &live,
@@ -289,15 +309,12 @@ impl Engine {
         if let Some(active) = stems.get_mut(..count) {
             graph.process(len, self.tempo, Some(buses), active);
         }
-        if ran_parallel {
-            let mut bits = parallel_mask;
-            while bits != 0 {
-                let bi = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
+        if parallel_mask != 0 {
+            for_each_mask_bit(parallel_mask, |bi| {
                 if let Some(bus) = self.buses.get_mut(bi) {
                     bus.rack_preprocessed = false;
                 }
-            }
+            });
         }
         let all_buses_asleep = mark_active_buses(
             &mut self.buses,
@@ -306,56 +323,61 @@ impl Engine {
             &mut self.dirty_buses,
             len,
         );
-        let is_silent = |buf: &[[f32; 2]]| buf.iter().all(|&f| f == [0.0; 2]);
-        for (bi, pb) in self.plan.buses.iter().enumerate() {
-            let Some(ov) = self.bus_outputs.get(bi).copied().flatten() else {
-                continue;
-            };
-            let planned_stem = pb
-                .to_main
-                .then_some(pb.output)
-                .filter(|&s| usize::from(s) < MAX_STEMS);
-            let live_stem = (!matches!(ov, ir::Bus::BYPASS_INSERTS | ir::Bus::DIRECT_MAIN))
-                .then_some(ov)
-                .filter(|&s| usize::from(s) < MAX_STEMS);
-            if planned_stem == live_stem {
-                continue;
-            }
-            let Some(src) = self.buses.get(bi).and_then(|b| b.mix.get(..len)) else {
-                continue;
-            };
-            if is_silent(src) {
-                continue;
-            }
-            if let Some(old_s) = planned_stem
-                && let Some(dst) = stems
-                    .get_mut(usize::from(old_s))
-                    .and_then(|s| s.get_mut(..len))
-            {
-                kontra_dsp::core::simd::mix_scaled_stereo(dst, src, -1.0, -1.0);
-            }
-            if let Some(new_s) = live_stem
-                && let Some(dst) = stems
-                    .get_mut(usize::from(new_s))
-                    .and_then(|s| s.get_mut(..len))
-            {
-                kontra_dsp::core::simd::mix_scaled_stereo(dst, src, 1.0, 1.0);
+        let is_silent = |buf: &[[f32; 2]]| !has_audio_stereo(buf);
+        let has_bus_ov = self.bus_outputs.iter().any(Option::is_some);
+        if has_bus_ov {
+            for (bi, pb) in self.plan.buses.iter().enumerate() {
+                let Some(ov) = self.bus_outputs.get(bi).copied().flatten() else {
+                    continue;
+                };
+                let planned_stem = pb
+                    .to_main
+                    .then_some(pb.output)
+                    .filter(|&s| usize::from(s) < MAX_STEMS);
+                let live_stem = (!matches!(ov, ir::Bus::BYPASS_INSERTS | ir::Bus::DIRECT_MAIN))
+                    .then_some(ov)
+                    .filter(|&s| usize::from(s) < MAX_STEMS);
+                if planned_stem == live_stem {
+                    continue;
+                }
+                let Some(src) = self.buses.get(bi).and_then(|b| b.mix.get(..len)) else {
+                    continue;
+                };
+                if is_silent(src) {
+                    continue;
+                }
+                if let Some(old_s) = planned_stem
+                    && let Some(dst) = stems
+                        .get_mut(usize::from(old_s))
+                        .and_then(|s| s.get_mut(..len))
+                {
+                    kontra_dsp::core::simd::mix_scaled_stereo(dst, src, -1.0, -1.0);
+                }
+                if let Some(new_s) = live_stem
+                    && let Some(dst) = stems
+                        .get_mut(usize::from(new_s))
+                        .and_then(|s| s.get_mut(..len))
+                {
+                    kontra_dsp::core::simd::mix_scaled_stereo(dst, src, 1.0, 1.0);
+                }
             }
         }
+        let has_special_bus = has_bus_ov || self.has_plan_special_bus;
         if let Some(main_span) = stems.first_mut() {
             let main_silent = is_silent(main_span);
             let direct_dirty = std::mem::take(&mut self.direct_bypass_dirty).min(len);
             let bus_out = |outs: &[Option<u8>], bi: usize, pb: &kontra_plan::Bus| {
                 outs.get(bi).copied().flatten().unwrap_or(pb.output)
             };
-            let has_bypass_bus = self.plan.buses.iter().enumerate().any(|(bi, pb)| {
-                bus_out(&self.bus_outputs, bi, pb) == ir::Bus::BYPASS_INSERTS
-                    && self
-                        .buses
-                        .get(bi)
-                        .and_then(|b| b.mix.get(..len))
-                        .is_some_and(|m| !is_silent(m))
-            });
+            let has_bypass_bus = has_special_bus
+                && self.plan.buses.iter().enumerate().any(|(bi, pb)| {
+                    bus_out(&self.bus_outputs, bi, pb) == ir::Bus::BYPASS_INSERTS
+                        && self
+                            .buses
+                            .get(bi)
+                            .and_then(|b| b.mix.get(..len))
+                            .is_some_and(has_audio_stereo)
+                });
             let bypass_silent = direct_dirty == 0 && !has_bypass_bus;
             let taps_silent = self
                 .sends
@@ -368,11 +390,12 @@ impl Engine {
                 && self.rack.is_asleep()
                 && self.sends.iter().all(Rack::is_asleep)
                 && self.main.is_asleep();
-            if !(racks_asleep
-                && all_buses_asleep
-                && self.dirty_groups.is_empty()
-                && self.dirty_buses.is_empty()
-                && self.behaviour.meters.is_settled())
+            if self.has_fx_meters
+                && !(racks_asleep
+                    && all_buses_asleep
+                    && self.dirty_groups.is_empty()
+                    && self.dirty_buses.is_empty()
+                    && self.behaviour.meters.is_settled())
             {
                 self.update_fx_meters(main_span);
             }
@@ -398,21 +421,52 @@ impl Engine {
             } else {
                 if self.rack.active() || self.sends.iter().any(Rack::active) {
                     run_rack(&mut self.rack, main_span, &mut self.taps, main_silent);
-                    for (send, tap) in self.sends.iter_mut().zip(&mut self.taps) {
-                        if let Some(tap) = tap.get_mut(..len).filter(|_| send.active()) {
-                            let s = is_silent(tap);
-                            if run_rack(send, tap, &mut [], s) {
-                                kontra_dsp::core::simd::mix_scaled_stereo(main_span, tap, 1.0, 1.0);
-                            }
+                    let mut send_mask = 0u64;
+                    for (si, (send, tap)) in self.sends.iter_mut().zip(&mut self.taps).enumerate() {
+                        let Some(tap) = tap.get_mut(..len).filter(|_| send.active()) else {
+                            continue;
+                        };
+                        if is_silent(tap) && send.is_asleep() {
+                            send.tick_asleep(len);
+                        } else if si < 64 {
+                            send_mask |= 1u64 << si;
+                        } else {
+                            send.process(tap, &mut [], tempo);
+                            sanitize_stereo(tap);
+                            kontra_dsp::core::simd::mix_scaled_stereo(main_span, tap, 1.0, 1.0);
                         }
                     }
-                }
-                for (bi, pb) in self.plan.buses.iter().enumerate() {
-                    if bus_out(&self.bus_outputs, bi, pb) == ir::Bus::BYPASS_INSERTS
-                        && let Some(src) = self.buses.get(bi).and_then(|b| b.mix.get(..len))
-                    {
-                        kontra_dsp::core::simd::mix_scaled_stereo(main_span, src, 1.0, 1.0);
+                    if send_mask != 0 {
+                        pool::with_active_pool(|rt_pool| {
+                            rt_pool.parallel_for_mask_mut_zip(
+                                &mut self.sends,
+                                &mut self.taps,
+                                send_mask,
+                                2,
+                                |_si, send, tap| {
+                                    if let Some(tap) = tap.get_mut(..len) {
+                                        send.process(tap, &mut [], tempo);
+                                        sanitize_stereo(tap);
+                                    }
+                                },
+                            );
+                        });
+                        for_each_mask_bit(send_mask, |si| {
+                            if let Some(tap) = self.taps.get(si).and_then(|t| t.get(..len)) {
+                                kontra_dsp::core::simd::mix_scaled_stereo(main_span, tap, 1.0, 1.0);
+                            }
+                        });
                     }
+                }
+                if has_special_bus {
+                    mix_special_buses(
+                        &self.plan.buses,
+                        &self.bus_outputs,
+                        &self.buses,
+                        ir::Bus::BYPASS_INSERTS,
+                        main_span,
+                        len,
+                    );
                 }
                 if direct_dirty > 0
                     && let Some(src) = self.direct_bypass_mix.get_mut(..direct_dirty)
@@ -430,12 +484,15 @@ impl Engine {
             let (gain, pan) = (self.instrument.gain * self.expression, self.instrument.pan);
             self.output
                 .process(main_span, gain, self.balance.gains(pan));
-            for (bi, pb) in self.plan.buses.iter().enumerate() {
-                if bus_out(&self.bus_outputs, bi, pb) == ir::Bus::DIRECT_MAIN
-                    && let Some(src) = self.buses.get(bi).and_then(|b| b.mix.get(..len))
-                {
-                    kontra_dsp::core::simd::mix_scaled_stereo(main_span, src, 1.0, 1.0);
-                }
+            if has_special_bus {
+                mix_special_buses(
+                    &self.plan.buses,
+                    &self.bus_outputs,
+                    &self.buses,
+                    ir::Bus::DIRECT_MAIN,
+                    main_span,
+                    len,
+                );
             }
         }
         for (stem_idx, dirty_slot) in self.direct_stem_dirty.iter_mut().enumerate() {
@@ -462,7 +519,7 @@ impl Engine {
                 && aux_gain > 0.0
                 && dirty == 0
                 && let Some(main_src) = stems.first().and_then(|m| m.get(..len))
-                && !main_src.iter().all(|&f| f == [0.0; 2])
+                && has_audio_stereo(main_src)
                 && let Some(dst) = self.aux_mix.get_mut(aux).and_then(|b| b.get_mut(..len))
             {
                 kontra_dsp::core::simd::mix_scaled_stereo(dst, main_src, 1.0, 1.0);
@@ -577,12 +634,18 @@ impl Engine {
     /// Number of background worker threads owned by a handle from [`Self::new_rt_pool_handle`].
     #[must_use]
     pub fn rt_pool_workers(handle: &(dyn Any + Send + Sync)) -> usize {
-        kontra_racks::bus::rt_pool_workers(handle)
+        handle
+            .downcast_ref::<pool::RtPool>()
+            .map_or(0, pool::RtPool::workers)
     }
 
     /// Binds `handle` as the thread-local active RT pool for the duration of `f`.
     pub fn with_rt_pool<R>(handle: &(dyn Any + Send + Sync), f: impl FnOnce() -> R) -> R {
-        kontra_racks::bus::with_rt_pool(handle, f)
+        if let Some(p) = handle.downcast_ref::<pool::RtPool>() {
+            pool::with_pool(p, f)
+        } else {
+            f()
+        }
     }
 
     /// Executes `f(index)` in parallel on `handle` when `num_tasks >= min_tasks`.
@@ -592,7 +655,11 @@ impl Engine {
         min_tasks: usize,
         f: F,
     ) {
-        kontra_racks::bus::rt_pool_parallel_for(handle, num_tasks, min_tasks, f);
+        if let Some(p) = handle.downcast_ref::<pool::RtPool>() {
+            p.parallel_for(num_tasks, min_tasks, f);
+        } else {
+            (0..num_tasks).for_each(f);
+        }
     }
 
     /// Executes `f(index, &mut items[index])` across disjoint slice elements on `handle`.
@@ -602,7 +669,11 @@ impl Engine {
         min_items: usize,
         f: F,
     ) {
-        kontra_racks::bus::rt_pool_parallel_for_mut(handle, items, min_items, f);
+        if let Some(p) = handle.downcast_ref::<pool::RtPool>() {
+            p.parallel_for_mut(items, min_items, f);
+        } else {
+            items.iter_mut().enumerate().for_each(|(i, x)| f(i, x));
+        }
     }
 
     /// Executes `f(index, &mut items[index])` for every set bit in `mask` on `handle`.
@@ -613,7 +684,15 @@ impl Engine {
         min_items: usize,
         f: F,
     ) {
-        kontra_racks::bus::rt_pool_parallel_for_mask_mut(handle, items, mask, min_items, f);
+        if let Some(p) = handle.downcast_ref::<pool::RtPool>() {
+            p.parallel_for_mask_mut(items, mask, min_items, f);
+        } else {
+            for_each_mask_bit(mask, |idx| {
+                if let Some(item) = items.get_mut(idx) {
+                    f(idx, item);
+                }
+            });
+        }
     }
 
     /// Executes `f(index, &mut a[index], &mut b[index])` for every set bit in `mask` on `handle`.
@@ -629,7 +708,15 @@ impl Engine {
         min_items: usize,
         f: F,
     ) {
-        kontra_racks::bus::rt_pool_parallel_for_mask_mut_zip(handle, a, b, mask, min_items, f);
+        if let Some(p) = handle.downcast_ref::<pool::RtPool>() {
+            p.parallel_for_mask_mut_zip(a, b, mask, min_items, f);
+        } else {
+            for_each_mask_bit(mask, |idx| {
+                if let (Some(ia), Some(ib)) = (a.get_mut(idx), b.get_mut(idx)) {
+                    f(idx, ia, ib);
+                }
+            });
+        }
     }
 
     /// Partitions `0..count` into deterministic contiguous chunks on `handle`, returning
@@ -640,7 +727,14 @@ impl Engine {
         min_per_worker: usize,
         f: F,
     ) -> usize {
-        kontra_racks::bus::rt_pool_parallel_voice_chunks(handle, count, min_per_worker, f)
+        if let Some(p) = handle.downcast_ref::<pool::RtPool>() {
+            pool::parallel_voice_chunks(p, count, min_per_worker, f)
+        } else if count == 0 {
+            0
+        } else {
+            f(0, 0..count);
+            1
+        }
     }
 
     /// Activates hardware FTZ+DAZ (`DenormalGuard`) on the calling thread for the duration of `f`.
@@ -655,5 +749,31 @@ impl Engine {
     #[inline]
     pub fn is_in_rt_worker() -> bool {
         pool::is_in_rt_worker()
+    }
+}
+
+#[inline]
+fn for_each_mask_bit(mut bits: u64, mut f: impl FnMut(usize)) {
+    while bits != 0 {
+        f(bits.trailing_zeros() as usize);
+        bits &= bits - 1;
+    }
+}
+
+#[inline]
+fn mix_special_buses(
+    plan_buses: &[kontra_plan::Bus],
+    bus_outputs: &[Option<u8>],
+    buses: &[crate::buses::BusState],
+    target: u8,
+    dst: &mut [[f32; 2]],
+    len: usize,
+) {
+    for (bi, pb) in plan_buses.iter().enumerate() {
+        if bus_outputs.get(bi).copied().flatten().unwrap_or(pb.output) == target
+            && let Some(src) = buses.get(bi).and_then(|b| b.mix.get(..len))
+        {
+            kontra_dsp::core::simd::mix_scaled_stereo(dst, src, 1.0, 1.0);
+        }
     }
 }
