@@ -69,6 +69,7 @@ pub(crate) struct InstanceStats {
     read_errors: AtomicU64,
     requests_refused: AtomicU64,
     bytes_read: AtomicU64,
+    pinned_bytes_read: AtomicU64,
 }
 
 struct Shared {
@@ -326,6 +327,11 @@ impl Store {
     }
 
     #[must_use]
+    pub fn pinned_bytes_read(&self) -> u64 {
+        self.stats.pinned_bytes_read.load(Ordering::Relaxed)
+    }
+
+    #[must_use]
     pub fn stats(&self) -> StreamStats {
         self.client().stats()
     }
@@ -459,10 +465,11 @@ impl Store {
 
         let lanes = std::thread::available_parallelism().map_or(4, |n| n.get() * 3);
         let progress = self.progress.as_deref();
+        let stats = self.stats.as_ref();
         let read = parallel_for(&jobs, lanes, |(i, run)| {
             let result = requests.get(*i).map_or_else(
                 || Err(io::ErrorKind::InvalidInput.into()),
-                |r| read_run(&*r.source, r.key.fmt, r.frames, run, max_frame_bytes),
+                |r| read_run(&*r.source, r.key.fmt, r.frames, run, max_frame_bytes, stats),
             );
             if let (Some(progress), Ok(pages)) = (progress, &result) {
                 progress.samples(pages.iter().map(|p| p.bytes().len() as u64).sum());
@@ -551,6 +558,7 @@ impl Store {
             jobs,
             max_frame_bytes: self.core.max_frame_bytes,
             shared: Arc::clone(&self.pinned),
+            stats: Arc::clone(&self.stats),
         })
     }
 }
@@ -693,6 +701,7 @@ fn read_run(
     frames: u64,
     run: &Range<usize>,
     max_frame_bytes: usize,
+    stats: &InstanceStats,
 ) -> io::Result<Vec<Page>> {
     let size = 1u64 << page_shift(fmt.bytes_per_frame(), max_frame_bytes);
     let (first, end) = (run.start as u64 * size, (run.end as u64 * size).min(frames));
@@ -703,6 +712,7 @@ fn read_run(
     };
     if let Ok(pages) = &read {
         let bytes = pages.iter().map(|p| p.bytes().len() as u64).sum();
+        stats.pinned_bytes_read.fetch_add(bytes, Ordering::Relaxed);
         PINNED_READ.fetch_add(bytes, Ordering::Relaxed);
     }
     read
@@ -728,6 +738,7 @@ pub struct Heads {
     jobs: Vec<HeadJob>,
     max_frame_bytes: usize,
     shared: SharedPages,
+    stats: Arc<InstanceStats>,
 }
 
 impl Heads {
@@ -739,6 +750,7 @@ impl Heads {
                 sample.frames,
                 run,
                 self.max_frame_bytes,
+                self.stats.as_ref(),
             );
             for (page, data) in run.clone().zip(read.into_iter().flatten()) {
                 let blocks = matches!(data, Page::Blocks(_));

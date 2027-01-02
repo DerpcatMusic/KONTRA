@@ -778,7 +778,6 @@ velocities = [1, 127]
 mod toontrack_kit {
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
-    use std::sync::Mutex;
     use std::time::Instant;
 
     use kontra_engine::ir::{ParamAddr, Scope};
@@ -786,10 +785,6 @@ mod toontrack_kit {
     use kontra_host::rack::{Rack, Store, StoreConfig};
     use kontra_host::state::Saved;
     use kontra_ui_model as ui;
-
-    // Serialize tests in this binary so process-global `kontra_stream::pinned_bytes_read()`
-    // deltas measure one test at a time cleanly.
-    static IO_METER_LOCK: Mutex<()> = Mutex::new(());
 
     fn tiny_png(w: u32, h: u32) -> Vec<u8> {
         // Minimal uncompressed valid RGBA PNG built directly (no extra dev-dep needed).
@@ -994,7 +989,6 @@ Position "Snare" 1 {
 
     #[test]
     fn cross_format_script_edit_on_drum_preset() {
-        let _guard = IO_METER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = crate::support::TempDir::new("script-drum");
         // 20-bit source. Use clearly audible peaks for both kit pieces.
         let preset = write_sdx_at_level(&root.join("kit"), 4000);
@@ -1003,16 +997,15 @@ Position "Snare" 1 {
 
     #[test]
     fn drum_swap_retranslates_only_swapped_position_keeps_mixer_edits_and_refreshes_kit_view() {
-        let _guard = IO_METER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join(format!("kontra-swap-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let preset = write_synthetic_sdx(&root);
 
         let store = Store::new(StoreConfig::DEFAULT).unwrap();
         let (mut rack, _audio) = Rack::new(48_000, store, 512);
-        let read0 = kontra_stream::pinned_bytes_read();
+        let read0 = rack.store().pinned_bytes_read();
         rack.load(0, &preset).expect("synthetic SDX loads");
-        let load_bytes = kontra_stream::pinned_bytes_read().saturating_sub(read0);
+        let load_bytes = rack.store().pinned_bytes_read().saturating_sub(read0);
         assert!(load_bytes > 0, "initial load must pin Kick + S1 pages");
 
         // 1. Kit view attached automatically with Note triggers and Rebuild menus.
@@ -1068,10 +1061,10 @@ Position "Snare" 1 {
         rack.set_bus_mute(0, snare_bus, true);
 
         // 3. Swap Snare from S1 -> S2 via Binding::Rebuild path.
-        let read1 = kontra_stream::pinned_bytes_read();
+        let read1 = rack.store().pinned_bytes_read();
         rack.rebuild_option(0, "drum.Snare".into(), "S2".into())
             .expect("drum swap succeeds");
-        let swap_bytes = kontra_stream::pinned_bytes_read().saturating_sub(read1);
+        let swap_bytes = rack.store().pinned_bytes_read().saturating_sub(read1);
 
         let kick_after = zone_lengths_for_key(&rack, 0, 36);
         let snare_after = zone_lengths_for_key(&rack, 0, 38);
@@ -1090,10 +1083,10 @@ Position "Snare" 1 {
         );
 
         // Rebuilding with the same option must reuse 100% of resident pages (0 bytes read).
-        let read2 = kontra_stream::pinned_bytes_read();
+        let read2 = rack.store().pinned_bytes_read();
         rack.rebuild_option(0, "drum.Snare".into(), "S2".into())
             .expect("no-op rebuild succeeds");
-        let noop_bytes = kontra_stream::pinned_bytes_read().saturating_sub(read2);
+        let noop_bytes = rack.store().pinned_bytes_read().saturating_sub(read2);
         assert_eq!(
             noop_bytes, 0,
             "rebuilding an unchanged kit must read 0 pinned bytes from disk"
@@ -1165,7 +1158,6 @@ Position "Snare" 1 {
     /// keeps the bus list, so mixer edits keyed by bus index stay on their bus.
     #[test]
     fn a_user_preset_keeps_drum_swaps() {
-        let _guard = IO_METER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join(format!("kontra-swap-preset-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let kit = write_synthetic_sdx(&root);
@@ -1217,7 +1209,6 @@ Position "Snare" 1 {
 
     #[test]
     fn real_avatar_drum_swap_timing_and_mixer_preservation() {
-        let _guard = IO_METER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(preset) = kontra_format_toontrack::format::installed_library("SL-Avatar")
             .map(|dir| dir.join("SampleProjs/EZDrummer.s20"))
             .filter(|p| p.is_file())
@@ -1229,11 +1220,11 @@ Position "Snare" 1 {
 
         let store = Store::new(StoreConfig::DEFAULT).unwrap();
         let (mut rack, _audio) = Rack::new(48_000, store, 512);
-        let read0 = kontra_stream::pinned_bytes_read();
+        let read0 = rack.store().pinned_bytes_read();
         let t0 = Instant::now();
         rack.load(0, preset).expect("EZDrummer.s20 loads");
         let load_ms = t0.elapsed().as_secs_f64() * 1e3;
-        let load_bytes = kontra_stream::pinned_bytes_read().saturating_sub(read0);
+        let load_bytes = rack.store().pinned_bytes_read().saturating_sub(read0);
 
         let kick_before = zone_lengths_for_key(&rack, 0, 36);
         let snare_before = zone_lengths_for_key(&rack, 0, 38);
@@ -1254,12 +1245,12 @@ Position "Snare" 1 {
         rack.set_bus_mute(0, snare_bus, true);
 
         // Swap Snare from 14ROG -> 14LBB1 (Ludwig Black Beauty).
-        let read1 = kontra_stream::pinned_bytes_read();
+        let read1 = rack.store().pinned_bytes_read();
         let t1 = Instant::now();
         rack.rebuild_option(0, "drum.Snare".into(), "14LBB1".into())
             .expect("Avatar Snare swap succeeds");
         let swap1_ms = t1.elapsed().as_secs_f64() * 1e3;
-        let swap1_bytes = kontra_stream::pinned_bytes_read().saturating_sub(read1);
+        let swap1_bytes = rack.store().pinned_bytes_read().saturating_sub(read1);
 
         let kick_after = zone_lengths_for_key(&rack, 0, 36);
         let snare_after = zone_lengths_for_key(&rack, 0, 38);
@@ -1271,12 +1262,12 @@ Position "Snare" 1 {
         );
 
         // Second swap (14LBB1 -> 14SLL) to measure warm swap latency.
-        let read2 = kontra_stream::pinned_bytes_read();
+        let read2 = rack.store().pinned_bytes_read();
         let t2 = Instant::now();
         rack.rebuild_option(0, "drum.Snare".into(), "14SLL".into())
             .expect("Second Avatar Snare swap succeeds");
         let swap2_ms = t2.elapsed().as_secs_f64() * 1e3;
-        let swap2_bytes = kontra_stream::pinned_bytes_read().saturating_sub(read2);
+        let swap2_bytes = rack.store().pinned_bytes_read().saturating_sub(read2);
         assert!(
             swap2_bytes < load_bytes / 4,
             "swap2 must reuse resident samples (read {swap2_bytes} B vs initial {load_bytes} B)"
