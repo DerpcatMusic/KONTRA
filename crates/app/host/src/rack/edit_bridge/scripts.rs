@@ -159,7 +159,8 @@ fn prepare(
     }
     let values = next.saved.get(origin).map_or(&[][..], Vec::as_slice);
     while plan.scripts.len() <= idx {
-        plan.scripts.push(empty_inert_script_plan());
+        let place = (es.script_contexts.get(plan.scripts.len())).and_then(|c| c.place);
+        plan.push_script(empty_inert_script_plan(), place);
     }
     while next.vars.len() <= idx {
         let i = next.vars.len();

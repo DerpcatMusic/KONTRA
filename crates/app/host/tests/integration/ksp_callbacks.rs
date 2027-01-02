@@ -2270,6 +2270,150 @@ mod callbacks {
         }
     }
 
+    /// An instrument of KSP scripts, each at (instrument of the chain, slot).
+    fn placed(scripts: &[(usize, usize, &str)], folded: bool) -> Engine {
+        let places = (scripts.iter().filter(|_| folded))
+            .map(|&(of, slot, _)| (of, slot))
+            .collect();
+        placed_at(scripts, places).0
+    }
+    /// The same with the places given apart, and whether they were reported.
+    fn placed_at(
+        scripts: &[(usize, usize, &str)],
+        script_places: Vec<(usize, usize)>,
+    ) -> (Engine, bool) {
+        use kontra_engine::ir;
+        let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let instrument = ir::Instrument {
+            scripts: (scripts.iter())
+                .map(|&(_, slot, source)| ir::Script {
+                    name: String::new(),
+                    slot,
+                    dialect: ir::Dialect::Ksp,
+                    source: source.into(),
+                    saved: vec![],
+                    data: vec![],
+                    links: vec![],
+                    container: None,
+                    player: false,
+                    midi_channel: None,
+                })
+                .collect(),
+            script_places,
+            ..ir::Instrument::DEFAULT
+        };
+        let loaded = kontra_host::instrument::build(instrument, RATE, &mut store);
+        let reported = (loaded.diagnostics.iter()).any(|d| d.feature == "script places");
+        let engine = Engine::new(Arc::new(loaded.plan), store.client(), RATE);
+        (engine, reported)
+    }
+    const PASS_ON: &str = "on note
+            ignore_event($EVENT_ID)
+            play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, -1)
+        end on";
+    const WHENCE: &str = "on note
+            message($CURRENT_SCRIPT_SLOT & \":\" & get_event_par($EVENT_ID, $EVENT_PAR_SOURCE))
+        end on";
+    /// Slot 0 is empty: the scripts after it keep their numbers.
+    #[test]
+    fn a_script_counts_the_empty_slots_before_it() {
+        let mut e = placed(&[(0, 1, PASS_ON), (0, 3, WHENCE)], false);
+        level(&mut e, &[on(60)]);
+        assert_eq!(e.last_message(), "3:1");
+    }
+    /// Players folded in front of a synth: each counts its own slots, and a
+    /// note from the one before it comes from outside.
+    #[test]
+    fn a_folded_players_note_comes_from_outside() {
+        let mut e = placed(&[(0, 0, PASS_ON), (1, 1, WHENCE)], true);
+        level(&mut e, &[on(60)]);
+        assert_eq!(e.last_message(), "1:-1");
+        let mut e = placed(&[(0, 0, PASS_ON), (1, 1, PASS_ON), (1, 2, WHENCE)], true);
+        level(&mut e, &[on(60)]);
+        assert_eq!(e.last_message(), "2:1");
+    }
+
+    /// `$CURRENT_SCRIPT_SLOT` as an address reaches the script's own channel gate.
+    #[test]
+    fn a_script_gates_its_own_midi_channel_by_its_slot() {
+        let gate = "on note
+            set_engine_par($ENGINE_PAR_MIDI_CHANNEL, 5, -1, $CURRENT_SCRIPT_SLOT, -1)
+            message(get_engine_par($ENGINE_PAR_MIDI_CHANNEL, -1, -1, -1))
+        end on";
+        let mut e = placed(&[(0, 0, PASS_ON), (1, 2, gate)], true);
+        level(&mut e, &[on(60)]);
+        assert_eq!(e.last_message(), "5");
+        assert_eq!((e.script_channel(0), e.script_channel(1)), (None, Some(5)));
+        let init = "on init
+            set_engine_par($ENGINE_PAR_MIDI_CHANNEL, 5, -1, $CURRENT_SCRIPT_SLOT, -1)
+        end on";
+        let e = placed(&[(0, 0, PASS_ON), (1, 2, init)], true);
+        assert_eq!((e.script_channel(0), e.script_channel(1)), (None, Some(5)));
+        // Slots that repeat are no slots (a file that left them out): places count.
+        let mut e = placed(&[(0, 0, PASS_ON), (0, 0, gate)], false);
+        level(&mut e, &[on(60)]);
+        assert_eq!(e.last_message(), "5");
+        assert_eq!((e.script_channel(0), e.script_channel(1)), (None, Some(5)));
+    }
+    /// Places that repeat, are missing or are too large are reported, and the
+    /// scripts count in order.
+    #[test]
+    fn unusable_script_places_are_reported_and_counted_in_order() {
+        let gate = "on note
+            set_engine_par($ENGINE_PAR_MIDI_CHANNEL, 5, -1, $CURRENT_SCRIPT_SLOT, -1)
+            message($CURRENT_SCRIPT_SLOT)
+        end on";
+        let scripts = [(0, 0, PASS_ON), (0, 1, gate)];
+        for places in [
+            vec![(0, 0), (0, 0)],
+            vec![(0, 1)],
+            vec![(256, 0), (255, 0)],
+            vec![(0, 0), (0, 1), (0, 2)],
+        ] {
+            let (mut e, reported) = placed_at(&scripts, places.clone());
+            level(&mut e, &[on(60)]);
+            assert_eq!(e.last_message(), "1", "{places:?}");
+            let gates = (e.script_channel(0), e.script_channel(1));
+            assert_eq!(gates, (None, Some(5)), "{places:?}");
+            assert!(reported, "{places:?}");
+        }
+        let (mut e, reported) = placed_at(&[(0, 300, PASS_ON), (0, 400, gate)], vec![]);
+        level(&mut e, &[on(60)]);
+        assert_eq!((e.last_message(), reported), ("1", true));
+        // Left out, so all 0: nothing to report.
+        assert!(!placed_at(&[(0, 0, PASS_ON), (0, 0, gate)], vec![]).1);
+        assert!(!placed_at(&scripts, vec![(0, 2), (1, 0)]).1);
+        // Only scripts that compile count, so many broken ones use up no slots.
+        let mut many = vec![(0, 0, "on init"); 255];
+        many.extend(scripts.map(|(of, _, source)| (of, 0, source)));
+        let mut e = placed_at(&many, vec![]).0;
+        level(&mut e, &[on(60)]);
+        assert_eq!((e.script_channel(0), e.script_channel(1)), (None, Some(5)));
+    }
+    #[test]
+    fn a_channel_gate_on_an_empty_slot_is_not_kept() {
+        let gate = "on note
+            set_engine_par($ENGINE_PAR_MIDI_CHANNEL, 5, -1, 1, -1)
+            message(get_engine_par($ENGINE_PAR_MIDI_CHANNEL, -1, 1, -1))
+        end on";
+        let mut e = placed(&[(0, 3, gate)], false);
+        level(&mut e, &[on(60)]);
+        assert_eq!(e.last_message(), "-1");
+        assert_eq!(e.script_channel(1), None);
+    }
+    /// From outside a script (a multi's script through the rack) a gate is
+    /// addressed by the script's place in the plan.
+    #[test]
+    fn the_rack_addresses_a_channel_gate_by_place() {
+        use kontra_engine::EnginePar;
+        let mut e = placed(&[(0, 0, PASS_ON), (1, 0, WHENCE)], true);
+        level(&mut e, &[on(60)]);
+        assert!(e.set_resolved_engine_par(EnginePar::MidiChannel, 5, -1, 1, -1));
+        assert_eq!((e.script_channel(0), e.script_channel(1)), (None, Some(5)));
+        let read = e.get_resolved_engine_par(EnginePar::MidiChannel, -1, 1, -1);
+        assert_eq!(read, Some(5));
+    }
+
     /// `get_folder` returns prepared library, patch, factory, and resource-container
     /// directories, or empty string when unset, with zero unhandled actions.
     #[test]

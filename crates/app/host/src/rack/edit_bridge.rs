@@ -6605,6 +6605,44 @@ mod lane_d_tests {
         }
     }
 
+    /// A script added after imported ones belongs to the last one's
+    /// instrument, in a slot no other script there has.
+    #[test]
+    fn an_added_script_gets_a_slot_of_its_own() {
+        for (places, added) in [
+            (vec![(1, 3)], (1, 4)),
+            (vec![(0, 7), (1, 3), (1, 0)], (1, 4)),
+            (vec![(1, 0), (1, 255)], (1, 1)),
+        ] {
+            let (mut rack, mut audio) = build_rack_with_sine("added_script_place");
+            let slot = places.len();
+            let id = u8::try_from(slot).unwrap();
+            let part = rack.parts[0].as_mut().unwrap();
+            let mut plan = part.plan.as_deref().cloned().unwrap();
+            plan.scripts = (0..slot).map(|_| empty_inert_script_plan()).collect();
+            plan.script_places.clone_from(&places);
+            part.plan = Some(Arc::new(plan));
+            for op in [
+                EditOp::SetScriptLanguage {
+                    slot: id,
+                    language: "Luau".to_owned(),
+                },
+                EditOp::SetScriptSource {
+                    slot: id,
+                    source: "function onNote(e) end".to_owned(),
+                },
+                EditOp::RecompileScript { slot: id },
+            ] {
+                assert!(rack.apply_editor_op(0, 0, op).is_some());
+            }
+            pump(&mut rack, &mut audio, 2);
+            let plan = rack.parts[0].as_ref().unwrap().plan.as_ref().unwrap();
+            assert_eq!(plan.scripts.len(), slot + 1);
+            assert_eq!(plan.script_places[..slot], places);
+            assert_eq!(plan.script_places[slot], added);
+        }
+    }
+
     #[test]
     fn loop_modes_empty_add_zone_savedelta_slices_mpe_audio_and_undo_fidelity() {
         let dir = std::env::temp_dir().join(format!(
@@ -9219,6 +9257,35 @@ mod lane_d_tests {
         rack.undo_edit(0).unwrap();
         pump(&mut rack, &mut audio, 3);
         check_failure(&rack);
+    }
+
+    /// Scripts that did not compile keep their slots: once repaired they
+    /// answer to them, though they run after the ones that did.
+    #[test]
+    fn a_repaired_script_keeps_its_slot() {
+        let (mut rack, _audio) = Rack::new(RATE, Store::new(StoreConfig::DEFAULT).unwrap(), BLOCK);
+        let fine = "function onNote(e) postEvent(e) end";
+        let broken = "function broken(";
+        rack.load_ir(
+            0,
+            ir::Instrument {
+                scripts: [(broken, 1), (fine, 3), (broken, 5)]
+                    .map(|(source, slot)| imported_script(source, ir::Dialect::Lua, slot))
+                    .into(),
+                ..ir::Instrument::DEFAULT
+            },
+            None,
+        )
+        .unwrap();
+        let places = |rack: &Rack| {
+            let plan = rack.part(0).unwrap().plan.as_ref().unwrap();
+            plan.script_places.clone()
+        };
+        assert_eq!(places(&rack), [(0, 3)]);
+        compile_slot(&mut rack, 1, "Luau", fine);
+        assert_eq!(places(&rack), [(0, 3), (0, 1)]);
+        compile_slot(&mut rack, 3, "Luau", fine);
+        assert_eq!(places(&rack), [(0, 3), (0, 1), (0, 5), (0, 6)]);
     }
 
     #[test]

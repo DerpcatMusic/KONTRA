@@ -1412,6 +1412,10 @@ pub struct Plan {
     /// The instrument's scripts in slot order: an event passes through each
     /// in turn, and a note one plays only through those after it.
     pub scripts: Vec<ScriptPlan>,
+    /// By script: (which instrument of the chain it belongs to, its slot
+    /// there), as scripts count them. One without an entry is the first's,
+    /// at its place in [`Self::scripts`].
+    pub script_places: Vec<(u8, u8)>,
     /// Effects on everything, by slot.
     pub inserts: Vec<Option<ir::Effect>>,
     /// Send effects, by send slot, and the main rack after them.
@@ -1611,6 +1615,72 @@ impl Plan {
         })
     }
 
+    /// The slot script `index` counts as its own.
+    #[must_use]
+    pub fn script_slot(&self, index: u8) -> u8 {
+        self.script_place(index).1
+    }
+
+    /// The slot of the script that played a note, as script `reader` counts
+    /// it; -1 from another instrument of the chain. `first` is the first
+    /// script that note passes, so the one after its player.
+    #[must_use]
+    pub fn note_source(&self, first: u8, reader: u8) -> i32 {
+        first.checked_sub(1).map_or(-1, |player| {
+            let (of, slot) = self.script_place(player);
+            let same = of == self.script_place(reader).0;
+            if same { i32::from(slot) } else { -1 }
+        })
+    }
+
+    /// The index in [`Self::scripts`] of what script `reader` calls `slot`;
+    /// its own for a negative one.
+    #[must_use]
+    pub fn script_index(&self, slot: i32, reader: u8) -> u8 {
+        let Ok(slot) = u8::try_from(slot) else {
+            return reader;
+        };
+        let place = (self.script_place(reader).0, slot);
+        let count = u8::try_from(self.scripts.len()).unwrap_or(u8::MAX);
+        (0..count)
+            .find(|&i| self.script_place(i) == place)
+            .unwrap_or(u8::MAX)
+    }
+
+    /// Adds a script after the last one, at `place` (the instrument of the
+    /// chain and the slot there), or else in the last one's instrument, in
+    /// its next free slot.
+    pub fn push_script(&mut self, script: ScriptPlan, place: Option<(u8, u8)>) {
+        let count = u8::try_from(self.scripts.len()).unwrap_or(u8::MAX);
+        let next = count.checked_sub(1).map_or((0, 0), |last| {
+            let of = self.script_place(last).0;
+            let used = |slot| (0..count).any(|i| self.script_place(i) == (of, slot));
+            let top = (0..=u8::MAX).rev().find(|&slot| used(slot)).unwrap_or(0);
+            let free = (top..=u8::MAX).chain(0..top).find(|&slot| !used(slot));
+            (of, free.unwrap_or(u8::MAX))
+        });
+        self.script_places = (0..count)
+            .map(|i| self.script_place(i))
+            .chain([place.unwrap_or(next)])
+            .collect();
+        self.scripts.push(script);
+    }
+
+    /// The script `slot` means to a caller (its script, whether a callback
+    /// runs): a callback counts its instrument's slots, the rack counts
+    /// places in [`Self::scripts`]. The caller's own for a negative one.
+    #[must_use]
+    pub fn script_at(&self, slot: i32, (own, in_callback): (u8, bool)) -> u8 {
+        if in_callback {
+            return self.script_index(slot, own);
+        }
+        u8::try_from(slot).unwrap_or(own)
+    }
+
+    fn script_place(&self, index: u8) -> (u8, u8) {
+        (self.script_places.get(usize::from(index)).copied()).unwrap_or((0, index))
+    }
+
     /// Note-table entries for a voice limit: a held or stolen note keeps its
     /// entry, so at least one per voice, 128 at least. The queue holds four per note.
     // ponytail: capped at 4096 (per-note group masks); raise if a library plays more.
@@ -1656,6 +1726,7 @@ impl Plan {
             // Room for every task a script may park ([`kontra_vm::TASKS`]).
             queue: (4 * Self::notes_for(voices)).max(1024) + kontra_vm::TASKS,
             scripts: Vec::new(),
+            script_places: Vec::new(),
             inserts: Vec::new(),
             sends: Vec::new(),
             main: Vec::new(),

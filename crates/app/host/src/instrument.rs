@@ -537,6 +537,22 @@ fn compile_ksp(
     Ok(script)
 }
 
+/// Each script's (instrument of the chain, slot there); none if the file's
+/// numbers do not tell the scripts apart, as when it leaves the slots out.
+fn script_places(instrument: &ir::Instrument) -> Option<Vec<(u8, u8)>> {
+    let given = &instrument.script_places;
+    let places: Vec<(usize, usize)> = if given.is_empty() {
+        instrument.scripts.iter().map(|s| (0, s.slot)).collect()
+    } else {
+        given.clone()
+    };
+    let places = (places.into_iter())
+        .map(|(of, slot)| Some((u8::try_from(of).ok()?, u8::try_from(slot).ok()?)))
+        .collect::<Option<Vec<_>>>()?;
+    let distinct: std::collections::HashSet<_> = places.iter().collect();
+    (places.len() == instrument.scripts.len() && distinct.len() == places.len()).then_some(places)
+}
+
 /// A failed import has no plan. Bind files before compilation so repairing it
 /// gets the same library and project paths as a successful initial load.
 #[cfg(feature = "compat")]
@@ -567,6 +583,9 @@ pub(crate) struct ScriptContext {
     pub dialect: ir::Dialect,
     data: Vec<(String, Vec<u8>)>,
     pub midi_channel: Option<u8>,
+    /// Which instrument of the chain it belongs to and its slot there, if the
+    /// file tells.
+    pub place: Option<(u8, u8)>,
     #[cfg(feature = "compat")]
     links: Vec<ir::CcLink>,
     #[cfg(feature = "compat")]
@@ -657,6 +676,7 @@ impl ScriptContext {
             knob_mods: Vec::new(),
             dialect,
             midi_channel,
+            place: None,
             data: Vec::new(),
             #[cfg(feature = "compat")]
             links: Vec::new(),
@@ -811,6 +831,7 @@ pub(crate) fn build_with_saves(
             kontra_format_kontakt::Resources::open_preferring(p, preferred_container.as_deref()),
         ))
     });
+    let places = script_places(&instrument);
     // Readers and preparation can report the same missing sample group.
     // Preserve differing counts, examples and severity, even in one directory.
     for diagnostic in instrument.diagnostics {
@@ -853,6 +874,15 @@ pub(crate) fn build_with_saves(
             });
         }
     }
+    let too_large = |s: &ir::Script| u8::try_from(s.slot).is_err();
+    let stated = !instrument.script_places.is_empty() || instrument.scripts.iter().any(too_large);
+    if places.is_none() && stated {
+        diagnostics.push(ir::Diagnostic {
+            impact: ir::Impact::Audible,
+            feature: "script places".into(),
+            detail: "missing, repeated or too large; the scripts are counted in order".into(),
+        });
+    }
     for (n, script) in instrument.scripts.into_iter().enumerate() {
         let slot_id = if distinct_slots { script.slot } else { n };
         let display_name = if script.name.is_empty() {
@@ -862,6 +892,7 @@ pub(crate) fn build_with_saves(
         };
         let mut context = ScriptContext::empty(n, script.dialect, script.midi_channel);
         context.data = script.data;
+        context.place = places.as_ref().and_then(|places| places.get(n).copied());
         context.knob_mods = knob_mods.remove(&n).unwrap_or_default();
         if script.dialect == ir::Dialect::Lua {
             match context.lua(&script.source, &script.saved, rate) {
@@ -878,7 +909,7 @@ pub(crate) fn build_with_saves(
                     lua_runtimes.push((channel, dir));
                     persist.push(crate::persist::Vars::lua(n, &ui));
                     pages.push(Some(ui));
-                    plan.scripts.push(planned);
+                    plan.push_script(planned, context.place);
                     script_contexts.push(context);
                     script_meta.push((display_name.clone(), "Luau".to_owned(), script.source));
                     script_statuses.push(ScriptSlotStatus {
@@ -999,7 +1030,7 @@ pub(crate) fn build_with_saves(
                             });
                         }
                     }
-                    plan.scripts.push(planned);
+                    plan.push_script(planned, context.place);
                     script_meta.push((display_name.clone(), "KSP".to_owned(), source.into_owned()));
                     symbols.push(compiled.symbols.clone().into_boxed_slice());
                     let start = Instant::now();
