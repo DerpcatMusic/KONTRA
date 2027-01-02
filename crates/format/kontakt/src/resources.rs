@@ -165,7 +165,13 @@ impl Resources {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|raw| {
-                let norm = kontra_format::paths::normalize_separators(raw);
+                let mut norm = kontra_format::paths::normalize_separators(raw);
+                // Some presets name the container's index (`.nkc`) in its place,
+                // which may be missing.
+                if norm.to_ascii_lowercase().ends_with(".nkc") {
+                    norm.truncate(norm.len() - 1);
+                    norm.push('r');
+                }
                 if let Some(resolved) = resolve_preferred_container(&path, &root_canon, &norm) {
                     let canon = resolved.canonicalize().unwrap_or_else(|_| resolved.clone());
                     if seen.insert(canon.clone()) {
@@ -175,6 +181,11 @@ impl Resources {
                             .extension()
                             .is_some_and(|e| e.eq_ignore_ascii_case("nkr"))
                         {
+                            loose_sources.extend(
+                                folder_beside(&canon)
+                                    .filter(|p| seen.insert(p.clone()))
+                                    .map(Source::Loose),
+                            );
                             archive_sources.extend(open_nkr(&canon, shared, &mut unreadable));
                         }
                     }
@@ -227,6 +238,11 @@ impl Resources {
                 if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("nkr"))
                     && seen.insert(p.canonicalize().unwrap_or_else(|_| p.clone()))
                 {
+                    loose_sources.extend(
+                        folder_beside(&p)
+                            .filter(|p| seen.insert(p.clone()))
+                            .map(Source::Loose),
+                    );
                     archive_sources.extend(open_nkr(&p, shared, &mut unreadable));
                 }
             }
@@ -234,7 +250,8 @@ impl Resources {
 
         // If `preferred` wasn't directly resolved by relative path (e.g. stored
         // with a foreign OS prefix), promote the matching `.nkr` ahead of other
-        // archives, while keeping loose `Resources/` folders first overall.
+        // archives and the folder beside it ahead of other folders, while
+        // keeping loose `Resources/` folders first overall.
         if let Some(want_name) = preferred_name
             && !want_name.is_empty()
             && let Some(pos) = archive_sources.iter().position(|s| match s {
@@ -243,8 +260,16 @@ impl Resources {
                     .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(&want_name)),
                 _ => false,
             })
-            && pos > 0
         {
+            if let Some(Source::Nkr(_, _, _, nkr)) = archive_sources.get(pos)
+                && let Some(folder) = folder_beside(nkr)
+                && let Some(at) = loose_sources.iter().position(|s| {
+                    matches!(s, Source::Loose(p) if p.canonicalize().is_ok_and(|p| p == folder))
+                })
+            {
+                let preferred_folder = loose_sources.remove(at);
+                loose_sources.insert(0, preferred_folder);
+            }
             let preferred_src = archive_sources.remove(pos);
             archive_sources.insert(0, preferred_src);
         }
@@ -319,7 +344,14 @@ impl Resources {
         let matches = |stored: &str| {
             format!("/{}", stored.replace(['|', '\\'], "/").to_ascii_lowercase()).ends_with(&want)
         };
-        let cap_u64 = max_bytes.map_or(LIMIT, |m| (m as u64).min(LIMIT));
+        // Large animated wallpaper strips can exceed the general resource
+        // budget. The picture decoder bounds decoded frames separately and can
+        // read non-interlaced strips row by row.
+        let member_limit = if want.starts_with("/pictures/") && want.ends_with(".png") {
+            48 << 20
+        } else {
+            LIMIT
+        };
         let mut first_error: Option<String> = None;
         for i in 0..self.sources.len() {
             let Some(source) = self.sources.get_mut(i) else {
@@ -330,18 +362,10 @@ impl Resources {
                     let Some(path) = loose_file_or_image_leaf(dir, &normalized) else {
                         continue;
                     };
-                    match File::open(&path) {
-                        Ok(f) => {
-                            let mut bytes = Vec::new();
-                            match f.take(cap_u64).read_to_end(&mut bytes) {
-                                Ok(_) => return Ok(Some(bytes)),
-                                Err(e) => {
-                                    first_error.get_or_insert_with(|| format!("read failed: {e}"));
-                                }
-                            }
-                        }
+                    match read_loose(&path, max_bytes, member_limit) {
+                        Ok(bytes) => return Ok(Some(bytes)),
                         Err(e) => {
-                            first_error.get_or_insert_with(|| format!("open failed: {e}"));
+                            first_error.get_or_insert(e);
                         }
                     }
                 }
@@ -375,14 +399,6 @@ impl Resources {
                                 .get_or_insert_with(|| format!("archive member unreadable: {e}"));
                             continue;
                         }
-                    };
-                    // Large animated wallpaper strips can exceed the general
-                    // resource budget. The picture decoder bounds decoded frames
-                    // separately and can read non-interlaced strips row by row.
-                    let member_limit = if want.starts_with("/pictures/") && want.ends_with(".png") {
-                        48 << 20
-                    } else {
-                        LIMIT
                     };
                     if max_bytes.is_none() && entry.size > member_limit {
                         first_error.get_or_insert_with(|| {
@@ -440,12 +456,7 @@ impl Resources {
         else {
             return first_error.map_or(Ok(None), Err);
         };
-        let mut bytes = Vec::new();
-        let file = File::open(wallpaper).map_err(|e| format!("open failed: {e}"))?;
-        file.take(cap_u64)
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("read failed: {e}"))?;
-        Ok(Some(bytes))
+        read_loose(&wallpaper, max_bytes, member_limit).map(Some)
     }
 
     /// The picture an instrument names by its path from the preset
@@ -900,6 +911,30 @@ fn entries(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
+/// The `Resources` folder beside container `nkr`, which Kontakt reads instead
+/// of the container for as long as it is there (KSP manual, Resource Container).
+fn folder_beside(nkr: &Path) -> Option<PathBuf> {
+    entries(nkr.parent()?)
+        .into_iter()
+        .find(|p| named(p, "Resources") && p.is_dir())
+        .map(|p| p.canonicalize().unwrap_or(p))
+}
+
+/// A loose file's first `max_bytes`, or all of it. One over `limit` is refused
+/// for both: its start must not describe a picture another source then supplies.
+fn read_loose(path: &Path, max_bytes: Option<usize>, limit: u64) -> Result<Vec<u8>, String> {
+    let file = File::open(path).map_err(|e| format!("open failed: {e}"))?;
+    let size = file.metadata().map_or(0, |m| m.len());
+    if size > limit {
+        return Err(format!("exceeds {limit}-byte limit ({size} bytes)"));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes.map_or(limit, |n| (n as u64).min(limit)))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("read failed: {e}"))?;
+    Ok(bytes)
+}
+
 /// A loose resource name consists of normal components relative to Resources.
 fn resolve_preferred_container(
     instrument_path: &Path,
@@ -1273,6 +1308,75 @@ fn samples_split_by_microphone_outrank_an_archive_beside_the_preset() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A library still worked on, or unpacked, keeps its files in the `Resources`
+/// folder beside a container with nothing but folders in it.
+#[cfg(test)]
+#[test]
+fn the_resources_folder_beside_a_container_is_read_wherever_the_container_is() {
+    let dir = std::env::temp_dir().join(format!("kontra-kontakt-beside-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let instruments = dir.join("Instruments");
+    let pictures = dir.join("Samples/Resources/Resources/pictures");
+    for d in [&instruments, &pictures] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let nkr = make_plain_nkr_nested(&["Resources", "pictures", "Old.png"], b"old");
+    std::fs::write(dir.join("Samples/Resources/Pack.nkr"), nkr).unwrap();
+    std::fs::write(pictures.join("Dial.png"), b"dial").unwrap();
+    std::fs::write(pictures.join("Old.png"), b"new").unwrap();
+    let preset = instruments.join("Patch.nki");
+    // A preset may name the container by its index file, here or not.
+    for (named, index) in [("Pack.nkr", false), ("Pack.nkc", false), ("Pack.nkc", true)] {
+        if index {
+            std::fs::write(dir.join("Samples/Resources/Pack.nkc"), b"").unwrap();
+        }
+        let named = format!("../Samples/Resources/{named}");
+        let mut res = Resources::open_preferring(&preset, Some(&named));
+        let mut read = |name: &str| res.read(name);
+        assert_eq!(read("pictures/dial.png").as_deref(), Some(&b"dial"[..]));
+        // The folder comes before the container.
+        assert_eq!(read("pictures/Old.png").as_deref(), Some(&b"new"[..]));
+    }
+
+    // The same for a container beside the preset, in a folder of its own.
+    let deep = instruments.join("Main");
+    std::fs::create_dir_all(deep.join("resources/pictures")).unwrap();
+    std::fs::write(deep.join("resources/pictures/Knob.png"), b"knob").unwrap();
+    let nkr = make_plain_nkr_nested(&["Resources", "pictures", "Other.png"], b"other");
+    std::fs::write(deep.join("Beside.nkr"), nkr).unwrap();
+    // The library's root is above, so its own folders do not hold this one.
+    std::fs::write(dir.join("Library.nicnt"), []).unwrap();
+    let mut res = Resources::open(&deep.join("Patch.nki"));
+    assert_eq!(res.read("pictures/Knob.png").as_deref(), Some(&b"knob"[..]));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The container a preset names comes first, and so does the folder beside it,
+/// also when only the name is left of a path from another computer.
+#[cfg(test)]
+#[test]
+fn a_container_named_by_a_foreign_path_leads_with_the_folder_beside_it() {
+    let dir = std::env::temp_dir().join(format!("kontra-kontakt-foreign-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let deep = dir.join("Instruments/Main");
+    for (place, name) in [(dir.join("Resources"), "Alpha"), (deep.clone(), "Zeta")] {
+        let pictures = place.join("Resources/pictures");
+        std::fs::create_dir_all(&pictures).unwrap();
+        std::fs::write(pictures.join("Dial.png"), name).unwrap();
+        let nkr = make_plain_nkr_nested(&["Resources", "pictures", "Old.png"], name.as_bytes());
+        std::fs::write(place.join(format!("{name}.nkr")), nkr).unwrap();
+    }
+    std::fs::write(dir.join("Library.nicnt"), []).unwrap();
+    for named in ["Zeta.nkc", r"F:\Lib\Zeta.nkc", r"F:\Lib\Zeta.nkr"] {
+        let mut res = Resources::open_preferring(&deep.join("Patch.nki"), Some(named));
+        for picture in ["pictures/Dial.png", "pictures/Old.png"] {
+            let bytes = res.read(picture);
+            assert_eq!(bytes.as_deref(), Some(&b"Zeta"[..]), "{named}: {picture}");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[cfg(test)]
 #[test]
 fn containers_and_wallpapers_are_found_where_the_preset_names_them() {
@@ -1418,6 +1522,64 @@ fn archived_picture_png_has_a_separate_bounded_read_budget() {
         } else {
             assert!(full.unwrap_err().contains("exceeds"), "{name}");
         }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A loose file is read whole, under the archive's budgets, or left to the
+/// archive: never cut short.
+#[cfg(test)]
+#[test]
+fn a_loose_file_is_read_whole_or_left_to_the_archive() {
+    let dir = std::env::temp_dir().join(format!("kontra-loose-budget-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let pictures = dir.join("Resources/pictures");
+    std::fs::create_dir_all(&pictures).unwrap();
+    std::fs::create_dir_all(dir.join("Samples")).unwrap();
+    let instrument = dir.join("Patch.nki");
+    std::fs::write(&instrument, []).unwrap();
+    for (name, size, whole) in [
+        ("strip.png", LIMIT + 1, true),
+        ("oversized.png", (48 << 20) + 1, false),
+        ("control.txt", LIMIT + 1, false),
+    ] {
+        let loose = File::create(pictures.join(name)).unwrap();
+        loose.set_len(size).unwrap();
+        let packed = make_plain_nkr_nested(&["Resources", "pictures", name], b"packed");
+        std::fs::write(dir.join(format!("Samples/{name}.nkr")), packed).unwrap();
+        let mut res = Resources::open(&instrument);
+        let path = format!("pictures/{name}");
+        // The start comes from the same file as the whole.
+        let start: &[u8] = if whole { &[0; 4] } else { b"pack" };
+        assert_eq!(res.read_prefix(&path, 4).as_deref(), Some(start), "{name}");
+        let bytes = res.read_checked(&path).unwrap().unwrap();
+        if whole {
+            assert_eq!(bytes.len() as u64, size, "{name}");
+        } else {
+            assert!(bytes == b"packed", "{name}: {} bytes", bytes.len());
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A preset from another computer names its container by a path that is not
+/// here, and maybe by its index file: the container of that name still leads.
+#[cfg(test)]
+#[test]
+fn a_container_named_by_a_foreign_index_path_leads_the_others() {
+    let dir = std::env::temp_dir().join(format!("kontra-foreign-nkc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Instruments")).unwrap();
+    std::fs::create_dir_all(dir.join("Samples")).unwrap();
+    for (name, bytes) in [("Another", b"another"), ("Pack", b"the one")] {
+        let nkr = make_plain_nkr_nested(&["Resources", "pictures", "Dial.png"], bytes);
+        std::fs::write(dir.join(format!("Samples/{name}.nkr")), nkr).unwrap();
+    }
+    let preset = dir.join("Instruments/Patch.nki");
+    for named in ["F:\\Lib\\Pack.nkr", "F:\\Lib\\Pack.NKC"] {
+        let mut res = Resources::open_preferring(&preset, Some(named));
+        let dial = res.read("pictures/Dial.png");
+        assert_eq!(dial.as_deref(), Some(&b"the one"[..]), "{named}");
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
