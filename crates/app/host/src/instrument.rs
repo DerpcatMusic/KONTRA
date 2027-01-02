@@ -1,6 +1,9 @@
 //! Loading an instrument file into a plan the engine plays: the format reads
 //! it into the IR, prepare loads its samples, its script is compiled.
 
+use std::cell::Cell;
+#[cfg(feature = "compat")]
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,8 +36,14 @@ impl<K, V, const N: usize> LruCache<K, V, N> {
         Some(val)
     }
 
-    fn insert(&self, key: K, val: Arc<V>) {
+    fn insert(&self, key: K, val: Arc<V>)
+    where
+        K: PartialEq,
+    {
         let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(at) = guard.iter().position(|(k, _)| k == &key) {
+            guard.remove(at);
+        }
         guard.push((key, val));
         if guard.len() > N {
             guard.remove(0);
@@ -211,11 +220,23 @@ pub(crate) type ReadKey = (
 );
 
 static TRANSLATED: AtomicU64 = AtomicU64::new(0);
-static RECENT_READS: LruCache<ReadKey, ir::Instrument, 4> = LruCache::new();
+static RECENT_READS: LruCache<ReadKey, ir::Instrument, 8> = LruCache::new();
+
+thread_local! {
+    static THREAD_TRANSLATED: Cell<u64> = const { Cell::new(0) };
+    static THREAD_COMPILES: Cell<u64> = const { Cell::new(0) };
+}
 
 #[must_use]
 pub fn reads_translated() -> u64 {
     TRANSLATED.load(Ordering::Relaxed)
+}
+
+/// Number of instrument file translations performed on the calling thread.
+/// Deterministic under parallel tests (unlike the process-wide [`reads_translated`]).
+#[must_use]
+pub fn thread_reads_translated() -> u64 {
+    THREAD_TRANSLATED.with(Cell::get)
 }
 
 #[cfg(feature = "compat")]
@@ -253,6 +274,7 @@ pub(crate) fn recalled(key: &ReadKey) -> Option<ir::Instrument> {
 
 pub(crate) fn remember(key: ReadKey, instrument: &ir::Instrument) {
     TRANSLATED.fetch_add(1, Ordering::Relaxed);
+    THREAD_TRANSLATED.with(|c| c.set(c.get() + 1));
     RECENT_READS.insert(key, Arc::new(instrument.clone()));
 }
 
@@ -399,6 +421,13 @@ pub fn script_compiles() -> u64 {
     COMPILES.load(Ordering::Relaxed)
 }
 
+/// Number of script compilations performed on the calling thread.
+/// Deterministic under parallel tests (unlike the process-wide [`script_compiles`]).
+#[must_use]
+pub fn thread_script_compiles() -> u64 {
+    THREAD_COMPILES.with(Cell::get)
+}
+
 /// GGD Modern & Massive ships its Full Kit / Cymbal page setup with the
 /// Show lines for the click-to-play Ride and Splash buttons commented out
 /// (`{set_control_par(...)}`), leaving only their popout selectors visible.
@@ -433,7 +462,44 @@ type KspKey = (
     Vec<(String, kontra_ksp::ControlKind, Vec<i32>)>,
 );
 #[cfg(feature = "compat")]
-static RECENT_KSP: LruCache<KspKey, kontra_ksp::Script, 8> = LruCache::new();
+static RECENT_KSP: LruCache<KspKey, kontra_ksp::Script, 32> = LruCache::new();
+
+#[cfg(feature = "compat")]
+thread_local! {
+    /// Small per-thread L1 mirror of [`RECENT_KSP`] (shares the same `Arc<Script>`).
+    /// Avoids mutex contention on the loader thread and prevents parallel threads
+    /// from evicting a thread's immediately reused script.
+    static LOCAL_KSP: RefCell<Vec<(KspKey, Arc<kontra_ksp::Script>)>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(feature = "compat")]
+fn ksp_key_matches(
+    (s, c, v): &KspKey,
+    source: &str,
+    set: &[&str],
+    view: &[(&str, kontra_ksp::ControlKind, &[i32])],
+) -> bool {
+    s == source
+        && c.iter().map(String::as_str).eq(set.iter().copied())
+        && v.iter()
+            .map(|(n, k, p)| (n.as_str(), *k, p.as_slice()))
+            .eq(view.iter().copied())
+}
+
+#[cfg(feature = "compat")]
+fn insert_local_ksp(key: KspKey, script: Arc<kontra_ksp::Script>) {
+    const LOCAL_CAP: usize = 4;
+    LOCAL_KSP.with(|cache| {
+        let mut guard = cache.borrow_mut();
+        if let Some(at) = guard.iter().position(|(k, _)| k == &key) {
+            guard.remove(at);
+        }
+        guard.push((key, script));
+        if guard.len() > LOCAL_CAP {
+            guard.remove(0);
+        }
+    });
+}
 
 #[cfg(feature = "compat")]
 fn compile_ksp(
@@ -441,16 +507,23 @@ fn compile_ksp(
     set: &[&str],
     view: &[(&str, kontra_ksp::ControlKind, &[i32])],
 ) -> Result<Arc<kontra_ksp::Script>, kontra_ksp::Error> {
-    if let Some(hit) = RECENT_KSP.get_by(|(s, c, v)| {
-        s == source
-            && c.iter().map(String::as_str).eq(set.iter().copied())
-            && v.iter()
-                .map(|(n, k, p)| (n.as_str(), *k, p.as_slice()))
-                .eq(view.iter().copied())
+    if let Some(hit) = LOCAL_KSP.with(|cache| {
+        let mut guard = cache.borrow_mut();
+        let at = guard
+            .iter()
+            .position(|(k, _)| ksp_key_matches(k, source, set, view))?;
+        let hit = guard.remove(at);
+        let val = Arc::clone(&hit.1);
+        guard.push(hit);
+        Some(val)
     }) {
         return Ok(hit);
     }
+    if let Some(hit) = RECENT_KSP.get_by(|k| ksp_key_matches(k, source, set, view)) {
+        return Ok(hit);
+    }
     COMPILES.fetch_add(1, Ordering::Relaxed);
+    THREAD_COMPILES.with(|c| c.set(c.get() + 1));
     let script = Arc::new(kontra_ksp::compile_with_view(source, set, view)?);
     let key = (
         source.to_owned(),
@@ -459,7 +532,8 @@ fn compile_ksp(
             .map(|&(n, k, p)| (n.to_owned(), k, p.to_vec()))
             .collect(),
     );
-    RECENT_KSP.insert(key, Arc::clone(&script));
+    RECENT_KSP.insert(key.clone(), Arc::clone(&script));
+    insert_local_ksp(key, Arc::clone(&script));
     Ok(script)
 }
 
@@ -604,6 +678,7 @@ impl ScriptContext {
 
     pub fn lua(&self, source: &str, saved: &[String], rate: u32) -> Result<PreparedLua, String> {
         COMPILES.fetch_add(1, Ordering::Relaxed);
+        THREAD_COMPILES.with(|c| c.set(c.get() + 1));
         let mut compiled = kontra_lua::compile(source, &lua_modules(&self.data), saved)?;
         let channel = compiled.enable_runtime();
         channel.set_sample_rate(rate);
@@ -1338,9 +1413,9 @@ mod tests {
         let zones =
             |i: &super::ir::Instrument| i.groups.iter().map(|g| g.zones.len()).sum::<usize>();
         let first = super::read(&path).unwrap();
-        let translated = super::reads_translated();
+        let translated = super::thread_reads_translated();
         assert_eq!(super::read(&path).unwrap(), first);
-        assert_eq!(super::reads_translated(), translated);
+        assert_eq!(super::thread_reads_translated(), translated);
         std::fs::write(
             &path,
             "<region> sample=a.wav lokey=60 hikey=60\n<region> sample=b.wav lokey=61 hikey=61\n",

@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use kontra_host::rack::Rack;
-use kontra_ui::app::{App, Part, PartHealth, ScriptIssue};
+#[cfg(test)]
+use kontra_ui::app::Part;
+use kontra_ui::app::{App, PartHealth, ScriptIssue};
 
 use crate::{KontraParams, Request};
 
@@ -18,14 +20,15 @@ const UI_GAPS: usize = 64;
 const NOT_RECORDED: &str = "Not recorded: script faults of a multi after it loads, \
 artwork never drawn, and sound differences KONTRA cannot detect itself.";
 
-/// Populates [`Part::script_issues`] and [`Part::health_summary`] for `part_idx`
-/// from the loaded part's plan, diagnostics, load summary, runtime script faults,
-/// missing asset log, and multi-slot PerfView metadata on [`Rack`].
-pub(crate) fn populate_part_health(rack: &Rack, part_idx: usize, ui_part: &mut Part) {
+/// Extracts `(script_issues, health_summary)` for `part_idx` from the loaded
+/// part's plan, diagnostics, load summary, runtime script faults, missing asset
+/// log, and multi-slot PerfView metadata on [`Rack`] without allocating a throwaway UI part.
+pub(crate) fn extract_part_health(
+    rack: &Rack,
+    part_idx: usize,
+) -> (Vec<ScriptIssue>, Option<PartHealth>) {
     let Some(part) = rack.parts().get(part_idx).and_then(Option::as_ref) else {
-        ui_part.script_issues.clear();
-        ui_part.health_summary = None;
-        return;
+        return (Vec::new(), None);
     };
 
     let format_label = infer_format_label(part.path.as_deref().or(part.source.as_deref()));
@@ -296,8 +299,14 @@ pub(crate) fn populate_part_health(rack: &Rack, part_idx: usize, ui_part: &mut P
         || health.has_issues()
         || !health.perf_slots.is_empty();
 
-    ui_part.script_issues = script_issues;
-    ui_part.health_summary = has_health_data.then_some(health);
+    (script_issues, has_health_data.then_some(health))
+}
+
+#[cfg(test)]
+pub(crate) fn populate_part_health(rack: &Rack, part_idx: usize, ui_part: &mut Part) {
+    let (issues, summary) = extract_part_health(rack, part_idx);
+    ui_part.script_issues = issues;
+    ui_part.health_summary = summary;
 }
 
 pub(super) fn multi_parent(path: &Path) -> Option<&Path> {

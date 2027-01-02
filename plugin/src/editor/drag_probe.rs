@@ -161,7 +161,7 @@ fn probe(name: &str, path: PathBuf, browser_hidden: bool) {
     );
     let (mut sum_move, mut sum_echo) = (Duration::ZERO, Duration::ZERO);
     let moves = 20;
-    let resolves_before = RESOLVES.load(Ordering::Relaxed);
+    let resolves_before = resolves_count();
     let built_before = kontra_ui::view::widgets_built();
     for k in 1..=moves {
         let p = Vec2::new(from.x, from.y - 3. * k as f32);
@@ -194,7 +194,7 @@ fn probe(name: &str, path: PathBuf, browser_hidden: bool) {
             shown_now(&app),
         );
     }
-    let resolves_delta = RESOLVES.load(Ordering::Relaxed) - resolves_before;
+    let resolves_delta = resolves_count() - resolves_before;
     let built_delta = kontra_ui::view::widgets_built() - built_before;
     println!(
         "{name}: mean move frame {:.2} ms, mean echo frame {:.2} ms, full resolves={resolves_delta}, widgets_built={built_delta} ({:.1}/move)",

@@ -29,8 +29,8 @@ use kontra_protocol::edit::{
 use kontra_stream::BlobKey;
 
 use crate::edit::{
-    AbSnapshot, BeforeSnapshot, SavedZoneSnapshot, ScriptBindings, auto_map_filenames,
-    default_delta_path, read_delta_patch, snap_to_zero_crossing, write_delta_patch,
+    AbSnapshot, BeforeSnapshot, ScriptBindings, auto_map_filenames, default_delta_path,
+    read_delta_patch, snap_to_zero_crossing, write_delta_patch,
 };
 
 use super::command::{Command, GroupSwap, ScriptSwap};
@@ -268,141 +268,90 @@ fn shift_bitmask_remove(mask: u32, idx: usize) -> u32 {
     lo | hi
 }
 
-fn remap_source_for_removed_lfo(src: &mut ir::Source, removed: u8, dead_shapers: &[bool]) -> bool {
-    match src {
-        ir::Source::Lfo(n) if *n == removed => false,
-        ir::Source::Lfo(n) if *n > removed => {
-            *n -= 1;
-            true
+#[derive(Clone, Copy)]
+enum RemovedModSource {
+    Lfo(u8),
+    Env(u8),
+}
+
+impl RemovedModSource {
+    fn remap_source(self, src: &mut ir::Source, dead_shapers: &[bool]) -> bool {
+        let idx = match (self, src) {
+            (Self::Lfo(r), ir::Source::Lfo(n)) | (Self::Env(r), ir::Source::Envelope(n)) => {
+                if *n == r {
+                    return false;
+                }
+                if *n > r {
+                    *n -= 1;
+                }
+                return true;
+            }
+            (_, ir::Source::Shaped(s)) => usize::from(*s),
+            _ => return true,
+        };
+        !dead_shapers.get(idx).copied().unwrap_or(false)
+    }
+
+    fn remap_target(self, target: &mut ir::ParamAddr, dead_shapers: &[bool]) -> bool {
+        match (self, target) {
+            (Self::Lfo(r), ir::ParamAddr::LfoParam { lfo: n, .. })
+            | (
+                Self::Env(r),
+                ir::ParamAddr::EnvelopeStage {
+                    envelope: Some(n), ..
+                }
+                | ir::ParamAddr::FlexStageLevel { envelope: n, .. }
+                | ir::ParamAddr::FlexStageTime { envelope: n, .. }
+                | ir::ParamAddr::FlexStageSlope { envelope: n, .. },
+            ) => {
+                if *n == r {
+                    return false;
+                }
+                if *n > r {
+                    *n -= 1;
+                }
+                true
+            }
+            (
+                _,
+                ir::ParamAddr::RouteIntensity { of } | ir::ParamAddr::LegacyAddIntensity { of },
+            ) => self.remap_source(of, dead_shapers),
+            _ => true,
         }
-        ir::Source::Shaped(s) if dead_shapers.get(usize::from(*s)).copied().unwrap_or(false) => {
-            false
-        }
-        _ => true,
     }
 }
 
-fn remap_source_for_removed_env(src: &mut ir::Source, removed: u8, dead_shapers: &[bool]) -> bool {
-    match src {
-        ir::Source::Envelope(n) if *n == removed => false,
-        ir::Source::Envelope(n) if *n > removed => {
-            *n -= 1;
-            true
-        }
-        ir::Source::Shaped(s) if dead_shapers.get(usize::from(*s)).copied().unwrap_or(false) => {
-            false
-        }
-        _ => true,
-    }
-}
-
-/// Removes `g.lfos[lfo]`, shifts `lfo_oneshot_mask`, prunes routes referencing the deleted LFO,
-/// and shifts higher LFO indices down by 1 across `mods` and `shapers`.
+/// Removes an LFO or mod envelope (`env >= 1`), shifts its bitmask, prunes routes
+/// referencing it, and shifts higher indices down by 1 across `mods` and `shapers`.
 /// Returns whether any removed route targeted `ParamAddr::SampleStart`.
-fn remove_lfo_and_remap_group(g: &mut kontra_engine::Group, lfo: usize) -> bool {
-    if lfo >= g.lfos.len() {
-        return false;
+fn remove_mod_source_and_remap_group(g: &mut kontra_engine::Group, kind: RemovedModSource) -> bool {
+    match kind {
+        RemovedModSource::Lfo(r) => {
+            let idx = usize::from(r);
+            if idx >= g.lfos.len() {
+                return false;
+            }
+            g.lfos.remove(idx);
+            g.lfo_oneshot_mask = shift_bitmask_remove(g.lfo_oneshot_mask, idx);
+        }
+        RemovedModSource::Env(r) => {
+            let idx = usize::from(r);
+            if idx == 0 || idx >= g.envelopes.len() {
+                return false;
+            }
+            g.envelopes.remove(idx);
+            g.env_tempo_sync_mask = shift_bitmask_remove(g.env_tempo_sync_mask, idx);
+        }
     }
-    let Ok(removed) = u8::try_from(lfo) else {
-        return false;
-    };
-    g.lfos.remove(lfo);
-    g.lfo_oneshot_mask = shift_bitmask_remove(g.lfo_oneshot_mask, lfo);
-
     let dead_shapers: Vec<bool> = g
         .shapers
         .iter_mut()
-        .map(|sh| match &mut sh.source {
-            ir::Source::Lfo(n) if *n == removed => true,
-            ir::Source::Lfo(n) if *n > removed => {
-                *n -= 1;
-                false
-            }
-            _ => false,
-        })
+        .map(|sh| !kind.remap_source(&mut sh.source, &[]))
         .collect();
-
     let mut touches_start = false;
     g.mods.retain_mut(|m| {
-        let keep_src = remap_source_for_removed_lfo(&mut m.route.source, removed, &dead_shapers);
-        let keep_tgt = match &mut m.route.target {
-            ir::ParamAddr::LfoParam { lfo: n, .. } if *n == removed => false,
-            ir::ParamAddr::LfoParam { lfo: n, .. } if *n > removed => {
-                *n -= 1;
-                true
-            }
-            ir::ParamAddr::RouteIntensity { of } | ir::ParamAddr::LegacyAddIntensity { of } => {
-                remap_source_for_removed_lfo(of, removed, &dead_shapers)
-            }
-            _ => true,
-        };
-        let keep = keep_src && keep_tgt;
-        if !keep && m.route.target == ir::ParamAddr::SampleStart {
-            touches_start = true;
-        }
-        keep
-    });
-    g.refresh_mod_mask();
-    touches_start
-}
-
-/// Removes `g.envelopes[env]` (`env >= 1`), shifts `env_tempo_sync_mask`, prunes routes
-/// referencing the deleted envelope, and shifts higher envelope indices down by 1.
-/// Returns whether any removed route targeted `ParamAddr::SampleStart`.
-fn remove_env_and_remap_group(g: &mut kontra_engine::Group, env: usize) -> bool {
-    if env == 0 || env >= g.envelopes.len() {
-        return false;
-    }
-    let Ok(removed) = u8::try_from(env) else {
-        return false;
-    };
-    g.envelopes.remove(env);
-    g.env_tempo_sync_mask = shift_bitmask_remove(g.env_tempo_sync_mask, env);
-
-    let dead_shapers: Vec<bool> = g
-        .shapers
-        .iter_mut()
-        .map(|sh| match &mut sh.source {
-            ir::Source::Envelope(n) if *n == removed => true,
-            ir::Source::Envelope(n) if *n > removed => {
-                *n -= 1;
-                false
-            }
-            _ => false,
-        })
-        .collect();
-
-    let mut touches_start = false;
-    g.mods.retain_mut(|m| {
-        let keep_src = remap_source_for_removed_env(&mut m.route.source, removed, &dead_shapers);
-        let keep_tgt = match &mut m.route.target {
-            ir::ParamAddr::EnvelopeStage {
-                envelope: Some(n), ..
-            }
-            | ir::ParamAddr::FlexStageLevel { envelope: n, .. }
-            | ir::ParamAddr::FlexStageTime { envelope: n, .. }
-            | ir::ParamAddr::FlexStageSlope { envelope: n, .. }
-                if *n == removed =>
-            {
-                false
-            }
-            ir::ParamAddr::EnvelopeStage {
-                envelope: Some(n), ..
-            }
-            | ir::ParamAddr::FlexStageLevel { envelope: n, .. }
-            | ir::ParamAddr::FlexStageTime { envelope: n, .. }
-            | ir::ParamAddr::FlexStageSlope { envelope: n, .. }
-                if *n > removed =>
-            {
-                *n -= 1;
-                true
-            }
-            ir::ParamAddr::RouteIntensity { of } | ir::ParamAddr::LegacyAddIntensity { of } => {
-                remap_source_for_removed_env(of, removed, &dead_shapers)
-            }
-            _ => true,
-        };
-        let keep = keep_src && keep_tgt;
+        let keep = kind.remap_source(&mut m.route.source, &dead_shapers)
+            && kind.remap_target(&mut m.route.target, &dead_shapers);
         if !keep && m.route.target == ir::ParamAddr::SampleStart {
             touches_start = true;
         }
@@ -1438,11 +1387,31 @@ impl Rack {
     }
 
     /// Restores a complete `AbSnapshot` onto `Part.plan`, `PartEditorState`,
-    /// and the live audio `Engine` (rebuilding off-thread and swapping cleanly).
+    /// and the live audio `Engine` (rebuilding off-thread and swapping cleanly,
+    /// or skipping engine reinstall when only non-audio metadata changed).
     fn restore_ab_snapshot(&mut self, part: usize, snap: AbSnapshot) {
+        let same_audio = self.part(part).is_some_and(|p| {
+            p.plan
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &snap.plan))
+                && p.mixer.edits() == snap.mixer_edits.as_slice()
+                && p.script.level_overrides == snap.level_overrides
+                && p.editor_state.instrument_mix == snap.instrument_mix
+                && p.editor_state.script_bypassed == snap.script_bypassed
+                && self.lua_runtime.get(part).is_some_and(|rt| {
+                    let cur = rt.channels();
+                    cur.len() == snap.script_channels.len()
+                        && cur
+                            .iter()
+                            .zip(&snap.script_channels)
+                            .all(|((a, da), (b, db))| Arc::ptr_eq(a, b) && da == db)
+                })
+        });
         let plan = snap.plan;
         if let Some(Some(p)) = self.parts.get_mut(part) {
-            snap.script_bindings.install(p, true);
+            if !same_audio {
+                snap.script_bindings.install(p, true);
+            }
             let es = &mut p.editor_state;
             p.script.level_overrides = snap.level_overrides;
             es.instrument_mix = snap.instrument_mix;
@@ -1458,6 +1427,9 @@ impl Rack {
             es.zone_slices = snap.zone_slices;
             es.zone_sample_names = snap.zone_sample_names;
             es.macros = snap.macros;
+        }
+        if same_audio {
+            return;
         }
         if let (Some(rt), Some(flags)) = (
             self.lua_runtime.get_mut(part),
@@ -1674,7 +1646,7 @@ impl Rack {
         slot: u8,
         ids: &[u16],
         op: impl FnOnce(Vec<(u16, f32)>) -> EditOp,
-    ) -> BeforeSnapshot {
+    ) -> Option<BeforeSnapshot> {
         let mut params = [EditParamLive::default(); MAX_EFFECT_PARAMS];
         let mut count = 0;
         if let Some(at) = scope_to_rack_at(scope) {
@@ -1689,12 +1661,7 @@ impl Rack {
                     .filter(|p| ids.contains(&p.id))
                     .all(|p| p.taper.reaches(p.phys));
                 if !reached || follows_tempo(&effect.kind) {
-                    return BeforeSnapshot::EffectSlot {
-                        at,
-                        slot,
-                        previous: Some(effect.clone()),
-                        orphaned_mods: Vec::new(),
-                    };
+                    return None;
                 }
             }
             // A script may have moved it since.
@@ -1718,12 +1685,49 @@ impl Rack {
                 (id, now)
             })
             .collect();
-        BeforeSnapshot::Op(op(values))
+        Some(BeforeSnapshot::Op(op(values)))
+    }
+
+    fn full_before_snapshot(&mut self, part: usize, fallback: &EditOp) -> BeforeSnapshot {
+        self.capture_ab_snapshot(part).map_or_else(
+            || BeforeSnapshot::Op(fallback.clone()),
+            |s| BeforeSnapshot::Full(Box::new(s)),
+        )
     }
 
     /// Captures the exact lossless [`BeforeSnapshot`] of `part` BEFORE applying
-    /// `forward`. Every single `EditOp` variant has an explicit, lossless branch.
-    fn capture_before_snapshot(&self, part: usize, forward: &EditOp) -> BeforeSnapshot {
+    /// `forward`. Fast parameter edits record an invertible [`EditOp`]; structural
+    /// and rack/modulation/script edits share the `Arc<Plan>` via [`AbSnapshot`].
+    fn capture_before_snapshot(&mut self, part: usize, forward: &EditOp) -> BeforeSnapshot {
+        if matches!(
+            forward,
+            EditOp::AddBus { .. }
+                | EditOp::RemoveBus { .. }
+                | EditOp::AddGroup { .. }
+                | EditOp::RemoveGroup { .. }
+                | EditOp::AddModEnvelope { .. }
+                | EditOp::SetModEnvelope { .. }
+                | EditOp::RemoveModEnvelope { .. }
+                | EditOp::SetGroupLfo { .. }
+                | EditOp::SetGroupLfoCurve { .. }
+                | EditOp::AddLfo { .. }
+                | EditOp::RemoveLfo { .. }
+                | EditOp::AddZone { .. }
+                | EditOp::RemoveZone { .. }
+                | EditOp::SetZoneLoop { .. }
+                | EditOp::AutoMapZones { .. }
+                | EditOp::InsertEffect { .. }
+                | EditOp::RemoveEffect { .. }
+                | EditOp::MoveEffect { .. }
+                | EditOp::SetModRoute { .. }
+                | EditOp::AddModRoute { .. }
+                | EditOp::RemoveModRoute { .. }
+                | EditOp::SetMpeCurve { .. }
+                | EditOp::RecompileScript { .. }
+        ) {
+            return self.full_before_snapshot(part, forward);
+        }
+
         let Some(p) = self.parts.get(part).and_then(Option::as_ref) else {
             return BeforeSnapshot::Op(forward.clone());
         };
@@ -1782,83 +1786,27 @@ impl Rack {
                     level_db: prev,
                 })
             }
-            EditOp::AddBus { .. } => BeforeSnapshot::AddedBus {
-                bus_index: plan.buses.len(),
-            },
-            EditOp::RemoveBus { bus } => {
-                if *bus > 0
-                    && let Some(removed) = plan.buses.get(*bus).cloned()
-                {
-                    let group_buses = plan.groups.iter().map(|g| g.bus).collect();
-                    let bus_sends = plan.buses.iter().map(|b| b.sends.clone()).collect();
-                    BeforeSnapshot::RemovedBus {
-                        bus_index: *bus,
-                        bus: Box::new(removed),
-                        mixer_edits: p.mixer.edits().to_vec(),
-                        group_buses,
-                        bus_sends,
+            EditOp::SetBusOutput { bus, .. } => BeforeSnapshot::Op(EditOp::SetBusOutput {
+                bus: *bus,
+                output: plan.buses.get(*bus).map_or(0, |b| b.output),
+            }),
+            EditOp::SetGroupName { group, .. } | EditOp::RenameGroup { group, .. } => {
+                let name = plan
+                    .groups
+                    .get(*group)
+                    .map_or_else(String::new, |g| g.name.clone());
+                BeforeSnapshot::Op(if matches!(forward, EditOp::RenameGroup { .. }) {
+                    EditOp::RenameGroup {
+                        group: *group,
+                        name,
                     }
                 } else {
-                    BeforeSnapshot::Op(forward.clone())
-                }
-            }
-            EditOp::SetBusOutput { bus, .. } => {
-                let prev = plan.buses.get(*bus).map_or(0, |b| b.output);
-                BeforeSnapshot::Op(EditOp::SetBusOutput {
-                    bus: *bus,
-                    output: prev,
+                    EditOp::SetGroupName {
+                        group: *group,
+                        name,
+                    }
                 })
             }
-            EditOp::AddGroup { .. } => BeforeSnapshot::AddedGroup {
-                group_index: plan.groups.len(),
-            },
-            EditOp::RemoveGroup { group } => {
-                if let Some(removed) = plan.groups.get(*group).cloned() {
-                    let zones = plan
-                        .zones
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, z)| z.group as usize == *group)
-                        .map(|(zi, z)| SavedZoneSnapshot {
-                            index: zi,
-                            zone: z.clone(),
-                            sample_name: es.zone_sample_names.get(zi).cloned().unwrap_or_default(),
-                            purged: es.zone_purged.get(zi).copied().flatten(),
-                            slices: es.zone_slices.get(zi).cloned().unwrap_or_default(),
-                        })
-                        .collect();
-                    BeforeSnapshot::RemovedGroup {
-                        group_index: *group,
-                        group: Box::new(removed),
-                        mixer_edits: p.mixer.edits().to_vec(),
-                        level_override: p
-                            .script
-                            .level_overrides
-                            .get(*group)
-                            .copied()
-                            .unwrap_or(false),
-                        zones,
-                        mute: es.group_mutes.get(*group).copied().unwrap_or(false),
-                        solo: es.group_solos.get(*group).copied().unwrap_or(false),
-                    }
-                } else {
-                    BeforeSnapshot::Op(forward.clone())
-                }
-            }
-            EditOp::SetGroupName { group, .. } => BeforeSnapshot::Op(EditOp::SetGroupName {
-                group: *group,
-                name: plan
-                    .groups
-                    .get(*group)
-                    .map_or_else(String::new, |g| g.name.clone()),
-            }),
-            EditOp::RenameGroup { group, .. } => BeforeSnapshot::Op(EditOp::RenameGroup {
-                group: *group,
-                name: plan
-                    .groups
-                    .get(*group)
-                    .map_or_else(String::new, |g| g.name.clone()),
-            }),
             EditOp::SetGroupMute { group, .. } => BeforeSnapshot::Op(EditOp::SetGroupMute {
                 group: *group,
                 muted: es.group_mutes.get(*group).copied().unwrap_or(false),
@@ -1912,89 +1860,6 @@ impl Rack {
                     },
                 )
             }
-            EditOp::AddModEnvelope { group, .. } => BeforeSnapshot::AddedModEnvelope {
-                group: *group,
-                prev_len: plan.groups.get(*group).map_or(0, |g| g.envelopes.len()),
-            },
-            EditOp::SetModEnvelope {
-                group, envelope, ..
-            } => plan
-                .groups
-                .get(*group)
-                .and_then(|g| g.envelopes.get(*envelope))
-                .cloned()
-                .map_or_else(
-                    || BeforeSnapshot::Op(forward.clone()),
-                    |prev| BeforeSnapshot::GroupModEnvelope {
-                        group: *group,
-                        envelope_index: *envelope,
-                        envelope: prev,
-                    },
-                ),
-            EditOp::RemoveModEnvelope { group, envelope } => plan
-                .groups
-                .get(*group)
-                .and_then(|g| {
-                    g.envelopes.get(*envelope).cloned().map(|prev| {
-                        BeforeSnapshot::RemovedModEnvelope {
-                            group: *group,
-                            envelope_index: *envelope,
-                            envelope: prev,
-                            prev_mods: g.mods.clone(),
-                            prev_shapers: g.shapers.clone(),
-                            prev_tempo_sync_mask: g.env_tempo_sync_mask,
-                        }
-                    })
-                })
-                .unwrap_or_else(|| BeforeSnapshot::Op(forward.clone())),
-            EditOp::SetGroupLfo { group, lfo, .. }
-            | EditOp::SetGroupLfoCurve { group, lfo, .. } => plan
-                .groups
-                .get(*group)
-                .and_then(|g| g.lfos.get(*lfo))
-                .copied()
-                .map_or_else(
-                    || BeforeSnapshot::Op(forward.clone()),
-                    |prev| BeforeSnapshot::GroupLfo {
-                        group: *group,
-                        lfo_index: *lfo,
-                        lfo: prev,
-                    },
-                ),
-            EditOp::AddLfo { group, .. } => BeforeSnapshot::AddedLfo {
-                group: *group,
-                lfo_index: plan.groups.get(*group).map_or(0, |g| g.lfos.len()),
-            },
-            EditOp::RemoveLfo { group, lfo } => plan
-                .groups
-                .get(*group)
-                .and_then(|g| {
-                    g.lfos
-                        .get(*lfo)
-                        .copied()
-                        .map(|prev| BeforeSnapshot::RemovedLfo {
-                            group: *group,
-                            lfo_index: *lfo,
-                            lfo: prev,
-                            prev_mods: g.mods.clone(),
-                            prev_shapers: g.shapers.clone(),
-                            prev_oneshot_mask: g.lfo_oneshot_mask,
-                        })
-                })
-                .unwrap_or_else(|| BeforeSnapshot::Op(forward.clone())),
-            EditOp::AddZone { .. } => BeforeSnapshot::AddedZone {
-                zone_index: plan.zones.len(),
-            },
-            EditOp::RemoveZone { zone, .. } => plan.zones.get(*zone).cloned().map_or_else(
-                || BeforeSnapshot::Op(forward.clone()),
-                |z| BeforeSnapshot::RemovedZone {
-                    zone_index: *zone,
-                    zone: Box::new(z),
-                    sample_name: es.zone_sample_names.get(*zone).cloned().unwrap_or_default(),
-                    purged: es.zone_purged.get(*zone).copied().flatten(),
-                    slices: es.zone_slices.get(*zone).cloned().unwrap_or_default(),
-                },
-            ),
             EditOp::SetZoneKeyRange { group, zone, .. } => plan.zones.get(*zone).map_or_else(
                 || BeforeSnapshot::Op(forward.clone()),
                 |z| {
@@ -2056,11 +1921,6 @@ impl Rack {
                 slices: es.zone_slices.get(*zone).cloned().unwrap_or_default(),
                 zero_crossing_snap: false,
             }),
-            EditOp::SetZoneLoop { zone, .. } => BeforeSnapshot::ZoneLoop {
-                zone: *zone,
-                previous: plan.zones.get(*zone).and_then(|z| z.region.loops.clone()),
-                prev_one_shot: plan.zones.get(*zone).is_some_and(|z| z.one_shot),
-            },
             EditOp::SetZoneSampleStart { group, zone, .. } => plan.zones.get(*zone).map_or_else(
                 || BeforeSnapshot::Op(forward.clone()),
                 |z| {
@@ -2079,10 +1939,6 @@ impl Rack {
                     purged: es.is_zone_purged(*zone),
                 })
             }
-            EditOp::AutoMapZones { .. } => BeforeSnapshot::AutoMappedZones {
-                prev_zone_count: plan.zones.len(),
-                prev_sample_names: es.zone_sample_names.clone(),
-            },
             EditOp::SetEffectBypass { scope, slot, .. } => {
                 let prev = scope_to_rack_at(*scope)
                     .and_then(|at| plan_rack_ref(plan, at))
@@ -2104,7 +1960,8 @@ impl Rack {
                     param: *param,
                     value: values.first().map_or(0.5, |v| v.1),
                 }
-            }),
+            })
+            .unwrap_or_else(|| self.full_before_snapshot(part, forward)),
             EditOp::SetEffectParams {
                 scope,
                 slot,
@@ -2118,63 +1975,7 @@ impl Rack {
                         values,
                     }
                 })
-            }
-            EditOp::InsertEffect { scope, slot, .. } => {
-                let Some(at) = scope_to_rack_at(*scope) else {
-                    return BeforeSnapshot::Op(forward.clone());
-                };
-                let previous = plan_rack_ref(plan, at)
-                    .and_then(|slots| slots.get(usize::from(*slot)))
-                    .cloned()
-                    .flatten();
-                BeforeSnapshot::EffectSlot {
-                    at,
-                    slot: *slot,
-                    previous,
-                    orphaned_mods: Vec::new(),
-                }
-            }
-            EditOp::RemoveEffect { scope, slot } => {
-                let Some(at) = scope_to_rack_at(*scope) else {
-                    return BeforeSnapshot::Op(forward.clone());
-                };
-                let previous = plan_rack_ref(plan, at)
-                    .and_then(|slots| slots.get(usize::from(*slot)))
-                    .cloned()
-                    .flatten();
-                let mut orphaned_mods = Vec::new();
-                if let ir::RackAt::Group(g) = at
-                    && let Some(gr) = plan.groups.get(g as usize)
-                {
-                    for (ri, m) in gr.mods.iter().enumerate() {
-                        if mod_addr_insert(&m.route.target) == Some(*slot) {
-                            orphaned_mods.push((g as usize, ri, m.clone()));
-                        }
-                    }
-                }
-                BeforeSnapshot::EffectSlot {
-                    at,
-                    slot: *slot,
-                    previous,
-                    orphaned_mods,
-                }
-            }
-            EditOp::MoveEffect { scope, from, to } => {
-                let Some(at) = scope_to_rack_at(*scope) else {
-                    return BeforeSnapshot::Op(forward.clone());
-                };
-                let mut prev_mods = Vec::new();
-                if let ir::RackAt::Group(g) = at
-                    && let Some(gr) = plan.groups.get(g as usize)
-                {
-                    prev_mods.push((g as usize, gr.mods.clone()));
-                }
-                BeforeSnapshot::MovedEffect {
-                    at,
-                    from: *from,
-                    to: *to,
-                    prev_mods,
-                }
+                .unwrap_or_else(|| self.full_before_snapshot(part, forward))
             }
             EditOp::SetModRouteDepth { group, route, .. } => {
                 let prev = plan
@@ -2200,81 +2001,8 @@ impl Rack {
                     bypassed: prev,
                 })
             }
-            EditOp::SetModRoute {
-                group,
-                route,
-                source,
-                ..
-            } => {
-                let seeded_env0 = parse_mod_source(source) == Some(ir::Source::Envelope(0))
-                    && plan
-                        .groups
-                        .get(*group)
-                        .is_some_and(|g| g.envelopes.is_empty());
-                plan.groups
-                    .get(*group)
-                    .and_then(|g| g.mods.get(*route))
-                    .cloned()
-                    .map_or_else(
-                        || BeforeSnapshot::Op(forward.clone()),
-                        |prev| BeforeSnapshot::ModRoute {
-                            group: *group,
-                            route_index: *route,
-                            route: prev,
-                            seeded_env0,
-                        },
-                    )
-            }
-            EditOp::AddModRoute { group, source, .. } => BeforeSnapshot::AddedModRoute {
-                group: *group,
-                route_index: plan.groups.get(*group).map_or(0, |g| g.mods.len()),
-                seeded_env0: parse_mod_source(source) == Some(ir::Source::Envelope(0))
-                    && plan
-                        .groups
-                        .get(*group)
-                        .is_some_and(|g| g.envelopes.is_empty()),
-            },
-            EditOp::RemoveModRoute { group, route } => plan
-                .groups
-                .get(*group)
-                .and_then(|g| g.mods.get(*route))
-                .cloned()
-                .map_or_else(
-                    || BeforeSnapshot::Op(forward.clone()),
-                    |prev| BeforeSnapshot::RemovedModRoute {
-                        group: *group,
-                        route_index: *route,
-                        route: prev,
-                    },
-                ),
-            EditOp::SetMpeCurve { .. } => BeforeSnapshot::MpeCurve {
-                prev_curve: es.mpe_curve,
-                prev_groups: plan
-                    .groups
-                    .iter()
-                    .map(|g| (g.shapers.clone(), g.mods.clone()))
-                    .collect(),
-            },
-            EditOp::AddMacro { .. } => BeforeSnapshot::AddedMacro {
-                macro_index: es.macros.len(),
-            },
-            EditOp::RemoveMacro { macro_index } => {
-                es.macros.get(*macro_index).cloned().map_or_else(
-                    || BeforeSnapshot::Op(forward.clone()),
-                    |previous| BeforeSnapshot::RemovedMacro {
-                        macro_index: *macro_index,
-                        previous,
-                    },
-                )
-            }
-            EditOp::BindMacro { macro_index, .. } => {
-                es.macros.get(*macro_index).cloned().map_or_else(
-                    || BeforeSnapshot::Op(forward.clone()),
-                    |previous| BeforeSnapshot::MacroState {
-                        macro_index: *macro_index,
-                        previous,
-                    },
-                )
+            EditOp::AddMacro { .. } | EditOp::RemoveMacro { .. } | EditOp::BindMacro { .. } => {
+                BeforeSnapshot::Macros(es.macros.clone())
             }
             EditOp::SetMacroValue { macro_index, .. } => {
                 let prev = es.macros.get(*macro_index).map_or(0.0, |m| m.value);
@@ -2309,27 +2037,12 @@ impl Rack {
                     .copied()
                     .unwrap_or(false),
             }),
-            EditOp::RecompileScript { slot } => BeforeSnapshot::ScriptCompile {
-                slot: *slot,
-                prev_scripts: Vec::new(),
-                prev_len: plan.scripts.len(),
-                prev_channels: self
-                    .lua_runtime
-                    .get(part)
-                    .map(|rt| rt.channels().to_vec())
-                    .unwrap_or_default(),
-                prev_bindings: Box::new(ScriptBindings::capture(p)),
-                prev_diagnostics: es
-                    .script_diagnostics
-                    .get(usize::from(*slot))
-                    .cloned()
-                    .unwrap_or_default(),
-            },
             EditOp::PinOverride { scope, param, .. } => BeforeSnapshot::Op(EditOp::PinOverride {
                 scope: *scope,
                 param: *param,
                 pinned: es.is_override_pinned(*scope, *param),
             }),
+            _ => BeforeSnapshot::Op(forward.clone()),
         }
     }
 
@@ -2366,506 +2079,13 @@ impl Rack {
                     edit,
                 });
             }
-            BeforeSnapshot::EffectSlot {
-                at,
-                slot,
-                previous,
-                orphaned_mods,
-            } => {
-                self.replace_rack_effect(part, generation, *at, *slot, previous.clone());
-                if !orphaned_mods.is_empty()
-                    && let ir::RackAt::Group(g) = *at
-                {
-                    let group = g as usize;
-                    let mut sorted = orphaned_mods.clone();
-                    sorted.sort_by_key(|(_, idx, _)| *idx);
-                    self.mutate_group_structural(part, generation, group, |gr| {
-                        for (_, idx, m) in sorted {
-                            let pos = idx.min(gr.mods.len());
-                            gr.mods.insert(pos, m);
-                        }
-                        gr.refresh_mod_mask();
-                    });
-                }
-            }
-            BeforeSnapshot::MovedEffect {
-                at,
-                from,
-                to,
-                prev_mods,
-            } => {
-                self.swap_rack_slots(part, generation, *at, *from, *to, false);
-                for (group, mods) in prev_mods {
-                    let mods_clone = mods.clone();
-                    self.mutate_group_structural(part, generation, *group, |gr| {
-                        gr.mods = mods_clone;
-                        gr.refresh_mod_mask();
-                    });
-                }
-            }
-            BeforeSnapshot::ZoneLoop {
-                zone,
-                previous,
-                prev_one_shot,
-            } => {
-                let prev = previous.clone();
-                let prev_os = *prev_one_shot;
-                self.mutate_plan_structural(part, generation, |plan| {
-                    if let Some(z) = plan.zones.get_mut(*zone) {
-                        z.region.loops = prev;
-                        z.one_shot = prev_os;
-                    }
-                });
-            }
-            BeforeSnapshot::GroupLfo {
-                group,
-                lfo_index,
-                lfo,
-            } => {
-                let prev_lfo = *lfo;
-                self.mutate_group_structural(part, generation, *group, |g| {
-                    if let Some(slot) = g.lfos.get_mut(*lfo_index) {
-                        *slot = prev_lfo;
-                    }
-                });
-            }
-            BeforeSnapshot::MpeCurve {
-                prev_curve,
-                prev_groups,
-            } => {
+            BeforeSnapshot::Macros(macros) => {
                 if let Some(Some(p)) = self.parts.get_mut(part) {
-                    p.editor_state.mpe_curve = *prev_curve;
-                }
-                let group_count = self
-                    .parts
-                    .get(part)
-                    .and_then(Option::as_ref)
-                    .and_then(|p| p.plan.as_deref())
-                    .map_or(0, |pl| pl.groups.len());
-                for (gi, (shapers, mods)) in prev_groups.iter().enumerate() {
-                    if gi < group_count {
-                        let sh = shapers.clone();
-                        let md = mods.clone();
-                        self.mutate_group_structural(part, generation, gi, |g| {
-                            g.shapers = sh;
-                            g.mods = md;
-                            g.refresh_mod_mask();
-                        });
-                    }
+                    p.editor_state.macros = macros.clone();
                 }
             }
-            BeforeSnapshot::AddedModRoute {
-                group,
-                route_index,
-                seeded_env0,
-            } => {
-                let mut touches_start = false;
-                self.mutate_group_structural(part, generation, *group, |g| {
-                    if *route_index < g.mods.len() {
-                        touches_start =
-                            g.mods.remove(*route_index).route.target == ir::ParamAddr::SampleStart;
-                        g.refresh_mod_mask();
-                    }
-                    if *seeded_env0 && g.envelopes.len() == 1 {
-                        g.envelopes.clear();
-                    }
-                });
-                if touches_start {
-                    self.invalidate_delays(part);
-                }
-            }
-            BeforeSnapshot::ModRoute {
-                group,
-                route_index,
-                route,
-                seeded_env0,
-            } => {
-                let prev = route.clone();
-                let mut touches_start = prev.route.target == ir::ParamAddr::SampleStart;
-                self.mutate_group_structural(part, generation, *group, |g| {
-                    if let Some(cell) = g.mods.get_mut(*route_index) {
-                        if cell.route.target == ir::ParamAddr::SampleStart {
-                            touches_start = true;
-                        }
-                        *cell = prev;
-                        g.refresh_mod_mask();
-                    }
-                    if *seeded_env0 && g.envelopes.len() == 1 {
-                        g.envelopes.clear();
-                    }
-                });
-                if touches_start {
-                    self.invalidate_delays(part);
-                }
-            }
-            BeforeSnapshot::RemovedModRoute {
-                group,
-                route_index,
-                route,
-            } => {
-                let r = route.clone();
-                let touches_start = r.route.target == ir::ParamAddr::SampleStart;
-                self.mutate_group_structural(part, generation, *group, |g| {
-                    let pos = (*route_index).min(g.mods.len());
-                    g.mods.insert(pos, r);
-                    g.refresh_mod_mask();
-                });
-                if touches_start {
-                    self.invalidate_delays(part);
-                }
-            }
-            BeforeSnapshot::ScriptCompile {
-                slot,
-                prev_scripts,
-                prev_len,
-                prev_channels,
-                prev_diagnostics,
-                prev_bindings,
-            } => {
-                let idx = usize::from(*slot);
-                let Some(Some(p)) = self.parts.get_mut(part) else {
-                    return;
-                };
-                if let Some(d) = p.editor_state.script_diagnostics.get_mut(idx) {
-                    d.clone_from(prev_diagnostics);
-                }
-                let Some(mut plan) = p.plan.as_deref().cloned() else {
-                    return;
-                };
-                // A rejected compile changed only diagnostics.
-                if plan.scripts.len() == *prev_len && prev_scripts.is_empty() {
-                    return;
-                }
-                plan.scripts.truncate(*prev_len);
-                for (at, old) in prev_scripts {
-                    if let Some(current) = plan.scripts.get_mut(*at) {
-                        current.clone_from(old);
-                    }
-                }
-                // A sibling Lua machine may also have been rebound to its
-                // latest onSave table. Restore the matching channel set.
-                if let (Some(rt), Some(flags)) = (
-                    self.lua_runtime.get_mut(part),
-                    self.channels.lua_midi_flags.get(part),
-                ) {
-                    rt.restore_channels(prev_channels.clone(), Arc::clone(flags));
-                }
-                #[cfg(feature = "compat")]
-                let plan = prev_bindings.with_system_modes(p, plan);
-                prev_bindings.as_ref().clone().install(p, true);
-                self.reinstall_part_plan(part, Arc::new(plan));
-            }
-            BeforeSnapshot::AutoMappedZones {
-                prev_zone_count,
-                prev_sample_names,
-            } => {
-                let Some(mut plan) = self
-                    .parts
-                    .get(part)
-                    .and_then(Option::as_ref)
-                    .and_then(|p| p.plan.as_deref().cloned())
-                else {
-                    return;
-                };
-                plan.zones.truncate(*prev_zone_count);
-                if let Some(Some(p)) = self.parts.get_mut(part) {
-                    p.editor_state.zone_sample_names = prev_sample_names.clone();
-                    p.editor_state.zone_purged.truncate(*prev_zone_count);
-                    p.editor_state.zone_slices.truncate(*prev_zone_count);
-                }
-                self.reinstall_part_plan(part, Arc::new(plan));
-            }
-            BeforeSnapshot::AddedGroup { group_index } => {
-                let Some(mut plan) = self
-                    .parts
-                    .get(part)
-                    .and_then(Option::as_ref)
-                    .and_then(|p| p.plan.as_deref().cloned())
-                else {
-                    return;
-                };
-                if *group_index < plan.groups.len() {
-                    plan.groups.remove(*group_index);
-                }
-                if let Some(Some(p)) = self.parts.get_mut(part) {
-                    p.script.level_overrides.truncate(*group_index);
-                    if *group_index < p.editor_state.group_mutes.len() {
-                        p.editor_state.group_mutes.remove(*group_index);
-                    }
-                    if *group_index < p.editor_state.group_solos.len() {
-                        p.editor_state.group_solos.remove(*group_index);
-                    }
-                }
-                self.reinstall_part_plan(part, Arc::new(plan));
-            }
-            BeforeSnapshot::RemovedGroup {
-                group_index,
-                group,
-                mixer_edits,
-                level_override,
-                zones,
-                mute,
-                solo,
-            } => {
-                let Some(mut plan) = self
-                    .parts
-                    .get(part)
-                    .and_then(Option::as_ref)
-                    .and_then(|p| p.plan.as_deref().cloned())
-                else {
-                    return;
-                };
-                let gi = (*group_index).min(plan.groups.len());
-                plan.groups.insert(gi, (**group).clone());
-                // Shift existing zones whose group >= gi back up by 1 before restoring removed zones.
-                for z in &mut plan.zones {
-                    if (z.group as usize) >= gi {
-                        z.group = z.group.saturating_add(1);
-                    }
-                }
-                let mut sorted_zones = zones.clone();
-                sorted_zones.sort_by_key(|z| z.index);
-                if let Some(Some(p)) = self.parts.get_mut(part) {
-                    let es = &mut p.editor_state;
-                    p.script
-                        .level_overrides
-                        .resize(plan.groups.len() - 1, false);
-                    p.script.level_overrides.insert(gi, *level_override);
-                    let mpos = gi.min(es.group_mutes.len());
-                    es.group_mutes.insert(mpos, *mute);
-                    let spos = gi.min(es.group_solos.len());
-                    es.group_solos.insert(spos, *solo);
-                    for saved in sorted_zones {
-                        let zpos = saved.index.min(plan.zones.len());
-                        plan.zones.insert(zpos, saved.zone);
-                        while es.zone_sample_names.len() < zpos {
-                            es.zone_sample_names.push(String::new());
-                        }
-                        es.zone_sample_names.insert(zpos, saved.sample_name);
-                        while es.zone_purged.len() < zpos {
-                            es.zone_purged.push(None);
-                        }
-                        es.zone_purged.insert(zpos, saved.purged);
-                        while es.zone_slices.len() < zpos {
-                            es.zone_slices.push(Vec::new());
-                        }
-                        es.zone_slices.insert(zpos, saved.slices);
-                    }
-                }
-                self.reinstall_with_mixer(part, Arc::new(plan), mixer_edits);
-            }
-            BeforeSnapshot::AddedZone { zone_index } => {
-                let Some(mut plan) = self
-                    .parts
-                    .get(part)
-                    .and_then(Option::as_ref)
-                    .and_then(|p| p.plan.as_deref().cloned())
-                else {
-                    return;
-                };
-                if *zone_index < plan.zones.len() {
-                    plan.zones.remove(*zone_index);
-                }
-                if let Some(Some(p)) = self.parts.get_mut(part) {
-                    if *zone_index < p.editor_state.zone_sample_names.len() {
-                        p.editor_state.zone_sample_names.remove(*zone_index);
-                    }
-                    if *zone_index < p.editor_state.zone_purged.len() {
-                        p.editor_state.zone_purged.remove(*zone_index);
-                    }
-                    if *zone_index < p.editor_state.zone_slices.len() {
-                        p.editor_state.zone_slices.remove(*zone_index);
-                    }
-                }
-                self.reinstall_part_plan(part, Arc::new(plan));
-            }
-            BeforeSnapshot::RemovedZone {
-                zone_index,
-                zone,
-                sample_name,
-                purged,
-                slices,
-            } => {
-                let Some(mut plan) = self
-                    .parts
-                    .get(part)
-                    .and_then(Option::as_ref)
-                    .and_then(|p| p.plan.as_deref().cloned())
-                else {
-                    return;
-                };
-                let pos = (*zone_index).min(plan.zones.len());
-                plan.zones.insert(pos, (**zone).clone());
-                if let Some(Some(p)) = self.parts.get_mut(part) {
-                    let es = &mut p.editor_state;
-                    while es.zone_sample_names.len() < pos {
-                        es.zone_sample_names.push(String::new());
-                    }
-                    es.zone_sample_names.insert(pos, sample_name.clone());
-                    while es.zone_purged.len() < pos {
-                        es.zone_purged.push(None);
-                    }
-                    es.zone_purged.insert(pos, *purged);
-                    while es.zone_slices.len() < pos {
-                        es.zone_slices.push(Vec::new());
-                    }
-                    es.zone_slices.insert(pos, slices.clone());
-                }
-                self.reinstall_part_plan(part, Arc::new(plan));
-            }
-            BeforeSnapshot::AddedBus { bus_index } => {
-                let Some(mut plan) = self
-                    .parts
-                    .get(part)
-                    .and_then(Option::as_ref)
-                    .and_then(|p| p.plan.as_deref().cloned())
-                else {
-                    return;
-                };
-                if *bus_index > 0 && *bus_index < plan.buses.len() {
-                    plan.buses.remove(*bus_index);
-                    for g in &mut plan.groups {
-                        if g.bus == *bus_index {
-                            g.bus = 0;
-                        } else if g.bus > *bus_index {
-                            g.bus -= 1;
-                        }
-                    }
-                }
-                self.reinstall_part_plan(part, Arc::new(plan));
-            }
-            BeforeSnapshot::RemovedBus {
-                bus_index,
-                bus,
-                mixer_edits,
-                group_buses,
-                bus_sends,
-            } => {
-                let Some(mut plan) = self
-                    .parts
-                    .get(part)
-                    .and_then(Option::as_ref)
-                    .and_then(|p| p.plan.as_deref().cloned())
-                else {
-                    return;
-                };
-                let pos = (*bus_index).min(plan.buses.len());
-                plan.buses.insert(pos, (**bus).clone());
-                for (g, &prev_bus) in plan.groups.iter_mut().zip(group_buses) {
-                    g.bus = prev_bus.min(plan.buses.len().saturating_sub(1));
-                }
-                for (b, prev_sends) in plan.buses.iter_mut().zip(bus_sends) {
-                    b.sends = prev_sends.clone();
-                }
-                self.reinstall_with_mixer(part, Arc::new(plan), mixer_edits);
-            }
-            BeforeSnapshot::AddedLfo { group, lfo_index } => {
-                self.mutate_group_structural(part, generation, *group, |g| {
-                    if *lfo_index < g.lfos.len() {
-                        g.lfos.remove(*lfo_index);
-                    }
-                });
-            }
-            BeforeSnapshot::RemovedLfo {
-                group,
-                lfo_index,
-                lfo,
-                prev_mods,
-                prev_shapers,
-                prev_oneshot_mask,
-            } => {
-                let restored = *lfo;
-                let restored_mods = prev_mods.clone();
-                let restored_shapers = prev_shapers.clone();
-                let touches_start = restored_mods
-                    .iter()
-                    .any(|m| m.route.target == ir::ParamAddr::SampleStart);
-                self.mutate_group_structural(part, generation, *group, |g| {
-                    let pos = (*lfo_index).min(g.lfos.len());
-                    g.lfos.insert(pos, restored);
-                    g.mods = restored_mods;
-                    g.shapers = restored_shapers;
-                    g.lfo_oneshot_mask = *prev_oneshot_mask;
-                    g.refresh_mod_mask();
-                });
-                if touches_start {
-                    self.invalidate_delays(part);
-                }
-            }
-            BeforeSnapshot::AddedModEnvelope { group, prev_len } => {
-                self.mutate_group_structural(part, generation, *group, |g| {
-                    g.envelopes.truncate(*prev_len);
-                });
-            }
-            BeforeSnapshot::GroupModEnvelope {
-                group,
-                envelope_index,
-                envelope,
-            } => {
-                let restored = envelope.clone();
-                self.mutate_group_structural(part, generation, *group, |g| {
-                    if let Some(slot) = g.envelopes.get_mut(*envelope_index) {
-                        *slot = restored;
-                    }
-                });
-            }
-            BeforeSnapshot::RemovedModEnvelope {
-                group,
-                envelope_index,
-                envelope,
-                prev_mods,
-                prev_shapers,
-                prev_tempo_sync_mask,
-            } => {
-                let restored = envelope.clone();
-                let restored_mods = prev_mods.clone();
-                let restored_shapers = prev_shapers.clone();
-                let touches_start = restored_mods
-                    .iter()
-                    .any(|m| m.route.target == ir::ParamAddr::SampleStart);
-                self.mutate_group_structural(part, generation, *group, |g| {
-                    let pos = (*envelope_index).min(g.envelopes.len());
-                    g.envelopes.insert(pos, restored);
-                    g.mods = restored_mods;
-                    g.shapers = restored_shapers;
-                    g.env_tempo_sync_mask = *prev_tempo_sync_mask;
-                    g.refresh_mod_mask();
-                });
-                if touches_start {
-                    self.invalidate_delays(part);
-                }
-            }
-            BeforeSnapshot::AddedMacro { macro_index } => {
-                if let Some(Some(p)) = self.parts.get_mut(part)
-                    && *macro_index < p.editor_state.macros.len()
-                {
-                    p.editor_state.macros.remove(*macro_index);
-                    for (i, m) in p.editor_state.macros.iter_mut().enumerate() {
-                        m.index = i;
-                    }
-                }
-            }
-            BeforeSnapshot::RemovedMacro {
-                macro_index,
-                previous,
-            } => {
-                if let Some(Some(p)) = self.parts.get_mut(part) {
-                    let pos = (*macro_index).min(p.editor_state.macros.len());
-                    p.editor_state.macros.insert(pos, previous.clone());
-                    for (i, m) in p.editor_state.macros.iter_mut().enumerate() {
-                        m.index = i;
-                    }
-                }
-            }
-            BeforeSnapshot::MacroState {
-                macro_index,
-                previous,
-            } => {
-                if let Some(Some(p)) = self.parts.get_mut(part)
-                    && let Some(cell) = p.editor_state.macros.get_mut(*macro_index)
-                {
-                    *cell = previous.clone();
-                }
+            BeforeSnapshot::Full(snap) => {
+                self.restore_ab_snapshot(part, snap.as_ref().clone());
             }
         }
     }
@@ -2935,39 +2155,13 @@ impl Rack {
                 _ => {}
             }
         }
-        let mut before = self.capture_before_snapshot(part, &forward);
-        let original = if matches!(before, BeforeSnapshot::ScriptCompile { .. }) {
-            self.part(part)?.plan.clone()
-        } else {
-            None
-        };
+        let before = self.capture_before_snapshot(part, &forward);
         if let (Some(saved), EditOp::RecompileScript { slot }) = (saved, &forward) {
             self.recompile_script_slot(part, self.part_generation(part)?, *slot, Some(saved));
         } else if !self.execute_edit_op(part, &forward) {
             return None;
         }
         let p = self.parts.get_mut(part)?.as_mut()?;
-        // Retain only changed programs. Unrelated slots can carry large sample
-        // tables that would otherwise be duplicated for every undo step.
-        if let BeforeSnapshot::ScriptCompile {
-            slot, prev_scripts, ..
-        } = &mut before
-            && let Some((old, new)) = original.as_ref().zip(p.plan.as_ref())
-            && !Arc::ptr_eq(old, new)
-            && p.editor_state
-                .script_diagnostics
-                .get(usize::from(*slot))
-                .is_none_or(Vec::is_empty)
-        {
-            for (i, (a, b)) in old.scripts.iter().zip(&new.scripts).enumerate() {
-                // A sibling Lua VM can be rebuilt after this edit. Undo restores
-                // all runtime channels, so keep their matching executables.
-                if i == usize::from(*slot) || a.is_foreign() || !a.executable.ptr_eq(&b.executable)
-                {
-                    prev_scripts.push((i, a.clone()));
-                }
-            }
-        }
         p.modified = true;
         p.editor_state.edit_dirty = true;
         let res = p.editor_state.record_delta(tx_id, forward, before);
@@ -3116,8 +2310,14 @@ impl Rack {
         let norm_to_tune = |n: f32| -24.0 + n * 48.0; // -24 .. +24 semitones
         let norm_to_env_ms = |n: f32| n * n * 5000.0; // 0 .. 5000 ms perceptual curve
         let norm_to_rel_ms = |n: f32| 5.0 + n * n * 9995.0; // 5 .. 10000 ms perceptual curve
-        let parts: Vec<&str> = id.split('.').collect();
-        match parts.as_slice() {
+        let mut parts = [""; 6];
+        let mut count = 0usize;
+        for seg in id.split('.') {
+            let dst = parts.get_mut(count)?;
+            *dst = seg;
+            count += 1;
+        }
+        match parts.get(..count).unwrap_or(&[]) {
             ["instrument", "volume_db"] => Some(EditOp::SetInstrumentMix {
                 volume_db: norm_to_db(norm),
                 pan: es.instrument_mix.1,
@@ -3259,6 +2459,95 @@ impl Rack {
         }
     }
 
+    fn cloned_plan(&self, part: usize) -> Option<Plan> {
+        self.part(part)?.plan.as_deref().cloned()
+    }
+
+    fn part_group(&self, part: usize, group: usize) -> Option<&kontra_engine::Group> {
+        self.part(part)?.plan.as_deref()?.groups.get(group)
+    }
+
+    fn apply_group_live_edit_and_send(
+        &mut self,
+        part: usize,
+        generation: u64,
+        edit: kontra_engine::edit::LiveEdit,
+    ) {
+        self.sync_group_live_edit_to_plan(part, edit);
+        self.send(Command::LiveEdit {
+            part,
+            generation,
+            edit,
+        });
+    }
+
+    fn set_group_mute_or_solo(
+        &mut self,
+        part: usize,
+        generation: u64,
+        group: usize,
+        solo: bool,
+        value: bool,
+    ) {
+        let updates: Vec<(usize, bool)> = if let Some(Some(p)) = self.parts.get_mut(part) {
+            let es = &mut p.editor_state;
+            if group >= es.group_mutes.len().min(es.group_solos.len()) {
+                es.group_mutes.resize(group + 1, false);
+                es.group_solos.resize(group + 1, false);
+            }
+            let target = if solo {
+                &mut es.group_solos
+            } else {
+                &mut es.group_mutes
+            };
+            if let Some(cell) = target.get_mut(group) {
+                *cell = value;
+            }
+            let updates: Vec<(usize, bool)> = (0..target.len())
+                .map(|g| (g, es.effective_group_mute(g)))
+                .collect();
+            if let Some(plan_arc) = p.plan.as_mut() {
+                let plan = Arc::make_mut(plan_arc);
+                for &(g, eff_mute) in &updates {
+                    if let Some(gr) = plan.groups.get_mut(g) {
+                        gr.muted = eff_mute;
+                    }
+                }
+            }
+            updates
+        } else {
+            Vec::new()
+        };
+        for (g, eff_mute) in updates {
+            self.send(Command::LiveEdit {
+                part,
+                generation,
+                edit: kontra_engine::edit::LiveEdit::GroupMute {
+                    group: g,
+                    muted: eff_mute,
+                },
+            });
+        }
+    }
+
+    fn apply_mod_route_live(
+        &mut self,
+        part: usize,
+        generation: u64,
+        group: usize,
+        route: usize,
+        edit: kontra_engine::edit::LiveEdit,
+    ) {
+        let touches_start = self
+            .part_group(part, group)
+            .and_then(|g| g.mods.get(route))
+            .is_some_and(|m| m.route.target == ir::ParamAddr::SampleStart);
+        self.apply_group_live_edit_and_send(part, generation, edit);
+        if touches_start {
+            self.invalidate_delays(part);
+        }
+    }
+
     /// Executes one [`EditOp`] against BOTH the authoritative `Part.plan`
     /// (preventing split-brain drift on subsequent `SwapGroup` / `Zones`) AND
     /// the live audio thread (`Command::LiveEdit` / `Command::Zones` /
@@ -3389,12 +2678,7 @@ impl Rack {
                 });
             }
             EditOp::AddBus { name } => {
-                let Some(mut plan) = self
-                    .parts
-                    .get(part)
-                    .and_then(Option::as_ref)
-                    .and_then(|p| p.plan.as_deref().cloned())
-                else {
+                let Some(mut plan) = self.cloned_plan(part) else {
                     return false;
                 };
                 let bus_name = if name.is_empty() {
@@ -3425,12 +2709,7 @@ impl Rack {
                 if bus == 0 {
                     return false;
                 }
-                let Some(mut plan) = self
-                    .parts
-                    .get(part)
-                    .and_then(Option::as_ref)
-                    .and_then(|p| p.plan.as_deref().cloned())
-                else {
+                let Some(mut plan) = self.cloned_plan(part) else {
                     return false;
                 };
                 if bus >= plan.buses.len() {
@@ -3461,12 +2740,7 @@ impl Rack {
             EditOp::SetBusOutput { bus, output } => {
                 let max_out = (super::OUTPUTS as u8).saturating_sub(1);
                 let out = output.min(max_out);
-                let Some(mut plan) = self
-                    .parts
-                    .get(part)
-                    .and_then(Option::as_ref)
-                    .and_then(|p| p.plan.as_deref().cloned())
-                else {
+                let Some(mut plan) = self.cloned_plan(part) else {
                     return false;
                 };
                 let Some(b) = plan.buses.get_mut(bus) else {
@@ -3475,9 +2749,7 @@ impl Rack {
                 b.output = out;
                 b.to_main = true;
                 let dest_ch = self
-                    .parts
-                    .get(part)
-                    .and_then(Option::as_ref)
+                    .part(part)
                     .map_or(out, |p| p.mix.output.saturating_add(out));
                 if let Some(Some(p)) = self.parts.get_mut(part)
                     && let Ok(bus_u16) = u16::try_from(bus)
@@ -3494,12 +2766,7 @@ impl Rack {
                 self.send_plan_swap(part, generation, plan_arc, Box::default(), Some(racks));
             }
             EditOp::AddGroup { name } => {
-                let Some(mut plan) = self
-                    .parts
-                    .get(part)
-                    .and_then(Option::as_ref)
-                    .and_then(|p| p.plan.as_deref().cloned())
-                else {
+                let Some(mut plan) = self.cloned_plan(part) else {
                     return false;
                 };
                 let mut g = kontra_engine::Group::standard();
@@ -3516,12 +2783,7 @@ impl Rack {
                 self.reinstall_part_plan(part, Arc::new(plan));
             }
             EditOp::RemoveGroup { group } => {
-                let Some(mut plan) = self
-                    .parts
-                    .get(part)
-                    .and_then(Option::as_ref)
-                    .and_then(|p| p.plan.as_deref().cloned())
-                else {
+                let Some(mut plan) = self.cloned_plan(part) else {
                     return false;
                 };
                 if group >= plan.groups.len() {
@@ -3573,85 +2835,17 @@ impl Rack {
                 self.reinstall_with_mixer(part, Arc::new(plan), &edits);
             }
             EditOp::SetGroupMute { group, muted } => {
-                let updates: Vec<(usize, bool)> = if let Some(Some(p)) = self.parts.get_mut(part) {
-                    let es = &mut p.editor_state;
-                    if group >= es.group_mutes.len() {
-                        es.group_mutes.resize(group + 1, false);
-                        es.group_solos.resize(group + 1, false);
-                    }
-                    if let Some(cell) = es.group_mutes.get_mut(group) {
-                        *cell = muted;
-                    }
-                    let updates: Vec<(usize, bool)> = (0..es.group_mutes.len())
-                        .map(|g| (g, es.effective_group_mute(g)))
-                        .collect();
-                    if let Some(plan_arc) = p.plan.as_mut() {
-                        let plan = Arc::make_mut(plan_arc);
-                        for &(g, eff_mute) in &updates {
-                            if let Some(gr) = plan.groups.get_mut(g) {
-                                gr.muted = eff_mute;
-                            }
-                        }
-                    }
-                    updates
-                } else {
-                    Vec::new()
-                };
-                for (g, eff_mute) in updates {
-                    self.send(Command::LiveEdit {
-                        part,
-                        generation,
-                        edit: L::GroupMute {
-                            group: g,
-                            muted: eff_mute,
-                        },
-                    });
-                }
+                self.set_group_mute_or_solo(part, generation, group, false, muted);
             }
             EditOp::SetGroupSolo { group, solo } => {
-                let updates: Vec<(usize, bool)> = if let Some(Some(p)) = self.parts.get_mut(part) {
-                    let es = &mut p.editor_state;
-                    if group >= es.group_solos.len() {
-                        es.group_mutes.resize(group + 1, false);
-                        es.group_solos.resize(group + 1, false);
-                    }
-                    if let Some(cell) = es.group_solos.get_mut(group) {
-                        *cell = solo;
-                    }
-                    let updates: Vec<(usize, bool)> = (0..es.group_solos.len())
-                        .map(|g| (g, es.effective_group_mute(g)))
-                        .collect();
-                    if let Some(plan_arc) = p.plan.as_mut() {
-                        let plan = Arc::make_mut(plan_arc);
-                        for &(g, eff_mute) in &updates {
-                            if let Some(gr) = plan.groups.get_mut(g) {
-                                gr.muted = eff_mute;
-                            }
-                        }
-                    }
-                    updates
-                } else {
-                    Vec::new()
-                };
-                for (g, eff_mute) in updates {
-                    self.send(Command::LiveEdit {
-                        part,
-                        generation,
-                        edit: L::GroupMute {
-                            group: g,
-                            muted: eff_mute,
-                        },
-                    });
-                }
+                self.set_group_mute_or_solo(part, generation, group, true, solo);
             }
             EditOp::SetGroupPurged { group, purged } => {
-                let edit = L::GroupPurged { group, purged };
-                self.sync_group_live_edit_to_plan(part, edit);
-                self.send(Command::LiveEdit {
+                self.apply_group_live_edit_and_send(
                     part,
                     generation,
-                    edit,
-                });
+                    L::GroupPurged { group, purged },
+                );
             }
             EditOp::SetGroupGainPanTune {
                 group,
@@ -3659,18 +2853,16 @@ impl Rack {
                 pan,
                 tune_semitones,
             } => {
-                let edit = L::GroupMix {
-                    group,
-                    gain: db_to_gain(volume_db),
-                    pan,
-                    tune: f64::from(tune_semitones),
-                };
-                self.sync_group_live_edit_to_plan(part, edit);
-                self.send(Command::LiveEdit {
+                self.apply_group_live_edit_and_send(
                     part,
                     generation,
-                    edit,
-                });
+                    L::GroupMix {
+                        group,
+                        gain: db_to_gain(volume_db),
+                        pan,
+                        tune: f64::from(tune_semitones),
+                    },
+                );
             }
             EditOp::SetGroupSource {
                 group,
@@ -3678,18 +2870,16 @@ impl Rack {
                 speed,
                 bus,
             } => {
-                let edit = L::GroupSource {
-                    group,
-                    keytrack: f64::from(keytrack),
-                    speed,
-                    bus,
-                };
-                self.sync_group_live_edit_to_plan(part, edit);
-                self.send(Command::LiveEdit {
+                self.apply_group_live_edit_and_send(
                     part,
                     generation,
-                    edit,
-                });
+                    L::GroupSource {
+                        group,
+                        keytrack: f64::from(keytrack),
+                        speed,
+                        bus,
+                    },
+                );
             }
             EditOp::SetGroupEnvelope {
                 group,
@@ -3701,15 +2891,11 @@ impl Rack {
             } => {
                 let to_frames =
                     |ms: f32| ((ms.max(0.0) * 0.001) * rate as f32).round().max(0.0) as u32;
-                let mirror_env0 = self
-                    .part(part)
-                    .and_then(|p| p.plan.as_deref())
-                    .and_then(|pl| pl.groups.get(group))
-                    .is_some_and(|g| {
-                        g.envelopes
-                            .first()
-                            .is_some_and(|bp| breakpoints_matches_ahdsr(bp, g.envelope, rate))
-                    });
+                let mirror_env0 = self.part_group(part, group).is_some_and(|g| {
+                    g.envelopes
+                        .first()
+                        .is_some_and(|bp| breakpoints_matches_ahdsr(bp, g.envelope, rate))
+                });
                 let envelope = Ahdsr {
                     attack: to_frames(attack_ms),
                     hold: to_frames(hold_ms),
@@ -3746,14 +2932,10 @@ impl Rack {
                 sustain,
                 release_ms,
             } => {
-                let can_add = self
-                    .part(part)
-                    .and_then(|p| p.plan.as_deref())
-                    .and_then(|pl| pl.groups.get(group))
-                    .is_some_and(|g| {
-                        let needed = if g.envelopes.is_empty() { 2 } else { 1 };
-                        g.envelopes.len() + needed <= MAX_GROUP_ENVELOPES
-                    });
+                let can_add = self.part_group(part, group).is_some_and(|g| {
+                    let needed = if g.envelopes.is_empty() { 2 } else { 1 };
+                    g.envelopes.len() + needed <= MAX_GROUP_ENVELOPES
+                });
                 if !can_add {
                     return false;
                 }
@@ -3778,9 +2960,7 @@ impl Rack {
                 release_ms,
             } => {
                 let editable = self
-                    .part(part)
-                    .and_then(|p| p.plan.as_deref())
-                    .and_then(|pl| pl.groups.get(group))
+                    .part_group(part, group)
                     .and_then(|g| g.envelopes.get(envelope))
                     .is_some_and(is_editable_ahdsr);
                 if !editable {
@@ -3800,17 +2980,19 @@ impl Rack {
                 });
             }
             EditOp::RemoveModEnvelope { group, envelope } => {
-                let valid = self
-                    .part(part)
-                    .and_then(|p| p.plan.as_deref())
-                    .and_then(|pl| pl.groups.get(group))
-                    .is_some_and(|g| envelope >= 1 && envelope < g.envelopes.len());
-                if !valid {
+                let Ok(removed) = u8::try_from(envelope) else {
+                    return false;
+                };
+                if !self
+                    .part_group(part, group)
+                    .is_some_and(|g| envelope >= 1 && envelope < g.envelopes.len())
+                {
                     return false;
                 }
                 let mut touches_start = false;
                 self.mutate_group_structural(part, generation, group, |g| {
-                    touches_start = remove_env_and_remap_group(g, envelope);
+                    touches_start =
+                        remove_mod_source_and_remap_group(g, RemovedModSource::Env(removed));
                 });
                 if touches_start {
                     self.invalidate_delays(part);
@@ -3825,29 +3007,25 @@ impl Rack {
                 phase,
                 free_clock,
             } => {
-                let edit = L::GroupLfo {
-                    group,
-                    lfo,
-                    wave,
-                    rate_hz,
-                    fade_ms,
-                    phase,
-                    free_clock,
-                };
-                self.sync_group_live_edit_to_plan(part, edit);
-                self.send(Command::LiveEdit {
+                self.apply_group_live_edit_and_send(
                     part,
                     generation,
-                    edit,
-                });
+                    L::GroupLfo {
+                        group,
+                        lfo,
+                        wave,
+                        rate_hz,
+                        fade_ms,
+                        phase,
+                        free_clock,
+                    },
+                );
             }
             EditOp::SetGroupLfoCurve { group, lfo, knots } => {
-                let valid = self
-                    .part(part)
-                    .and_then(|p| p.plan.as_deref())
-                    .and_then(|pl| pl.groups.get(group))
-                    .is_some_and(|g| lfo < g.lfos.len());
-                if !valid {
+                if !self
+                    .part_group(part, group)
+                    .is_some_and(|g| lfo < g.lfos.len())
+                {
                     return false;
                 }
                 let curve = editor_knots_to_mseg_curve(&knots);
@@ -3862,12 +3040,10 @@ impl Rack {
                 wave,
                 rate_hz,
             } => {
-                let can_add = self
-                    .part(part)
-                    .and_then(|p| p.plan.as_deref())
-                    .and_then(|pl| pl.groups.get(group))
-                    .is_some_and(|g| g.lfos.len() < MAX_GROUP_LFOS);
-                if !can_add {
+                if !self
+                    .part_group(part, group)
+                    .is_some_and(|g| g.lfos.len() < MAX_GROUP_LFOS)
+                {
                     return false;
                 }
                 let lfo = ir::Lfo {
@@ -3884,17 +3060,19 @@ impl Rack {
                 });
             }
             EditOp::RemoveLfo { group, lfo } => {
-                let valid = self
-                    .part(part)
-                    .and_then(|p| p.plan.as_deref())
-                    .and_then(|pl| pl.groups.get(group))
-                    .is_some_and(|g| lfo < g.lfos.len());
-                if !valid {
+                let Ok(removed) = u8::try_from(lfo) else {
+                    return false;
+                };
+                if !self
+                    .part_group(part, group)
+                    .is_some_and(|g| lfo < g.lfos.len())
+                {
                     return false;
                 }
                 let mut touches_start = false;
                 self.mutate_group_structural(part, generation, group, |g| {
-                    touches_start = remove_lfo_and_remap_group(g, lfo);
+                    touches_start =
+                        remove_mod_source_and_remap_group(g, RemovedModSource::Lfo(removed));
                 });
                 if touches_start {
                     self.invalidate_delays(part);
@@ -3970,52 +3148,34 @@ impl Rack {
                 route,
                 depth,
             } => {
-                let touches_start = self
-                    .part(part)
-                    .and_then(|p| p.plan.as_deref())
-                    .and_then(|pl| pl.groups.get(group))
-                    .and_then(|g| g.mods.get(route))
-                    .is_some_and(|m| m.route.target == ir::ParamAddr::SampleStart);
-                let edit = L::ModRouteDepth {
-                    group,
-                    route,
-                    depth,
-                };
-                self.sync_group_live_edit_to_plan(part, edit);
-                self.send(Command::LiveEdit {
+                self.apply_mod_route_live(
                     part,
                     generation,
-                    edit,
-                });
-                if touches_start {
-                    self.invalidate_delays(part);
-                }
+                    group,
+                    route,
+                    L::ModRouteDepth {
+                        group,
+                        route,
+                        depth,
+                    },
+                );
             }
             EditOp::SetModRouteBypass {
                 group,
                 route,
                 bypassed,
             } => {
-                let touches_start = self
-                    .part(part)
-                    .and_then(|p| p.plan.as_deref())
-                    .and_then(|pl| pl.groups.get(group))
-                    .and_then(|g| g.mods.get(route))
-                    .is_some_and(|m| m.route.target == ir::ParamAddr::SampleStart);
-                let edit = L::ModRouteBypass {
-                    group,
-                    route,
-                    bypassed,
-                };
-                self.sync_group_live_edit_to_plan(part, edit);
-                self.send(Command::LiveEdit {
+                self.apply_mod_route_live(
                     part,
                     generation,
-                    edit,
-                });
-                if touches_start {
-                    self.invalidate_delays(part);
-                }
+                    group,
+                    route,
+                    L::ModRouteBypass {
+                        group,
+                        route,
+                        bypassed,
+                    },
+                );
             }
             EditOp::SetModRoute {
                 group,
@@ -4026,11 +3186,7 @@ impl Rack {
                 let Some(src) = parse_mod_source(&source) else {
                     return false;
                 };
-                let Some(g) = self
-                    .part(part)
-                    .and_then(|p| p.plan.as_deref())
-                    .and_then(|pl| pl.groups.get(group))
-                else {
+                let Some(g) = self.part_group(part, group) else {
                     return false;
                 };
                 let Some(existing) = g.mods.get(route) else {
@@ -4093,11 +3249,7 @@ impl Rack {
                 let Some(src) = parse_mod_source(&source) else {
                     return false;
                 };
-                let Some(g) = self
-                    .part(part)
-                    .and_then(|p| p.plan.as_deref())
-                    .and_then(|pl| pl.groups.get(group))
-                else {
+                let Some(g) = self.part_group(part, group) else {
                     return false;
                 };
                 let Some((addr, law, span)) = parse_mod_target(&target, Some(&g.inserts)) else {
@@ -4135,12 +3287,10 @@ impl Rack {
                 }
             }
             EditOp::RemoveModRoute { group, route } => {
-                let valid = self
-                    .part(part)
-                    .and_then(|p| p.plan.as_deref())
-                    .and_then(|pl| pl.groups.get(group))
-                    .is_some_and(|g| route < g.mods.len());
-                if !valid {
+                if !self
+                    .part_group(part, group)
+                    .is_some_and(|g| route < g.mods.len())
+                {
                     return false;
                 }
                 let mut touches_start = false;
@@ -4218,27 +3368,16 @@ impl Rack {
                 });
                 if let (Some(zi), Some(Some(p))) = (added_idx, self.parts.get_mut(part)) {
                     let es = &mut p.editor_state;
-                    while es.zone_sample_names.len() < zi {
-                        es.zone_sample_names.push(String::new());
-                    }
+                    es.zone_sample_names.resize_with(zi, String::new);
+                    es.zone_purged.resize(zi, None);
+                    es.zone_slices.resize_with(zi, Vec::new);
                     es.zone_sample_names.push(display_name);
-                    while es.zone_purged.len() < zi {
-                        es.zone_purged.push(None);
-                    }
                     es.zone_purged.push(None);
-                    while es.zone_slices.len() < zi {
-                        es.zone_slices.push(Vec::new());
-                    }
                     es.zone_slices.push(Vec::new());
                 }
             }
             EditOp::RemoveZone { zone, .. } => {
-                let Some(mut plan) = self
-                    .parts
-                    .get(part)
-                    .and_then(Option::as_ref)
-                    .and_then(|p| p.plan.as_deref().cloned())
-                else {
+                let Some(mut plan) = self.cloned_plan(part) else {
                     return false;
                 };
                 if zone >= plan.zones.len() {
@@ -4570,15 +3709,9 @@ impl Rack {
                 });
                 if let Some(Some(p)) = self.parts.get_mut(part) {
                     let es = &mut p.editor_state;
-                    while es.zone_sample_names.len() < base_len {
-                        es.zone_sample_names.push(String::new());
-                    }
-                    while es.zone_purged.len() < base_len {
-                        es.zone_purged.push(None);
-                    }
-                    while es.zone_slices.len() < base_len {
-                        es.zone_slices.push(Vec::new());
-                    }
+                    es.zone_sample_names.resize_with(base_len, String::new);
+                    es.zone_purged.resize(base_len, None);
+                    es.zone_slices.resize_with(base_len, Vec::new);
                     for name in names_to_add {
                         es.zone_sample_names.push(name);
                         es.zone_purged.push(None);
@@ -4711,17 +3844,9 @@ impl Rack {
             EditOp::SetScriptSource { slot, source } => {
                 if let Some(Some(p)) = self.parts.get_mut(part) {
                     let idx = usize::from(slot);
-                    let es = &mut p.editor_state;
-                    while es.script_sources.len() <= idx {
-                        let n = es.script_sources.len() + 1;
-                        es.script_names.push(format!("Slot {n}"));
-                        es.script_languages
-                            .push(default_script_language().to_owned());
-                        es.script_sources.push(String::new());
-                        es.script_bypassed.push(false);
-                        es.script_diagnostics.push(Vec::new());
-                    }
-                    if let Some(cell) = es.script_sources.get_mut(idx) {
+                    p.editor_state
+                        .ensure_script_slot(idx, default_script_language());
+                    if let Some(cell) = p.editor_state.script_sources.get_mut(idx) {
                         *cell = source;
                     }
                 }
@@ -4743,17 +3868,9 @@ impl Rack {
                 };
                 if let Some(Some(p)) = self.parts.get_mut(part) {
                     let idx = usize::from(slot);
-                    let es = &mut p.editor_state;
-                    while es.script_languages.len() <= idx {
-                        let n = es.script_languages.len() + 1;
-                        es.script_names.push(format!("Slot {n}"));
-                        es.script_languages
-                            .push(default_script_language().to_owned());
-                        es.script_sources.push(String::new());
-                        es.script_bypassed.push(false);
-                        es.script_diagnostics.push(Vec::new());
-                    }
-                    if let Some(cell) = es.script_languages.get_mut(idx) {
+                    p.editor_state
+                        .ensure_script_slot(idx, default_script_language());
+                    if let Some(cell) = p.editor_state.script_languages.get_mut(idx) {
                         *cell = norm_lang;
                     }
                 }
@@ -4811,6 +3928,46 @@ impl Rack {
         }
     }
 
+    fn commit_rack_swap(&mut self, part: usize, generation: u64, plan: Plan, at: ir::RackAt) {
+        let rate = self.rate;
+        let (group_swap, racks) = match at {
+            ir::RackAt::Group(g) => {
+                let group = g as usize;
+                (
+                    plan.groups.get(group).cloned().map(|gr| (group, gr)),
+                    PreparedRacks::build(&plan, rate, false, &[], &[group]),
+                )
+            }
+            ir::RackAt::Sends => (
+                None,
+                PreparedRacks::build(&plan, rate, false, &[], &[]).with_sends(&plan, rate),
+            ),
+            ir::RackAt::Main => (
+                None,
+                PreparedRacks::build(&plan, rate, false, &[], &[]).with_main(&plan, rate),
+            ),
+            ir::RackAt::Inserts => (None, PreparedRacks::build(&plan, rate, true, &[], &[])),
+            ir::RackAt::MainBus => (None, PreparedRacks::build(&plan, rate, false, &[0], &[])),
+            ir::RackAt::Bus(b) => (
+                None,
+                PreparedRacks::build(&plan, rate, false, &[usize::from(b) + 1], &[]),
+            ),
+        };
+        let plan_arc = Arc::new(plan);
+        if let Some(Some(p)) = self.parts.get_mut(part) {
+            p.plan = Some(Arc::clone(&plan_arc));
+        }
+        if let Some((group, gr)) = group_swap {
+            self.send(Command::SwapGroup(Box::new(GroupSwap {
+                part,
+                generation,
+                group,
+                replacement: Some(Box::new(gr)),
+            })));
+        }
+        self.send_plan_swap(part, generation, plan_arc, Box::default(), Some(racks));
+    }
+
     fn swap_rack_slots(
         &mut self,
         part: usize,
@@ -4824,13 +3981,7 @@ impl Rack {
         if a >= 8 || b >= 8 || a == b {
             return;
         }
-        let rate = self.rate;
-        let Some(mut plan) = self
-            .parts
-            .get(part)
-            .and_then(Option::as_ref)
-            .and_then(|p| p.plan.as_deref().cloned())
-        else {
+        let Some(mut plan) = self.cloned_plan(part) else {
             return;
         };
         let Some(slots) = plan_rack_mut(&mut plan, at) else {
@@ -4853,70 +4004,7 @@ impl Rack {
             }
             gr.refresh_mod_mask();
         }
-
-        match at {
-            ir::RackAt::Group(g) => {
-                let group = g as usize;
-                let group_copy = plan.groups.get(group).cloned();
-                let racks = PreparedRacks::build(&plan, rate, false, &[], &[group]);
-                let plan_arc = Arc::new(plan);
-                if let Some(Some(p)) = self.parts.get_mut(part) {
-                    p.plan = Some(Arc::clone(&plan_arc));
-                }
-                if let Some(gr) = group_copy {
-                    self.send(Command::SwapGroup(Box::new(GroupSwap {
-                        part,
-                        generation,
-                        group,
-                        replacement: Some(Box::new(gr)),
-                    })));
-                }
-                self.send_plan_swap(part, generation, plan_arc, Box::default(), Some(racks));
-            }
-            ir::RackAt::Sends => {
-                let racks =
-                    PreparedRacks::build(&plan, rate, false, &[], &[]).with_sends(&plan, rate);
-                let plan_arc = Arc::new(plan);
-                if let Some(Some(p)) = self.parts.get_mut(part) {
-                    p.plan = Some(Arc::clone(&plan_arc));
-                }
-                self.send_plan_swap(part, generation, plan_arc, Box::default(), Some(racks));
-            }
-            ir::RackAt::Main => {
-                let racks =
-                    PreparedRacks::build(&plan, rate, false, &[], &[]).with_main(&plan, rate);
-                let plan_arc = Arc::new(plan);
-                if let Some(Some(p)) = self.parts.get_mut(part) {
-                    p.plan = Some(Arc::clone(&plan_arc));
-                }
-                self.send_plan_swap(part, generation, plan_arc, Box::default(), Some(racks));
-            }
-            ir::RackAt::Inserts => {
-                let racks = PreparedRacks::build(&plan, rate, true, &[], &[]);
-                let plan_arc = Arc::new(plan);
-                if let Some(Some(p)) = self.parts.get_mut(part) {
-                    p.plan = Some(Arc::clone(&plan_arc));
-                }
-                self.send_plan_swap(part, generation, plan_arc, Box::default(), Some(racks));
-            }
-            ir::RackAt::MainBus => {
-                let racks = PreparedRacks::build(&plan, rate, false, &[0], &[]);
-                let plan_arc = Arc::new(plan);
-                if let Some(Some(p)) = self.parts.get_mut(part) {
-                    p.plan = Some(Arc::clone(&plan_arc));
-                }
-                self.send_plan_swap(part, generation, plan_arc, Box::default(), Some(racks));
-            }
-            ir::RackAt::Bus(bus_idx) => {
-                let b = usize::from(bus_idx) + 1;
-                let racks = PreparedRacks::build(&plan, rate, false, &[b], &[]);
-                let plan_arc = Arc::new(plan);
-                if let Some(Some(p)) = self.parts.get_mut(part) {
-                    p.plan = Some(Arc::clone(&plan_arc));
-                }
-                self.send_plan_swap(part, generation, plan_arc, Box::default(), Some(racks));
-            }
-        }
+        self.commit_rack_swap(part, generation, plan, at);
     }
 
     fn replace_rack_effect(
@@ -4929,10 +4017,7 @@ impl Rack {
     ) {
         let rate = self.rate;
         let idx = usize::from(slot);
-        let Some(Some(p)) = self.parts.get_mut(part) else {
-            return;
-        };
-        let Some(mut plan) = p.plan.as_deref().cloned() else {
+        let Some(mut plan) = self.cloned_plan(part) else {
             return;
         };
         let Some(vec_slots) = plan_rack_mut(&mut plan, at) else {
@@ -4946,66 +4031,35 @@ impl Rack {
             return;
         };
         *cell = effect.clone();
-        p.mixer.editor_slots_changed(&plan, at, slot, None);
-
-        if let ir::RackAt::Group(g) = at {
-            let group = g as usize;
-            if effect.is_none()
-                && let Some(gr) = plan.groups.get_mut(group)
-            {
-                gr.mods
-                    .retain(|m| mod_addr_insert(&m.route.target) != Some(slot));
-                gr.refresh_mod_mask();
-            }
-            let group_copy = plan.groups.get(group).cloned();
-            let racks = PreparedRacks::build(&plan, rate, false, &[], &[group]);
-            let plan = Arc::new(plan);
-            p.plan = Some(Arc::clone(&plan));
-            if let Some(gr) = group_copy {
-                self.send(Command::SwapGroup(Box::new(GroupSwap {
-                    part,
-                    generation,
-                    group,
-                    replacement: Some(Box::new(gr)),
-                })));
-            }
-            self.send_plan_swap(part, generation, plan, Box::default(), Some(racks));
-            return;
+        if let Some(Some(p)) = self.parts.get_mut(part) {
+            p.mixer.editor_slots_changed(&plan, at, slot, None);
         }
 
-        // Sends & Main ALWAYS swap via PreparedRacks::with_sends / with_main so
+        if let ir::RackAt::Group(g) = at
+            && effect.is_none()
+            && let Some(gr) = plan.groups.get_mut(g as usize)
+        {
+            gr.mods
+                .retain(|m| mod_addr_insert(&m.route.target) != Some(slot));
+            gr.refresh_mod_mask();
+        }
+
+        // Group, Sends, Main, and grown racks always swap via PreparedRacks so
         // growing or mutating them never drops slots on the live Engine.
-        if matches!(at, ir::RackAt::Sends) {
-            let racks = PreparedRacks::build(&plan, rate, false, &[], &[]).with_sends(&plan, rate);
-            let plan = Arc::new(plan);
-            p.plan = Some(Arc::clone(&plan));
-            self.send_plan_swap(part, generation, plan, Box::default(), Some(racks));
-            return;
-        }
-        if matches!(at, ir::RackAt::Main) {
-            let racks = PreparedRacks::build(&plan, rate, false, &[], &[]).with_main(&plan, rate);
-            let plan = Arc::new(plan);
-            p.plan = Some(Arc::clone(&plan));
-            self.send_plan_swap(part, generation, plan, Box::default(), Some(racks));
-            return;
-        }
-
-        if grew {
-            let (program_dirty, dirty_buses): (bool, Vec<usize>) = match at {
-                ir::RackAt::Inserts => (true, Vec::new()),
-                ir::RackAt::MainBus => (false, vec![0]),
-                ir::RackAt::Bus(b) => (false, vec![usize::from(b) + 1]),
-                _ => (true, Vec::new()),
-            };
-            let racks = PreparedRacks::build(&plan, rate, program_dirty, &dirty_buses, &[]);
-            let plan = Arc::new(plan);
-            p.plan = Some(Arc::clone(&plan));
-            self.send_plan_swap(part, generation, plan, Box::default(), Some(racks));
+        if grew
+            || matches!(
+                at,
+                ir::RackAt::Group(_) | ir::RackAt::Sends | ir::RackAt::Main
+            )
+        {
+            self.commit_rack_swap(part, generation, plan, at);
             return;
         }
 
         let plan_arc = Arc::new(plan);
-        p.plan = Some(Arc::clone(&plan_arc));
+        if let Some(Some(p)) = self.parts.get_mut(part) {
+            p.plan = Some(Arc::clone(&plan_arc));
+        }
         let request = EffectRequest {
             at,
             slot,

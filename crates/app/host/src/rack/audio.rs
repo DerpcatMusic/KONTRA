@@ -164,6 +164,7 @@ struct PartScratch {
     scratch: Box<[[f32; 2]]>,
     event_range: (usize, usize),
     had_events: bool,
+    peak: f32,
     eng_ns: u64,
     tail_ns: u64,
 }
@@ -174,6 +175,7 @@ impl PartScratch {
             scratch: vec![[0.0; 2]; block].into_boxed_slice(),
             event_range: (0, 0),
             had_events: false,
+            peak: 0.0,
             eng_ns: 0,
             tail_ns: 0,
         }
@@ -535,12 +537,23 @@ struct RackMultiBridge<'a> {
 }
 
 impl RackMultiBridge<'_> {
-    fn part_mut(&mut self, target: i32) -> Option<&mut Playing> {
+    fn resolve(&mut self, generic: i32, target: i32) -> Option<(&mut Playing, i32)> {
+        let target_is_part = usize::try_from(target)
+            .ok()
+            .and_then(|i| self.parts.get(i))
+            .is_some_and(Option::is_some);
         let idx = usize::try_from(target).unwrap_or(0);
-        if self.parts.get(idx).and_then(Option::as_ref).is_some() {
-            return self.parts.get_mut(idx).and_then(Option::as_mut);
-        }
-        self.parts.first_mut().and_then(Option::as_mut)
+        let part = if target_is_part {
+            self.parts.get_mut(idx).and_then(Option::as_mut)?
+        } else {
+            self.parts.first_mut().and_then(Option::as_mut)?
+        };
+        let bus_gen = if target >= 0 && (!target_is_part || generic == 0) {
+            1024 + target
+        } else {
+            generic
+        };
+        Some((part, bus_gen))
     }
 }
 
@@ -560,11 +573,7 @@ impl MultiBridge for RackMultiBridge<'_> {
             *self.master = (norm * norm * norm) as f32;
             return true;
         }
-        let target_is_part = usize::try_from(target)
-            .ok()
-            .and_then(|i| self.parts.get(i))
-            .is_some_and(Option::is_some);
-        let Some(part) = self.part_mut(target) else {
+        let Some((part, bus_gen)) = self.resolve(generic, target) else {
             return false;
         };
         if slot < 0 && generic < 0 {
@@ -572,11 +581,6 @@ impl MultiBridge for RackMultiBridge<'_> {
                 .engine
                 .set_resolved_engine_par_with(script, par, value, -1, -1, -1);
         }
-        let bus_gen = if target >= 0 && (!target_is_part || generic == 0) {
-            1024 + target
-        } else {
-            generic
-        };
         part.engine
             .set_resolved_engine_par_with(script, par, value, -1, slot, bus_gen)
             || part
@@ -598,21 +602,12 @@ impl MultiBridge for RackMultiBridge<'_> {
                 .clamp(0.0, 1e6) as i32;
             return Some(raw);
         }
-        let target_is_part = usize::try_from(target)
-            .ok()
-            .and_then(|i| self.parts.get(i))
-            .is_some_and(Option::is_some);
-        let part = self.part_mut(target)?;
+        let (part, bus_gen) = self.resolve(generic, target)?;
         if slot < 0 && generic < 0 {
             return part
                 .engine
                 .get_resolved_engine_par_with(script, par, -1, -1, -1);
         }
-        let bus_gen = if target >= 0 && (!target_is_part || generic == 0) {
-            1024 + target
-        } else {
-            generic
-        };
         part.engine
             .get_resolved_engine_par_with(script, par, -1, slot, bus_gen)
             .or_else(|| {
@@ -639,11 +634,7 @@ impl MultiBridge for RackMultiBridge<'_> {
             }
             return true;
         }
-        let target_is_part = usize::try_from(target)
-            .ok()
-            .and_then(|i| self.parts.get(i))
-            .is_some_and(Option::is_some);
-        let Some(part) = self.part_mut(target) else {
+        let Some((part, bus_gen)) = self.resolve(generic, target) else {
             return false;
         };
         if slot < 0 && generic < 0 {
@@ -651,11 +642,6 @@ impl MultiBridge for RackMultiBridge<'_> {
                 .engine
                 .format_resolved_engine_par_with(script, par, -1, -1, -1, out);
         }
-        let bus_gen = if target >= 0 && (!target_is_part || generic == 0) {
-            1024 + target
-        } else {
-            generic
-        };
         part.engine
             .format_resolved_engine_par_with(script, par, -1, slot, bus_gen, out)
             || part
@@ -717,10 +703,15 @@ pub struct RackAudio {
     cur_master: f32,
     tempo: Option<f32>,
     rate: f64,
+    ns_per_frame: f64,
     transport: Option<(Play, f64, (u8, u8))>,
     panic: bool,
     played: Vec<(Option<usize>, Event)>,
     meters: Meters,
+    last_active_notes: [u128; MAX_PARTS],
+    last_cc4: [u8; MAX_PARTS],
+    last_audible_mask: u64,
+    perf_recorded: bool,
     dropped: u64,
     busy_ns: u64,
     span_ns: u64,
@@ -866,10 +857,15 @@ impl RackAudio {
             cur_master: 1.0,
             tempo: None,
             rate: rate_f,
+            ns_per_frame: 1e9 / rate_f,
             transport: None,
             panic: false,
             played: Vec::with_capacity(PLAYED),
             meters: Meters::default(),
+            last_active_notes: [0; MAX_PARTS],
+            last_cc4: [0; MAX_PARTS],
+            last_audible_mask: 0,
+            perf_recorded: false,
             dropped: 0,
             busy_ns: 0,
             span_ns: 0,
@@ -1146,7 +1142,7 @@ impl RackAudio {
     }
 
     fn handle_midi_cc(&mut self, input: &[(u32, Event)]) {
-        let armed = self.channels.cc_learn_armed.load(Ordering::Relaxed);
+        let mut armed = self.channels.cc_learn_armed.load(Ordering::Relaxed);
         if !armed && self.active_cc_routes == 0 {
             return;
         }
@@ -1154,9 +1150,8 @@ impl RackAudio {
             let Some((ch, cc, val)) = midi_control_change(&e) else {
                 continue;
             };
-            if self.channels.cc_learn_armed.load(Ordering::Relaxed)
-                && self.channels.cc_learn_armed.swap(false, Ordering::AcqRel)
-            {
+            if armed && self.channels.cc_learn_armed.swap(false, Ordering::AcqRel) {
+                armed = false;
                 send_return_copy(
                     &self.channels.cc_learned,
                     &self.channels.wake_tick,
@@ -1448,19 +1443,28 @@ impl RackAudio {
                         let (total, start_left) = (pending.total.max(1) as f32, pending.left);
                         pending.left = fade_buf(scratch, start_left, total);
                     }
-                    p.audible = buf_peak(scratch, 0.0) > 1e-6;
+                    let peak = buf_peak(scratch, 0.0);
+                    ps.peak = peak;
+                    p.audible = peak > 1e-6;
                     ps.tail_ns = ns_since_opt(t_out_fx);
                 },
             );
         }
         let master_start = self.cur_master;
         let master_tgt = self.master;
+        let mut meters_dirty = false;
         for (n, slot) in self.parts.iter_mut().enumerate() {
             let Some(p) = slot else {
+                if let Some(m) = self.meters.active_notes.get_mut(n) {
+                    *m = 0;
+                }
+                if let Some(c) = self.meters.cc4.get_mut(n) {
+                    *c = 0;
+                }
                 continue;
             };
             let was_parallel = n < MAX_PARTS && (parallel_mask & (1u64 << n)) != 0;
-            let (stems, multi_stem, eng_ns, tail_ns, had_events) = if was_parallel {
+            let (stems, multi_stem, eng_ns, tail_ns, had_events, rendered_peak) = if was_parallel {
                 let ps = self.part_scratch.get(n);
                 (
                     1,
@@ -1468,6 +1472,7 @@ impl RackAudio {
                     ps.map_or(0, |s| s.eng_ns),
                     ps.map_or(0, |s| s.tail_ns),
                     ps.is_some_and(|s| s.had_events),
+                    ps.map_or(0.0, |s| s.peak),
                 )
             } else {
                 let t_mod = profiling.then(std::time::Instant::now);
@@ -1543,6 +1548,7 @@ impl RackAudio {
                     eng_ns,
                     ns_since_opt(t_out_fx),
                     !self.events.is_empty(),
+                    rendered_peak,
                 )
             };
             if profiling {
@@ -1668,10 +1674,12 @@ impl RackAudio {
                 *cc4 = p.engine.controller(4).unwrap_or(0);
             }
             if let Some(buses) = self.meters.buses.get_mut(n) {
-                for (b, peak) in buses.iter_mut().enumerate() {
+                let bus_count = p.engine.plan().buses.len().min(buses.len());
+                for (b, peak) in buses.iter_mut().take(bus_count).enumerate() {
                     let [l, r] = p.engine.take_bus_peak(b);
-                    if !p.mix.silent {
+                    if !p.mix.silent && (l > 0.0 || r > 0.0) {
                         *peak = [peak[0].max(l), peak[1].max(r)];
+                        meters_dirty = true;
                     }
                 }
             }
@@ -1686,7 +1694,8 @@ impl RackAudio {
             let (l0, r0) = (p.cur_l, p.cur_r);
             let alpha = self.mix_smooth;
             let settled = (l0 - tgt_l).abs() <= 1e-6 && (r0 - tgt_r).abs() <= 1e-6;
-            let active_gain = l0 != 0.0 || r0 != 0.0 || tgt_l != 0.0 || tgt_r != 0.0;
+            let active_gain =
+                rendered_peak > 0.0 && (l0 != 0.0 || r0 != 0.0 || tgt_l != 0.0 || tgt_r != 0.0);
             let mut end_lr = None;
             if active_gain {
                 let base_out = usize::from(p.mix.output);
@@ -1705,6 +1714,9 @@ impl RackAudio {
                     } else {
                         mix_into_ramped(out, src, (l0, tgt_l), (r0, tgt_r), alpha, peak)
                     });
+                    if peak[0] > 0.0 || peak[1] > 0.0 {
+                        meters_dirty = true;
+                    }
                     if index < OUTPUTS {
                         written_outputs |= 1u16 << index;
                     }
@@ -1890,6 +1902,9 @@ impl RackAudio {
             }
             if let Some(ch_peak) = self.meters.channels.get_mut(idx) {
                 stereo_peak(buf, ch_peak);
+                if ch_peak[0] > 0.0 || ch_peak[1] > 0.0 {
+                    meters_dirty = true;
+                }
             }
             let to_master = idx == 0
                 || ch.route == ChannelRoute::Master
@@ -1941,6 +1956,9 @@ impl RackAudio {
                 if let Some(out0) = self.outputs.first_mut().and_then(|o| o.get_mut(..frames)) {
                     out0.copy_from_slice(mbuf);
                     stereo_peak(out0, &mut self.meters.master);
+                    if self.meters.master[0] > 0.0 || self.meters.master[1] > 0.0 {
+                        meters_dirty = true;
+                    }
                 }
             }
             final_outputs |= 1u16;
@@ -1972,7 +1990,7 @@ impl RackAudio {
         stats.dropped = self.dropped;
         let busy = ns_since(start);
         self.busy_ns = self.busy_ns.saturating_add(busy);
-        self.span_ns += (frames as f64 * 1e9 / self.rate) as u64;
+        self.span_ns += (frames as f64 * self.ns_per_frame) as u64;
         (stats.busy_ns, stats.span_ns) = (self.busy_ns, self.span_ns);
         stats.slowest = Slowest {
             ns: busy,
@@ -1982,19 +2000,42 @@ impl RackAudio {
         if profiling {
             self.perf
                 .record_block(stage_ns, busy, frames, self.rate, stats.voices);
+            self.perf_recorded = true;
         }
-        stats.perf = *self.perf.snapshot();
+        if profiling || self.perf_recorded {
+            stats.perf = *self.perf.snapshot();
+        }
+        let mut audible_mask = 0u64;
         for (i, peak) in self.meters.parts.iter().enumerate() {
-            if let Some(flag) = self.channels.part_audible.get(i) {
-                let active = peak[0] > 1e-6
-                    || peak[1] > 1e-6
-                    || self.meters.active_notes.get(i).is_some_and(|&m| m != 0);
-                flag.store(active, Ordering::Relaxed);
+            let active = peak[0] > 1e-6
+                || peak[1] > 1e-6
+                || self.meters.active_notes.get(i).is_some_and(|&m| m != 0);
+            if active && i < 64 {
+                audible_mask |= 1u64 << i;
             }
         }
-        self.channels.meters.publish(&self.meters);
+        let mut flipped = audible_mask ^ self.last_audible_mask;
+        if flipped != 0 {
+            self.last_audible_mask = audible_mask;
+            while flipped != 0 {
+                let i = flipped.trailing_zeros() as usize;
+                flipped &= flipped - 1;
+                if let Some(flag) = self.channels.part_audible.get(i) {
+                    flag.store((audible_mask & (1u64 << i)) != 0, Ordering::Relaxed);
+                }
+            }
+        }
+        let midi_changed =
+            self.meters.active_notes != self.last_active_notes || self.meters.cc4 != self.last_cc4;
+        if meters_dirty || midi_changed {
+            self.channels.meters.publish(&self.meters);
+            self.last_active_notes = self.meters.active_notes;
+            self.last_cc4 = self.meters.cc4;
+            if meters_dirty {
+                self.meters.clear();
+            }
+        }
         self.channels.stats.publish(&stats);
-        self.meters.clear();
     }
 
     /// Returns the part index if `cmd` mutates a part's state and must stay
@@ -2174,6 +2215,30 @@ impl RackAudio {
         (self.stalled, self.stalled_next) = (next, prev);
     }
 
+    fn fade_out_part(&mut self, mut old: Playing) {
+        let superseded_recall = old.recalling.take();
+        let scale = superseded_recall
+            .as_ref()
+            .map_or(1.0, |r| r.left as f32 / r.total.max(1) as f32);
+        self.enqueue_fading(old, scale);
+        if let Some(pending) = superseded_recall {
+            self.send_pending(PendingReturn::Recalled(pending.recalling));
+        }
+    }
+
+    fn console_fx_slot_mut(
+        &mut self,
+        target: ConsoleTarget,
+    ) -> Option<&mut Option<Box<EffectRack>>> {
+        match target {
+            ConsoleTarget::Channel(idx) => self
+                .console_channels
+                .get_mut(usize::from(idx))
+                .map(|c| &mut c.fx),
+            ConsoleTarget::Master => Some(&mut self.master_fx),
+        }
+    }
+
     fn execute_command(&mut self, command: Command) {
         match command {
             Command::Install {
@@ -2194,15 +2259,8 @@ impl RackAudio {
                         *slot = Some(Playing::new(engine, mix, generation, fp, epoch));
                     }
                     self.publish_epochs(part, epoch);
-                    if let Some(mut old) = old {
-                        let superseded_recall = old.recalling.take();
-                        let scale = superseded_recall
-                            .as_ref()
-                            .map_or(1.0, |r| r.left as f32 / r.total.max(1) as f32);
-                        self.enqueue_fading(old, scale);
-                        if let Some(pending) = superseded_recall {
-                            self.send_pending(PendingReturn::Recalled(pending.recalling));
-                        }
+                    if let Some(old) = old {
+                        self.fade_out_part(old);
                     }
                 } else {
                     self.retire(Some(Playing::new(engine, mix, generation, fp, epoch)));
@@ -2288,20 +2346,13 @@ impl RackAudio {
                 self.send_pending(PendingReturn::Filed(part, generation, reply));
             }
             Command::Remove { part, generation } => {
-                if let Some(mut old) = self
+                if let Some(old) = self
                     .parts
                     .get_mut(part)
                     .filter(|slot| slot.as_ref().is_some_and(|p| p.generation == generation))
                     .and_then(Option::take)
                 {
-                    let superseded_recall = old.recalling.take();
-                    let scale = superseded_recall
-                        .as_ref()
-                        .map_or(1.0, |r| r.left as f32 / r.total.max(1) as f32);
-                    self.enqueue_fading(old, scale);
-                    if let Some(pending) = superseded_recall {
-                        self.send_pending(PendingReturn::Recalled(pending.recalling));
-                    }
+                    self.fade_out_part(old);
                 }
             }
             Command::Multi(engine) => {
@@ -2397,14 +2448,7 @@ impl RackAudio {
                 }
             }
             Command::ConsoleFxSwap { target, rack } => {
-                let slot = match target {
-                    ConsoleTarget::Channel(idx) => self
-                        .console_channels
-                        .get_mut(usize::from(idx))
-                        .map(|c| &mut c.fx),
-                    ConsoleTarget::Master => Some(&mut self.master_fx),
-                };
-                if let Some(slot) = slot {
+                if let Some(slot) = self.console_fx_slot_mut(target) {
                     if let Some(old) = std::mem::replace(slot, rack) {
                         self.send_pending(PendingReturn::RetiredRacks(old));
                     }
@@ -2417,14 +2461,7 @@ impl RackAudio {
                 slot,
                 bypassed,
             } => {
-                let fx = match target {
-                    ConsoleTarget::Channel(idx) => self
-                        .console_channels
-                        .get_mut(usize::from(idx))
-                        .and_then(|c| c.fx.as_mut()),
-                    ConsoleTarget::Master => self.master_fx.as_mut(),
-                };
-                if let Some(rack) = fx {
+                if let Some(Some(rack)) = self.console_fx_slot_mut(target) {
                     rack.set_slot_bypass(usize::from(slot), bypassed);
                 }
             }
@@ -2434,14 +2471,7 @@ impl RackAudio {
                 param,
                 norm,
             } => {
-                let fx = match target {
-                    ConsoleTarget::Channel(idx) => self
-                        .console_channels
-                        .get_mut(usize::from(idx))
-                        .and_then(|c| c.fx.as_mut()),
-                    ConsoleTarget::Master => self.master_fx.as_mut(),
-                };
-                if let Some(rack) = fx {
+                if let Some(Some(rack)) = self.console_fx_slot_mut(target) {
                     rack.set_slot_param(usize::from(slot), param, norm);
                 }
             }
@@ -2855,7 +2885,8 @@ fn script_fingerprint(engine: &Engine) -> u64 {
         .wrapping_add(engine.runtime_gaps().par_calls.wrapping_mul(16_381))
         ^ (u64::from(engine.komplete_ui_generation()) << 32)
         ^ u64::from(engine.native_ui_generation());
-    for slot in 0..8u8 {
+    let script_slots = engine.plan().scripts.len().min(8) as u8;
+    for slot in 0..script_slots {
         if let Some(vm) = engine.vm(slot) {
             h = h.wrapping_mul(1_099_511_628_211) ^ u64::from(vm.runs());
         }

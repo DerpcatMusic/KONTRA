@@ -1801,7 +1801,7 @@ mod swap {
     use std::path::Path;
     use std::time::Instant;
 
-    use kontra_host::instrument::script_compiles;
+    use kontra_host::instrument::{script_compiles, thread_script_compiles};
     use kontra_host::rack::Rack;
     use kontra_stream::{Store, StoreConfig, pinned_bytes_read};
 
@@ -1819,15 +1819,16 @@ mod swap {
     fn another_instrument_with_the_same_script_compiles_nothing() {
         let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
         let source = "on init\n  declare ui_knob $swap_cache (0, 100, 1)\n  make_persistent($swap_cache)\nend on";
+        let other = "on init\n  declare ui_knob $swap_cache_other (0, 100, 1)\nend on";
         let build = |store: &mut Store, name, source| {
-            let before = script_compiles();
+            let before = thread_script_compiles();
             let loaded = kontra_host::instrument::build(sharing(name, source), 48_000, store);
             assert_eq!(loaded.plan.scripts.len(), 1);
-            script_compiles() - before
+            thread_script_compiles() - before
         };
         assert_eq!(build(&mut store, "Legato", source), 1);
         assert_eq!(build(&mut store, "Sustained", source), 0);
-        assert_eq!(build(&mut store, "Other", "on init\nend on"), 1);
+        assert_eq!(build(&mut store, "Other", other), 1);
     }
 
     fn kontakt_dir() -> Option<std::path::PathBuf> {

@@ -271,7 +271,13 @@ impl Mix {
     };
 }
 
+/// Zero-sized 128-byte cache-line separator preventing false sharing between
+/// control-written and audio-written atomics inside [`Channels`].
+#[repr(align(128))]
+struct CacheAlign;
+
 /// The channels between [`Rack`] and [`RackAudio`].
+#[repr(C)]
 pub struct Channels {
     pub commands: Ring<Command>,
     pub retired: Ring<Box<Engine>>,
@@ -292,20 +298,18 @@ pub struct Channels {
     pub retired_racks: Ring<Box<kontra_engine::EffectRack>>,
     /// Audio-thread MIDI Program Change notifications `(part, program)` for `.nkb` banks.
     pub program_changes: Ring<(usize, u8)>,
-    /// Per-part lock-free flag telling `RackAudio` whether a part holds an `.nkb` bank.
-    pub has_bank: [AtomicBool; MAX_PARTS],
     /// Per-part lock-free UVI Lua MIDI CC filter flags (`enable_*_as_cc`, active bit 3).
     pub lua_midi_flags: [Arc<AtomicU8>; MAX_PARTS],
-    /// Lock-free flag armed by UI/control thread to capture the next incoming MIDI CC.
-    pub cc_learn_armed: AtomicBool,
     /// Audio-thread MIDI CC Learn notifications `(cc, channel)` when armed.
     pub cc_learned: Ring<(u8, u8)>,
     pub meters: MeterCells,
     pub stats: StatCells,
-    pub ui_epochs: [AtomicU64; MAX_PARTS],
-    pub persist_epochs: [AtomicU64; MAX_PARTS],
-    pub telemetry_epochs: [AtomicU64; MAX_PARTS],
-    pub wake_tick: AtomicBool,
+    // Control-written / audio-read flags isolated on their own cache lines.
+    _align_ctrl: CacheAlign,
+    /// Per-part lock-free flag telling `RackAudio` whether a part holds an `.nkb` bank.
+    pub has_bank: [AtomicBool; MAX_PARTS],
+    /// Lock-free flag armed by UI/control thread to capture the next incoming MIDI CC.
+    pub cc_learn_armed: AtomicBool,
     /// Opt-in diagnostic flag gating audio-thread `Instant::now()` stage timing
     /// and click scanning (default `false` in production; perf audit P0-1).
     pub perf_profiling: AtomicBool,
@@ -313,9 +317,16 @@ pub struct Channels {
     pub interfaces_shown: AtomicBool,
     /// Whether the Edit tab is open and actively needs `Command::ReadEdit` snapshots.
     pub edit_open: AtomicBool,
+    // Audio-written / control-read epochs & flags isolated on their own cache lines.
+    _align_audio: CacheAlign,
+    pub ui_epochs: [AtomicU64; MAX_PARTS],
+    pub persist_epochs: [AtomicU64; MAX_PARTS],
+    pub telemetry_epochs: [AtomicU64; MAX_PARTS],
+    pub wake_tick: AtomicBool,
     /// Per-part lock-free flag set by the audio thread while audio or notes are active,
     /// allowing `pump_edit_frames` to refresh live FX GR meters without polling idle parts.
     pub part_audible: [AtomicBool; MAX_PARTS],
+    _align_end: CacheAlign,
 }
 
 /// A loaded part as the control thread knows it.
@@ -766,9 +777,11 @@ pub struct Rack {
     known: (u64, Arc<Vec<PathBuf>>),
     multi: Option<PathBuf>,
     banks: Vec<Option<Bank>>,
+    bank_revs: [u64; MAX_PARTS],
     multi_outputs: Vec<MultiOutputStrip>,
     multi_midi_ports: Option<[Vec<u32>; 4]>,
     cc_bindings: Vec<CcBinding>,
+    cc_bindings_rev: u64,
     cc_learn_target: Option<CcLearnTarget>,
     cc_routes_sent: Vec<Option<CcRoute>>,
     exported_midi: VecDeque<PathBuf>,
@@ -848,98 +861,52 @@ fn is_ample_source(path: &Path) -> bool {
 
 const MAX_PENDING_COMMANDS: usize = 1024;
 
-fn same_slot_edit_target(
-    a: &kontra_protocol::mixer::SlotEdit,
-    b: &kontra_protocol::mixer::SlotEdit,
-) -> bool {
-    use kontra_protocol::mixer::SlotEdit as S;
-    match (a, b) {
-        (S::Bypass(_), S::Bypass(_)) => true,
-        (S::Send { send: x, .. }, S::Send { send: y, .. }) => x == y,
-        (S::Param { param: x, .. }, S::Param { param: y, .. }) => x == y,
-        _ => false,
-    }
+#[derive(PartialEq)]
+enum SlotEditKey {
+    Bypass,
+    Send(u8),
+    Param(u16),
 }
 
-fn same_live_edit_target(
-    a: &kontra_engine::edit::LiveEdit,
-    b: &kontra_engine::edit::LiveEdit,
-) -> bool {
-    use kontra_engine::edit::LiveEdit as L;
-    match (a, b) {
-        (L::InstrumentMix { .. }, L::InstrumentMix { .. }) => true,
-        (L::BusMix { bus: x, .. }, L::BusMix { bus: y, .. })
-        | (L::BusMute { bus: x, .. }, L::BusMute { bus: y, .. }) => x == y,
-        (
-            L::BusSend {
-                bus: b1, send: s1, ..
-            },
-            L::BusSend {
-                bus: b2, send: s2, ..
-            },
-        ) => (b1, s1) == (b2, s2),
-        (L::GroupMute { group: x, .. }, L::GroupMute { group: y, .. })
-        | (L::GroupPurged { group: x, .. }, L::GroupPurged { group: y, .. })
-        | (L::GroupMix { group: x, .. }, L::GroupMix { group: y, .. })
-        | (L::GroupSource { group: x, .. }, L::GroupSource { group: y, .. })
-        | (L::GroupEnvelope { group: x, .. }, L::GroupEnvelope { group: y, .. }) => x == y,
-        (
-            L::GroupLfo {
-                group: g1, lfo: l1, ..
-            },
-            L::GroupLfo {
-                group: g2, lfo: l2, ..
-            },
-        ) => (g1, l1) == (g2, l2),
-        (
-            L::EffectBypass {
-                at: a1, slot: s1, ..
-            },
-            L::EffectBypass {
-                at: a2, slot: s2, ..
-            },
-        ) => (a1, s1) == (a2, s2),
-        (
-            L::EffectParam {
-                at: a1,
-                slot: s1,
-                param: p1,
-                ..
-            },
-            L::EffectParam {
-                at: a2,
-                slot: s2,
-                param: p2,
-                ..
-            },
-        ) => (a1, s1, p1) == (a2, s2, p2),
-        (
-            L::ModRouteDepth {
-                group: g1,
-                route: r1,
-                ..
-            },
-            L::ModRouteDepth {
-                group: g2,
-                route: r2,
-                ..
-            },
-        )
-        | (
-            L::ModRouteBypass {
-                group: g1,
-                route: r1,
-                ..
-            },
-            L::ModRouteBypass {
-                group: g2,
-                route: r2,
-                ..
-            },
-        ) => (g1, r1) == (g2, r2),
-        (L::ScriptBypass { slot: x, .. }, L::ScriptBypass { slot: y, .. }) => x == y,
-        _ => false,
-    }
+#[derive(PartialEq)]
+enum LiveEditKey {
+    InstrumentMix,
+    BusMix(usize),
+    BusMute(usize),
+    BusSend(usize, usize),
+    GroupMute(usize),
+    GroupPurged(usize),
+    GroupMix(usize),
+    GroupSource(usize),
+    GroupEnvelope(usize),
+    GroupLfo(usize, usize),
+    EffectBypass(ir::RackAt, u8),
+    EffectParam(ir::RackAt, u8, u16),
+    ModRouteDepth(usize, usize),
+    ModRouteBypass(usize, usize),
+    ScriptBypass(u8),
+}
+
+#[derive(PartialEq)]
+enum CoalesceKey<'a> {
+    Control(usize, u64, u8, i32, u32, UiModifiers, u8),
+    ControlText(usize, u64, u8, i32, Option<u32>),
+    Widget(usize, u64, u8, u32, Option<u32>, u8),
+    SetParam(usize, u64, ir::Scope, &'a ir::ParamAddr),
+    SetMacro(usize, u64, u16),
+    SlotEdit(usize, u64, ir::RackAt, u8, SlotEditKey),
+    BusMute(usize, u64, usize),
+    BusMono(usize, u64, usize),
+    NoteLength(usize, u64),
+    Mix(usize, u64),
+    Macro(usize),
+    Master,
+    Tempo,
+    ActiveOutputs,
+    ConsoleMix(u8),
+    ConsoleFxBypass(kontra_protocol::mixer::ConsoleTarget, u8),
+    ConsoleFxParam(kontra_protocol::mixer::ConsoleTarget, u8, u16),
+    LiveEdit(usize, u64, LiveEditKey),
 }
 
 fn widget_kind_is_continuous(kind: &kontra_ui_model::Kind) -> bool {
@@ -954,229 +921,135 @@ fn widget_kind_is_continuous(kind: &kontra_ui_model::Kind) -> bool {
     )
 }
 
-fn same_pending_target(a: &Command, b: &Command) -> bool {
-    match (a, b) {
-        (
-            Command::Control {
-                part: p1,
-                generation: g1,
-                slot: s1,
-                id: i1,
-                cell: c1,
-                keys: k1,
-                continuous: cont1,
-                mouse: m1,
-                ..
-            },
-            Command::Control {
-                part: p2,
-                generation: g2,
-                slot: s2,
-                id: i2,
-                cell: c2,
-                keys: k2,
-                continuous: cont2,
-                mouse: m2,
-                ..
-            },
-        ) => {
-            *cont1
-                && *cont2
-                && matches!(m1, 0 | 3)
-                && matches!(m2, 0 | 3)
-                && (p1, g1, s1, i1, c1, k1, m1) == (p2, g2, s2, i2, c2, k2, m2)
+fn pending_coalesce_key(cmd: &Command) -> Option<CoalesceKey<'_>> {
+    use kontra_engine::edit::LiveEdit as L;
+    use kontra_protocol::mixer::SlotEdit as S;
+    Some(match cmd {
+        Command::Control {
+            part,
+            generation,
+            slot,
+            id,
+            cell,
+            keys,
+            continuous,
+            mouse,
+            ..
+        } if *continuous && matches!(mouse, 0 | 3) => {
+            CoalesceKey::Control(*part, *generation, *slot, *id, *cell, *keys, *mouse)
         }
-        (
-            Command::ControlText {
-                part: p1,
-                generation: g1,
-                slot: s1,
-                id: i1,
-                cell: c1,
-                ..
-            },
-            Command::ControlText {
-                part: p2,
-                generation: g2,
-                slot: s2,
-                id: i2,
-                cell: c2,
-                ..
-            },
-        ) => (p1, g1, s1, i1, c1) == (p2, g2, s2, i2, c2),
-        (
-            Command::Widget {
-                part: p1,
-                generation: g1,
-                slot: s1,
-                n: n1,
-                cell: c1,
-                continuous: cont1,
-                mouse: m1,
-                ..
-            },
-            Command::Widget {
-                part: p2,
-                generation: g2,
-                slot: s2,
-                n: n2,
-                cell: c2,
-                continuous: cont2,
-                mouse: m2,
-                ..
-            },
-        ) => {
-            *cont1
-                && *cont2
-                && matches!(m1, 0 | 3)
-                && matches!(m2, 0 | 3)
-                && (p1, g1, s1, n1, c1, m1) == (p2, g2, s2, n2, c2, m2)
+        Command::ControlText {
+            part,
+            generation,
+            slot,
+            id,
+            cell,
+            ..
+        } => CoalesceKey::ControlText(*part, *generation, *slot, *id, *cell),
+        Command::Widget {
+            part,
+            generation,
+            slot,
+            n,
+            cell,
+            continuous,
+            mouse,
+            ..
+        } if *continuous && matches!(mouse, 0 | 3) => {
+            CoalesceKey::Widget(*part, *generation, *slot, *n, *cell, *mouse)
         }
-        (
-            Command::SetParam {
-                part: p1,
-                generation: g1,
-                scope: s1,
-                addr: a1,
-                ..
+        Command::SetParam {
+            part,
+            generation,
+            scope,
+            addr,
+            ..
+        } => CoalesceKey::SetParam(*part, *generation, *scope, addr),
+        Command::SetMacro {
+            part,
+            generation,
+            macro_id,
+            ..
+        } => CoalesceKey::SetMacro(*part, *generation, *macro_id),
+        Command::SlotEdit {
+            part,
+            generation,
+            at,
+            slot,
+            edit,
+            ..
+        } => CoalesceKey::SlotEdit(
+            *part,
+            *generation,
+            *at,
+            *slot,
+            match *edit {
+                S::Bypass(_) => SlotEditKey::Bypass,
+                S::Send { send, .. } => SlotEditKey::Send(send),
+                S::Param { param, .. } => SlotEditKey::Param(param),
             },
-            Command::SetParam {
-                part: p2,
-                generation: g2,
-                scope: s2,
-                addr: a2,
-                ..
+        ),
+        Command::BusMute {
+            part,
+            generation,
+            bus,
+            ..
+        } => CoalesceKey::BusMute(*part, *generation, *bus),
+        Command::BusMono {
+            part,
+            generation,
+            bus,
+            ..
+        } => CoalesceKey::BusMono(*part, *generation, *bus),
+        Command::NoteLength {
+            part, generation, ..
+        } => CoalesceKey::NoteLength(*part, *generation),
+        Command::Mix {
+            part, generation, ..
+        } => CoalesceKey::Mix(*part, *generation),
+        Command::Macro { n, .. } => CoalesceKey::Macro(*n),
+        Command::Master(_) => CoalesceKey::Master,
+        Command::Tempo(_) => CoalesceKey::Tempo,
+        Command::ActiveOutputs(_) => CoalesceKey::ActiveOutputs,
+        Command::ConsoleMix { channel, .. } => CoalesceKey::ConsoleMix(*channel),
+        Command::ConsoleFxBypass { target, slot, .. } => {
+            CoalesceKey::ConsoleFxBypass(*target, *slot)
+        }
+        Command::ConsoleFxParam {
+            target,
+            slot,
+            param,
+            ..
+        } => CoalesceKey::ConsoleFxParam(*target, *slot, *param),
+        Command::LiveEdit {
+            part,
+            generation,
+            edit,
+        } => CoalesceKey::LiveEdit(
+            *part,
+            *generation,
+            match *edit {
+                L::InstrumentMix { .. } => LiveEditKey::InstrumentMix,
+                L::BusMix { bus, .. } => LiveEditKey::BusMix(bus),
+                L::BusMute { bus, .. } => LiveEditKey::BusMute(bus),
+                L::BusSend { bus, send, .. } => LiveEditKey::BusSend(bus, send),
+                L::GroupMute { group, .. } => LiveEditKey::GroupMute(group),
+                L::GroupPurged { group, .. } => LiveEditKey::GroupPurged(group),
+                L::GroupMix { group, .. } => LiveEditKey::GroupMix(group),
+                L::GroupSource { group, .. } => LiveEditKey::GroupSource(group),
+                L::GroupEnvelope { group, .. } => LiveEditKey::GroupEnvelope(group),
+                L::GroupLfo { group, lfo, .. } => LiveEditKey::GroupLfo(group, lfo),
+                L::EffectBypass { at, slot, .. } => LiveEditKey::EffectBypass(at, slot),
+                L::EffectParam {
+                    at, slot, param, ..
+                } => LiveEditKey::EffectParam(at, slot, param),
+                L::ModRouteDepth { group, route, .. } => LiveEditKey::ModRouteDepth(group, route),
+                L::ModRouteBypass { group, route, .. } => LiveEditKey::ModRouteBypass(group, route),
+                L::ScriptBypass { slot, .. } => LiveEditKey::ScriptBypass(slot),
             },
-        ) => (p1, g1, s1, a1) == (p2, g2, s2, a2),
-        (
-            Command::SetMacro {
-                part: p1,
-                generation: g1,
-                macro_id: m1,
-                ..
-            },
-            Command::SetMacro {
-                part: p2,
-                generation: g2,
-                macro_id: m2,
-                ..
-            },
-        ) => (p1, g1, m1) == (p2, g2, m2),
-        (
-            Command::SlotEdit {
-                part: p1,
-                generation: g1,
-                at: at1,
-                slot: s1,
-                edit: e1,
-                ..
-            },
-            Command::SlotEdit {
-                part: p2,
-                generation: g2,
-                at: at2,
-                slot: s2,
-                edit: e2,
-                ..
-            },
-        ) => (p1, g1, at1, s1) == (p2, g2, at2, s2) && same_slot_edit_target(e1, e2),
-        (
-            Command::BusMute {
-                part: p1,
-                generation: g1,
-                bus: b1,
-                ..
-            },
-            Command::BusMute {
-                part: p2,
-                generation: g2,
-                bus: b2,
-                ..
-            },
-        )
-        | (
-            Command::BusMono {
-                part: p1,
-                generation: g1,
-                bus: b1,
-                ..
-            },
-            Command::BusMono {
-                part: p2,
-                generation: g2,
-                bus: b2,
-                ..
-            },
-        ) => (p1, g1, b1) == (p2, g2, b2),
-        (
-            Command::NoteLength {
-                part: p1,
-                generation: g1,
-                ..
-            },
-            Command::NoteLength {
-                part: p2,
-                generation: g2,
-                ..
-            },
-        )
-        | (
-            Command::Mix {
-                part: p1,
-                generation: g1,
-                ..
-            },
-            Command::Mix {
-                part: p2,
-                generation: g2,
-                ..
-            },
-        ) => (p1, g1) == (p2, g2),
-        (Command::Macro { n: x, .. }, Command::Macro { n: y, .. }) => x == y,
-        (Command::Master(_), Command::Master(_))
-        | (Command::Tempo(_), Command::Tempo(_))
-        | (Command::ActiveOutputs(_), Command::ActiveOutputs(_)) => true,
-        (Command::ConsoleMix { channel: x, .. }, Command::ConsoleMix { channel: y, .. }) => x == y,
-        (
-            Command::ConsoleFxBypass {
-                target: t1,
-                slot: s1,
-                ..
-            },
-            Command::ConsoleFxBypass {
-                target: t2,
-                slot: s2,
-                ..
-            },
-        ) => (t1, s1) == (t2, s2),
-        (
-            Command::ConsoleFxParam {
-                target: t1,
-                slot: s1,
-                param: p1,
-                ..
-            },
-            Command::ConsoleFxParam {
-                target: t2,
-                slot: s2,
-                param: p2,
-                ..
-            },
-        ) => (t1, s1, p1) == (t2, s2, p2),
-        (
-            Command::LiveEdit {
-                part: p1,
-                generation: g1,
-                edit: e1,
-            },
-            Command::LiveEdit {
-                part: p2,
-                generation: g2,
-                edit: e2,
-            },
-        ) => (p1, g1) == (p2, g2) && same_live_edit_target(e1, e2),
-        _ => false,
-    }
+        ),
+        _ => return None,
+    })
 }
 
 fn command_ui_seq_mut(cmd: &mut Command) -> Option<&mut u64> {
@@ -1310,51 +1183,30 @@ fn pending_coalesce_barrier(queued: &Command, incoming: &Command) -> bool {
     false
 }
 
-fn is_coalesceable_pending(cmd: &Command) -> bool {
-    match *cmd {
-        Command::Control {
-            continuous, mouse, ..
-        }
-        | Command::Widget {
-            continuous, mouse, ..
-        } => continuous && matches!(mouse, 0 | 3),
-        Command::ControlText { .. }
-        | Command::SetParam { .. }
-        | Command::SetMacro { .. }
-        | Command::SlotEdit { .. }
-        | Command::BusMute { .. }
-        | Command::BusMono { .. }
-        | Command::NoteLength { .. }
-        | Command::Mix { .. }
-        | Command::Macro { .. }
-        | Command::Master(_)
-        | Command::Tempo(_)
-        | Command::ActiveOutputs(_)
-        | Command::ConsoleMix { .. }
-        | Command::ConsoleFxBypass { .. }
-        | Command::ConsoleFxParam { .. }
-        | Command::LiveEdit { .. } => true,
-        _ => false,
-    }
-}
-
 fn push_pending_coalesced(queue: &mut VecDeque<Command>, mut cmd: Command) {
-    if is_coalesceable_pending(&cmd) {
-        for queued in queue.iter_mut().rev() {
-            if same_pending_target(queued, &cmd) {
-                let prev_seq = command_ui_seq(queued);
-                if prev_seq > 0
-                    && let Some(seq) = command_ui_seq_mut(&mut cmd)
-                {
-                    *seq = (*seq).max(prev_seq);
-                }
-                *queued = cmd;
-                return;
+    let mut replace_at = None;
+    if let Some(key) = pending_coalesce_key(&cmd) {
+        for (i, queued) in queue.iter().enumerate().rev() {
+            if pending_coalesce_key(queued).is_some_and(|k| k == key) {
+                replace_at = Some(i);
+                break;
             }
             if pending_coalesce_barrier(queued, &cmd) {
                 break;
             }
         }
+    }
+    if let Some(idx) = replace_at
+        && let Some(queued) = queue.get_mut(idx)
+    {
+        let prev_seq = command_ui_seq(queued);
+        if prev_seq > 0
+            && let Some(seq) = command_ui_seq_mut(&mut cmd)
+        {
+            *seq = (*seq).max(prev_seq);
+        }
+        *queued = cmd;
+        return;
     }
     while queue.len() >= MAX_PENDING_COMMANDS {
         let Some(idx) = queue.iter().position(is_evictable_pending) else {
@@ -1403,23 +1255,26 @@ impl Rack {
             retired_scripts: Ring::new(4 * MAX_PARTS),
             retired_racks: Ring::new(64),
             program_changes: Ring::new(2 * MAX_PARTS),
-            has_bank: std::array::from_fn(|_| AtomicBool::new(false)),
             lua_midi_flags: std::array::from_fn(|_| Arc::new(AtomicU8::new(0))),
-            cc_learn_armed: AtomicBool::new(false),
             cc_learned: Ring::new(16),
             typed: Ring::new(16),
             meters: MeterCells::default(),
             stats: StatCells::default(),
-            ui_epochs: std::array::from_fn(|_| AtomicU64::new(0)),
-            persist_epochs: std::array::from_fn(|_| AtomicU64::new(0)),
-            telemetry_epochs: std::array::from_fn(|_| AtomicU64::new(0)),
-            wake_tick: AtomicBool::new(false),
+            _align_ctrl: CacheAlign,
+            has_bank: std::array::from_fn(|_| AtomicBool::new(false)),
+            cc_learn_armed: AtomicBool::new(false),
             perf_profiling: AtomicBool::new(
                 std::env::var_os("KONTRA_PERF_AUDIT").is_some_and(|v| v == "1"),
             ),
             interfaces_shown: AtomicBool::new(true),
             edit_open: AtomicBool::new(false),
+            _align_audio: CacheAlign,
+            ui_epochs: std::array::from_fn(|_| AtomicU64::new(0)),
+            persist_epochs: std::array::from_fn(|_| AtomicU64::new(0)),
+            telemetry_epochs: std::array::from_fn(|_| AtomicU64::new(0)),
+            wake_tick: AtomicBool::new(false),
             part_audible: std::array::from_fn(|_| AtomicBool::new(false)),
+            _align_end: CacheAlign,
         });
         let audio = RackAudio::new(Arc::clone(&channels), store.client(), rate, max_block);
         let rack = Self {
@@ -1450,9 +1305,11 @@ impl Rack {
             edit_reads_sent: 0,
             multi: None,
             banks: (0..MAX_PARTS).map(|_| None).collect(),
+            bank_revs: [0; MAX_PARTS],
             multi_outputs: Vec::new(),
             multi_midi_ports: None,
             cc_bindings: Vec::new(),
+            cc_bindings_rev: 0,
             cc_learn_target: None,
             cc_routes_sent: vec![None; MAX_CC_ROUTES],
             exported_midi: VecDeque::new(),
@@ -1556,6 +1413,113 @@ impl Rack {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Allocation-free fingerprint of every rack input read by
+    /// `diagnostics_report::extract_part_health`, so idle UI ticks never
+    /// rebuild `ScriptIssue` / `PartHealth` vectors when nothing changed.
+    #[must_use]
+    pub fn part_health_fingerprint(&self, part: usize) -> u64 {
+        use std::hash::{Hash, Hasher};
+
+        let Some(p) = self.part(part) else {
+            return 0;
+        };
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        p.script.generation.hash(&mut h);
+        p.path.hash(&mut h);
+        p.source.hash(&mut h);
+        p.plan
+            .as_ref()
+            .map(|pl| {
+                (
+                    Arc::as_ptr(pl) as usize,
+                    pl.groups.len(),
+                    pl.zones.len(),
+                    pl.scripts.len(),
+                )
+            })
+            .hash(&mut h);
+        p.view
+            .as_ref()
+            .map(|v| {
+                (
+                    v.revision,
+                    v.active_perf_slot(),
+                    v.perf_slots(),
+                    v.unsupported().count(),
+                )
+            })
+            .hash(&mut h);
+        p.diagnostics.len().hash(&mut h);
+        for d in &p.diagnostics {
+            (d.feature.as_str(), d.detail.as_str()).hash(&mut h);
+        }
+        p.script.statuses.len().hash(&mut h);
+        for s in &p.script.statuses {
+            (
+                s.slot,
+                s.compiled,
+                s.name.as_str(),
+                s.dialect.as_str(),
+                s.error.as_deref(),
+            )
+                .hash(&mut h);
+        }
+        p.script.runtime_faults.len().hash(&mut h);
+        for (slot, name, f) in &p.script.runtime_faults {
+            (
+                slot,
+                name.as_str(),
+                f.bad_code,
+                f.out_of_range,
+                f.divide_by_zero,
+                f.loop_limits,
+                f.stack_overflow,
+                f.no_coroutine,
+                f.texts_cut,
+                f.last_error.as_str(),
+            )
+                .hash(&mut h);
+        }
+        let gaps = &p.script.runtime_gaps;
+        (
+            gaps.par_calls,
+            gaps.unhandled_actions().len(),
+            gaps.par_gaps().len(),
+            gaps.unhandled_actions_omitted_kinds,
+            gaps.unhandled_actions_omitted_calls,
+            gaps.par_gaps_overflow_calls,
+        )
+            .hash(&mut h);
+        for g in gaps.unhandled_actions() {
+            (g.action.id(), g.calls, g.slot_mask).hash(&mut h);
+        }
+        for g in gaps.par_gaps() {
+            (g.kind as u8, g.calls, g.script, g.address).hash(&mut h);
+        }
+        if let Some(s) = &p.script.load_summary {
+            (
+                s.format.as_str(),
+                s.groups,
+                s.zones_translated,
+                s.zones_prepared,
+                s.zones_dormant,
+                s.unprepared_reasons.len(),
+                s.missing_samples,
+            )
+                .hash(&mut h);
+        }
+        let missing = p
+            .script
+            .missing_files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        missing.len().hash(&mut h);
+        for m in missing.iter() {
+            m.hash(&mut h);
+        }
+        h.finish()
     }
 
     /// Honest load summary counters for `part` (format, groups, translated vs prepared zones,
@@ -1833,6 +1797,27 @@ impl Rack {
         self.banks.get(part).and_then(Option::as_ref)
     }
 
+    /// Monotonic revision bumped whenever `part`'s bank entries or active program change.
+    #[must_use]
+    pub fn bank_revision(&self, part: usize) -> u64 {
+        self.bank_revs.get(part).copied().unwrap_or(0)
+    }
+
+    pub(super) fn set_bank(&mut self, part: usize, bank: Option<Bank>) {
+        let has = bank.is_some();
+        if let Some(slot_bank) = self.banks.get_mut(part) {
+            if (slot_bank.is_some() || has)
+                && let Some(rev) = self.bank_revs.get_mut(part)
+            {
+                *rev = rev.wrapping_add(1);
+            }
+            *slot_bank = bank;
+        }
+        if let Some(flag) = self.channels.has_bank.get(part) {
+            flag.store(has, Ordering::Release);
+        }
+    }
+
     /// Loads an `.nkb`-style bank of `(program, instrument)` entries into `part`
     /// and activates `initial` (or the first available program).
     ///
@@ -1873,12 +1858,7 @@ impl Rack {
             return Ok(());
         };
         self.load_ir(part, (*entry.instrument).clone(), entry.source_path)?;
-        if let Some(slot_bank) = self.banks.get_mut(part) {
-            *slot_bank = Some(Bank { active, programs });
-        }
-        if let Some(flag) = self.channels.has_bank.get(part) {
-            flag.store(true, Ordering::Release);
-        }
+        self.set_bank(part, Some(Bank { active, programs }));
         Ok(())
     }
 
@@ -1921,6 +1901,9 @@ impl Rack {
         )?;
         if let Some(Some(bank)) = self.banks.get_mut(part) {
             bank.active = program;
+            if let Some(rev) = self.bank_revs.get_mut(part) {
+                *rev = rev.wrapping_add(1);
+            }
         }
         Ok(true)
     }
@@ -1976,6 +1959,7 @@ impl Rack {
             !(b.part == binding.part && b.widget == binding.widget && b.cell == binding.cell)
         });
         self.cc_bindings.push(binding);
+        self.cc_bindings_rev = self.cc_bindings_rev.wrapping_add(1);
         self.sync_cc_routes();
     }
 
@@ -1986,6 +1970,7 @@ impl Rack {
             .retain(|b| !(b.part == part && b.widget == widget && b.cell == cell));
         let removed = self.cc_bindings.len() != before;
         if removed {
+            self.cc_bindings_rev = self.cc_bindings_rev.wrapping_add(1);
             self.sync_cc_routes();
         }
         removed
@@ -1993,9 +1978,13 @@ impl Rack {
 
     /// Removes MIDI CC Learn bindings for one `part`, or all parts when `None`.
     pub fn clear_cc_bindings(&mut self, part: Option<usize>) {
+        let before = self.cc_bindings.len();
         match part {
             Some(p) => self.cc_bindings.retain(|b| b.part != p),
             None => self.cc_bindings.clear(),
+        }
+        if self.cc_bindings.len() != before {
+            self.cc_bindings_rev = self.cc_bindings_rev.wrapping_add(1);
         }
         self.sync_cc_routes();
     }
@@ -2004,6 +1993,12 @@ impl Rack {
     #[must_use]
     pub fn cc_bindings(&self) -> &[CcBinding] {
         &self.cc_bindings
+    }
+
+    /// Monotonic revision bumped whenever `cc_bindings()` changes.
+    #[must_use]
+    pub fn cc_bindings_revision(&self) -> u64 {
+        self.cc_bindings_rev
     }
 
     /// Bound MIDI CC number for `(part, widget, cell)`, if any.
@@ -2018,6 +2013,7 @@ impl Rack {
     pub(crate) fn restore_cc_bindings(&mut self, bindings: Vec<CcBinding>) {
         self.cancel_cc_learn();
         self.cc_bindings = bindings;
+        self.cc_bindings_rev = self.cc_bindings_rev.wrapping_add(1);
         self.sync_cc_routes();
     }
 
@@ -2218,15 +2214,7 @@ impl Rack {
                 &crate::state::LiveSlots::default(),
                 BTreeMap::new(),
             )?;
-            if let Some(slot_bank) = self.banks.get_mut(slot.at) {
-                *slot_bank = slot.bank;
-            }
-            if let Some(flag) = self.channels.has_bank.get(slot.at) {
-                flag.store(
-                    self.banks.get(slot.at).is_some_and(Option::is_some),
-                    Ordering::Release,
-                );
-            }
+            self.set_bank(slot.at, slot.bank);
             if let Some(mix) = self.part(slot.at).map(|p| p.mix) {
                 self.set_mix(
                     slot.at,
@@ -2621,12 +2609,7 @@ impl Rack {
         instrument: ir::Instrument,
         path: Option<PathBuf>,
     ) -> Result<(), crate::Error> {
-        if let Some(slot_bank) = self.banks.get_mut(part) {
-            *slot_bank = None;
-        }
-        if let Some(flag) = self.channels.has_bank.get(part) {
-            flag.store(false, Ordering::Release);
-        }
+        self.set_bank(part, None);
         self.load_built(part, instrument, path, &crate::state::LiveSlots::default())
     }
 
@@ -3216,12 +3199,7 @@ impl Rack {
             if let Some(reload) = self.reload_dormant.get_mut(part) {
                 reload.clear();
             }
-            if let Some(slot_bank) = self.banks.get_mut(part) {
-                *slot_bank = None;
-            }
-            if let Some(flag) = self.channels.has_bank.get(part) {
-                flag.store(false, Ordering::Release);
-            }
+            self.set_bank(part, None);
             if let Some(flags) = self.channels.lua_midi_flags.get(part) {
                 flags.store(0, Ordering::Release);
             }
@@ -3232,7 +3210,11 @@ impl Rack {
                 self.send(Command::Remove { part, generation });
             }
             self.resend_mix();
+            let before_cc = self.cc_bindings.len();
             self.cc_bindings.retain(|b| b.part != part);
+            if self.cc_bindings.len() != before_cc {
+                self.cc_bindings_rev = self.cc_bindings_rev.wrapping_add(1);
+            }
             if self
                 .cc_learn_target
                 .as_ref()
@@ -3414,20 +3396,7 @@ impl Rack {
             p.modified |= set
                 .iter()
                 .any(|&(slot, id, _, _)| saves(&p.script.vars, slot, id));
-            for (slot, id, cell, value) in set {
-                self.send_coalesced(Command::Control {
-                    part,
-                    generation,
-                    ui_seq,
-                    slot,
-                    id,
-                    cell,
-                    value,
-                    keys,
-                    continuous: false,
-                    mouse: 0,
-                });
-            }
+            self.send_control_writes(part, generation, ui_seq, keys, false, set);
         } else if let Some((slot, n)) = view.widget(widget) {
             p.modified = true;
             self.send_coalesced(Command::Widget {
@@ -3458,79 +3427,15 @@ impl Rack {
         }
     }
 
-    pub fn double_tap_with_seq(
+    fn send_control_writes(
         &mut self,
         part: usize,
-        widget: usize,
-        position: [f64; 2],
-        keys: kontra_ui_model::UiModifiers,
+        generation: u64,
         ui_seq: u64,
+        keys: UiModifiers,
+        continuous: bool,
+        set: Vec<(u8, i32, u32, i64)>,
     ) {
-        let Some(p) = self.part_mut(part) else {
-            return;
-        };
-        let generation = p.script.generation;
-        let Some(view) = p.view.as_mut() else {
-            return;
-        };
-        let Some(set) = view.double_tap(widget, position, keys) else {
-            return;
-        };
-        if set.is_empty() {
-            return;
-        }
-        p.named.touch();
-        p.script.mark_dirty();
-        p.modified |= set
-            .iter()
-            .any(|&(slot, id, _, _)| saves(&p.script.vars, slot, id));
-        for (slot, id, cell, value) in set {
-            self.send_coalesced(Command::Control {
-                part,
-                generation,
-                ui_seq,
-                slot,
-                id,
-                cell,
-                value,
-                keys,
-                continuous: false,
-                mouse: 0,
-            });
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn drag_with_seq(
-        &mut self,
-        part: usize,
-        widget: usize,
-        phase: kontra_lua::nui::DragPhase,
-        position: [f64; 2],
-        start_position: [f64; 2],
-        delta: [f64; 2],
-        keys: kontra_ui_model::UiModifiers,
-        ui_seq: u64,
-    ) {
-        let Some(p) = self.part_mut(part) else {
-            return;
-        };
-        let generation = p.script.generation;
-        let Some(view) = p.view.as_mut() else {
-            return;
-        };
-        let Some(set) = view.drag(widget, phase, position, start_position, delta, keys) else {
-            return;
-        };
-        if set.is_empty() {
-            return;
-        }
-        p.named.touch();
-        p.script.mark_dirty();
-        p.modified |= set
-            .iter()
-            .any(|&(slot, id, _, _)| saves(&p.script.vars, slot, id));
-        let continuous = phase == kontra_lua::nui::DragPhase::Update;
         for (slot, id, cell, value) in set {
             self.send_coalesced(Command::Control {
                 part,
@@ -3545,6 +3450,66 @@ impl Rack {
                 mouse: 0,
             });
         }
+    }
+
+    fn dispatch_nui_writes(
+        &mut self,
+        part: usize,
+        ui_seq: u64,
+        keys: UiModifiers,
+        continuous: bool,
+        f: impl FnOnce(&mut crate::view::View) -> Option<Vec<(u8, i32, u32, i64)>>,
+    ) {
+        let Some(p) = self.part_mut(part) else {
+            return;
+        };
+        let generation = p.script.generation;
+        let Some(view) = p.view.as_mut() else {
+            return;
+        };
+        let Some(set) = f(view) else {
+            return;
+        };
+        if set.is_empty() {
+            return;
+        }
+        p.named.touch();
+        p.script.mark_dirty();
+        p.modified |= set
+            .iter()
+            .any(|&(slot, id, _, _)| saves(&p.script.vars, slot, id));
+        self.send_control_writes(part, generation, ui_seq, keys, continuous, set);
+    }
+
+    pub fn double_tap_with_seq(
+        &mut self,
+        part: usize,
+        widget: usize,
+        position: [f64; 2],
+        keys: kontra_ui_model::UiModifiers,
+        ui_seq: u64,
+    ) {
+        self.dispatch_nui_writes(part, ui_seq, keys, false, |v| {
+            v.double_tap(widget, position, keys)
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn drag_with_seq(
+        &mut self,
+        part: usize,
+        widget: usize,
+        phase: kontra_lua::nui::DragPhase,
+        position: [f64; 2],
+        start_position: [f64; 2],
+        delta: [f64; 2],
+        keys: kontra_ui_model::UiModifiers,
+        ui_seq: u64,
+    ) {
+        let continuous = phase == kontra_lua::nui::DragPhase::Update;
+        self.dispatch_nui_writes(part, ui_seq, keys, continuous, |v| {
+            v.drag(widget, phase, position, start_position, delta, keys)
+        });
     }
 
     /// Feeds live part + bus audio peaks into any active `native_ui` page meters.
@@ -3563,13 +3528,17 @@ impl Rack {
                 continue;
             }
             let out = meters.parts.get(slot).copied().unwrap_or_default();
-            let buses = meters.buses.get(slot).into_iter().flatten().copied();
-            let levels: Vec<[f64; 2]> = std::iter::once(out)
-                .chain(buses)
-                .map(|[l, r]| [f64::from(l), f64::from(r)])
-                .collect();
+            let mut levels = [[0.0f64; 2]; 1 + kontra_protocol::BUSES];
+            levels[0] = [f64::from(out[0]), f64::from(out[1])];
+            let mut len = 1usize;
+            if let Some(buses) = meters.buses.get(slot) {
+                for (dst, &[l, r]) in levels.iter_mut().skip(1).zip(buses) {
+                    *dst = [f64::from(l), f64::from(r)];
+                    len += 1;
+                }
+            }
             let near = p.source.as_deref().or(p.path.as_deref());
-            let _ = view.set_meters(&levels, near);
+            let _ = view.set_meters(levels.get(..len).unwrap_or(&levels), near);
         }
     }
 
@@ -3741,11 +3710,12 @@ impl Rack {
         });
     }
 
-    pub fn set_bus_mute(&mut self, part: usize, bus: u16, muted: bool) {
-        self.set_bus_mute_with_seq(part, bus, muted, 0);
-    }
-
-    pub fn set_bus_mute_with_seq(&mut self, part: usize, bus: u16, muted: bool, ui_seq: u64) {
+    fn apply_bus_mute_updates(
+        &mut self,
+        part: usize,
+        ui_seq: u64,
+        update: impl FnOnce(&mut crate::mixer::Mixer) -> Vec<(usize, bool)>,
+    ) {
         let Some(generation) = self.part_generation(part) else {
             return;
         };
@@ -3755,7 +3725,7 @@ impl Rack {
             .and_then(Option::as_mut)
             .map_or_else(Vec::new, |p| {
                 p.modified = true;
-                p.mixer.set_mute(bus, muted)
+                update(&mut p.mixer)
             });
         for (bus, effective_mute) in updates {
             self.send_coalesced(Command::BusMute {
@@ -3766,6 +3736,14 @@ impl Rack {
                 muted: effective_mute,
             });
         }
+    }
+
+    pub fn set_bus_mute(&mut self, part: usize, bus: u16, muted: bool) {
+        self.set_bus_mute_with_seq(part, bus, muted, 0);
+    }
+
+    pub fn set_bus_mute_with_seq(&mut self, part: usize, bus: u16, muted: bool, ui_seq: u64) {
+        self.apply_bus_mute_updates(part, ui_seq, |mixer| mixer.set_mute(bus, muted));
     }
 
     pub fn set_bus_solo(&mut self, part: usize, bus: u16, solo: bool) {
@@ -3773,26 +3751,7 @@ impl Rack {
     }
 
     pub fn set_bus_solo_with_seq(&mut self, part: usize, bus: u16, solo: bool, ui_seq: u64) {
-        let Some(generation) = self.part_generation(part) else {
-            return;
-        };
-        let updates = self
-            .parts
-            .get_mut(part)
-            .and_then(Option::as_mut)
-            .map_or_else(Vec::new, |p| {
-                p.modified = true;
-                p.mixer.set_solo(bus, solo)
-            });
-        for (bus, effective_mute) in updates {
-            self.send_coalesced(Command::BusMute {
-                part,
-                generation,
-                ui_seq,
-                bus,
-                muted: effective_mute,
-            });
-        }
+        self.apply_bus_mute_updates(part, ui_seq, |mixer| mixer.set_solo(bus, solo));
     }
 
     /// A mixer's in-place edit of slot `slot` of `rack` (bypass, or an
@@ -3904,6 +3863,36 @@ impl Rack {
         });
     }
 
+    fn commit_bus_routes(
+        &mut self,
+        part: usize,
+        generation: u64,
+        mut plan: kontra_engine::Plan,
+        pairs: &[(u16, u8)],
+        moved: &[usize],
+        reveal: &[u8],
+    ) -> usize {
+        for &ch in reveal {
+            self.console.ensure_visible(ch);
+        }
+        if moved.is_empty() {
+            return 0;
+        }
+        let rate = self.rate;
+        let Some(Some(p)) = self.parts.get_mut(part) else {
+            return 0;
+        };
+        p.mixer.route_many(pairs);
+        p.modified = true;
+        crate::mixer::put(&mut plan, p.mixer.edits());
+        let racks = kontra_engine::PreparedRacks::build(&plan, rate, false, &[], &[])
+            .route_many(&plan, rate, moved);
+        let plan = Arc::new(plan);
+        p.plan = Some(Arc::clone(&plan));
+        self.send_plan_swap(part, generation, plan, Box::default(), Some(racks));
+        moved.len()
+    }
+
     /// Plays IR bus `bus` on stem `output` (0 the main) while the part plays.
     /// The graph its plan lowers to is built here, off the audio thread, and
     /// swapped in with the plan; the engine fades the bus out and back in
@@ -3913,18 +3902,15 @@ impl Rack {
         let Some(generation) = self.part_generation(part) else {
             return;
         };
-        let rate = self.rate;
-        let Some(Some(p)) = self.parts.get_mut(part) else {
+        let Some(p) = self.part(part) else {
             return;
         };
-        if output >= p.mixer.model().stems {
+        if output >= p.mixer.model().stems
+            || usize::from(p.mix.output) + usize::from(output) >= OUTPUTS
+        {
             return;
         }
-        let base_out = usize::from(p.mix.output);
-        if base_out + usize::from(output) >= OUTPUTS {
-            return;
-        }
-        let Some(mut plan) = p.plan.as_deref().cloned() else {
+        let Some(plan) = p.plan.as_deref().cloned() else {
             return;
         };
         let b = usize::from(bus);
@@ -3934,15 +3920,14 @@ impl Rack {
             return;
         }
         let dest_channel = p.mix.output.saturating_add(output);
-        p.mixer.route(bus, output);
-        p.modified = true;
-        crate::mixer::put(&mut plan, p.mixer.edits());
-        let racks =
-            kontra_engine::PreparedRacks::build(&plan, rate, false, &[], &[]).route(&plan, rate, b);
-        let plan = Arc::new(plan);
-        p.plan = Some(Arc::clone(&plan));
-        self.console.ensure_visible(dest_channel);
-        self.send_plan_swap(part, generation, plan, Box::default(), Some(racks));
+        self.commit_bus_routes(
+            part,
+            generation,
+            plan,
+            &[(bus, output)],
+            &[b],
+            &[dest_channel],
+        );
     }
 
     /// Sequentially assigns `part`'s sub-buses (`bus > 0`, `to_main == true`,
@@ -3955,8 +3940,7 @@ impl Rack {
         let Some(generation) = self.part_generation(part) else {
             return 0;
         };
-        let rate = self.rate;
-        let Some(Some(p)) = self.parts.get_mut(part) else {
+        let Some(p) = self.part(part) else {
             return 0;
         };
         let stems = p.mixer.model().stems;
@@ -3964,7 +3948,7 @@ impl Rack {
             return 0;
         }
         let base_out = usize::from(p.mix.output);
-        let Some(mut plan) = p.plan.as_deref().cloned() else {
+        let Some(plan) = p.plan.as_deref().cloned() else {
             return 0;
         };
         let mut next_stem: u8 = 1;
@@ -3996,22 +3980,7 @@ impl Rack {
             }
             next_stem = next_stem.saturating_add(1);
         }
-        for ch in reveal {
-            self.console.ensure_visible(ch);
-        }
-        if moved.is_empty() {
-            return 0;
-        }
-        let count = moved.len();
-        p.mixer.route_many(&pairs);
-        p.modified = true;
-        crate::mixer::put(&mut plan, p.mixer.edits());
-        let racks = kontra_engine::PreparedRacks::build(&plan, rate, false, &[], &[])
-            .route_many(&plan, rate, &moved);
-        let plan = Arc::new(plan);
-        p.plan = Some(Arc::clone(&plan));
-        self.send_plan_swap(part, generation, plan, Box::default(), Some(racks));
-        count
+        self.commit_bus_routes(part, generation, plan, &pairs, &moved, &reveal)
     }
 
     /// Resets all non-sentinel sub-buses (`bus > 0`) of `part` back to stem `0`
@@ -4020,14 +3989,13 @@ impl Rack {
         let Some(generation) = self.part_generation(part) else {
             return 0;
         };
-        let rate = self.rate;
-        let Some(Some(p)) = self.parts.get_mut(part) else {
+        let Some(p) = self.part(part) else {
             return 0;
         };
         if p.mixer.model().stems <= 1 {
             return 0;
         }
-        let Some(mut plan) = p.plan.as_deref().cloned() else {
+        let Some(plan) = p.plan.as_deref().cloned() else {
             return 0;
         };
         let mut pairs: Vec<(u16, u8)> = Vec::new();
@@ -4044,19 +4012,7 @@ impl Rack {
                 moved.push(b);
             }
         }
-        if moved.is_empty() {
-            return 0;
-        }
-        let count = moved.len();
-        p.mixer.route_many(&pairs);
-        p.modified = true;
-        crate::mixer::put(&mut plan, p.mixer.edits());
-        let racks = kontra_engine::PreparedRacks::build(&plan, rate, false, &[], &[])
-            .route_many(&plan, rate, &moved);
-        let plan = Arc::new(plan);
-        p.plan = Some(Arc::clone(&plan));
-        self.send_plan_swap(part, generation, plan, Box::default(), Some(racks));
-        count
+        self.commit_bus_routes(part, generation, plan, &pairs, &moved, &[])
     }
 
     /// Sets mono-collapse (`0.5 * (L + R)` pre-rack) vs stereo on IR bus `bus`

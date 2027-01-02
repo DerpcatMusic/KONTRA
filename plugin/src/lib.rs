@@ -131,6 +131,7 @@ struct OutputGain {
     settled: bool,
 }
 
+#[inline]
 fn copy_output_channel(
     out: &mut [f32],
     pair: &[[f32; 2]],
@@ -138,27 +139,43 @@ fn copy_output_channel(
     gain: OutputGain,
     peak: &mut f32,
 ) -> f32 {
-    if gain.settled {
-        for (o, frame) in out.iter_mut().zip(pair) {
-            let x = frame.get(side).copied().unwrap_or(0.0);
-            *o = x * gain.target;
-            *peak = peak.max(o.abs());
+    let right = (side & 1) != 0;
+    let mut local_peak = *peak;
+    let end_gain = if gain.settled {
+        let target = gain.target;
+        if (target - 1.0).abs() <= 1e-6 {
+            for (o, frame) in out.iter_mut().zip(pair) {
+                let x = if right { frame[1] } else { frame[0] };
+                *o = x;
+                local_peak = local_peak.max(x.abs());
+            }
+        } else {
+            for (o, frame) in out.iter_mut().zip(pair) {
+                let y = (if right { frame[1] } else { frame[0] }) * target;
+                *o = y;
+                local_peak = local_peak.max(y.abs());
+            }
         }
-        gain.target
+        target
     } else {
         let mut g = gain.start;
         for (o, frame) in out.iter_mut().zip(pair) {
             g += (gain.target - g) * gain.alpha;
-            let x = frame.get(side).copied().unwrap_or(0.0);
-            *o = x * g;
-            *peak = peak.max(o.abs());
+            let y = (if right { frame[1] } else { frame[0] }) * g;
+            *o = y;
+            local_peak = local_peak.max(y.abs());
         }
         if (g - gain.target).abs() <= 1e-6 {
             gain.target
         } else {
             g
         }
+    };
+    if let Some(tail) = out.get_mut(pair.len()..) {
+        tail.fill(0.0);
     }
+    *peak = local_peak;
+    end_gain
 }
 
 fn active_outputs_mask(routing: &BusRouting, total_channels: usize) -> u16 {
@@ -472,6 +489,37 @@ pub(crate) fn resolve_articulations(
     (ordered, active_idx, default_idx)
 }
 
+fn with_playable_articulation(
+    p: &KontraParams,
+    rack: &mut Rack,
+    slot: Option<usize>,
+    f: impl FnOnce(&mut Rack, usize, Vec<(String, Option<u8>)>, &mut PartArticulationState),
+) {
+    let Some(slot) = slot else {
+        return;
+    };
+    let Some(generation) = rack.part_generation(slot) else {
+        return;
+    };
+    let Some(proj) = rack.perform_projection(slot) else {
+        return;
+    };
+    if !proj.articulations_playable {
+        return;
+    }
+    let mut map = lock(&p.shared.part_articulations);
+    let existing = map.get(&slot).filter(|s| s.generation == generation);
+    let (items, _, _) = resolve_articulations(&proj, existing);
+    let entry = map.entry(slot).or_default();
+    if entry.generation != generation {
+        *entry = PartArticulationState {
+            generation,
+            ..Default::default()
+        };
+    }
+    f(rack, slot, items, entry);
+}
+
 /// Dispatches native UI actions that span rack state and plugin-level shared
 /// preferences (`Duplicate`, `Velocity`, `MidiThru`, and keyswitch-backed
 /// `Articulation` / `DefaultArticulation` / `MoveArticulation`), delegating
@@ -516,10 +564,9 @@ pub(crate) fn dispatch_native_ui_action(
             }
         }
         Action::Velocity(_, vel) => {
-            let Some(slot) = edit.slot else {
-                return;
-            };
-            if let Some(generation) = rack.part_generation(slot) {
+            if let Some(slot) = edit.slot
+                && let Some(generation) = rack.part_generation(slot)
+            {
                 lock(&p.shared.part_velocity).insert(slot, (generation, (*vel).min(127)));
             }
         }
@@ -537,93 +584,32 @@ pub(crate) fn dispatch_native_ui_action(
             }
         }
         Action::Articulation(_, idx) => {
-            let Some(slot) = edit.slot else {
-                return;
-            };
-            let Some(generation) = rack.part_generation(slot) else {
-                return;
-            };
-            let Some(proj) = rack.perform_projection(slot) else {
-                return;
-            };
-            if !proj.articulations_playable {
-                return;
-            }
-            let target_ks = {
-                let map = lock(&p.shared.part_articulations);
-                let existing = map.get(&slot).filter(|s| s.generation == generation);
-                let (items, _, _) = resolve_articulations(&proj, existing);
-                items.get(*idx).and_then(|&(_, k)| k)
-            };
-            if let Some(ks) = target_ks {
-                let _ = rack.trigger_articulation(slot, ks);
-                let mut map = lock(&p.shared.part_articulations);
-                let entry = map.entry(slot).or_default();
-                if entry.generation != generation {
-                    *entry = PartArticulationState {
-                        generation,
-                        ..Default::default()
-                    };
+            let idx = *idx;
+            with_playable_articulation(p, rack, edit.slot, |rack, slot, items, entry| {
+                if let Some(ks) = items.get(idx).and_then(|&(_, k)| k) {
+                    let _ = rack.trigger_articulation(slot, ks);
+                    entry.active = Some(ks);
                 }
-                entry.active = Some(ks);
-            }
+            });
         }
         Action::DefaultArticulation(_, idx) => {
-            let Some(slot) = edit.slot else {
-                return;
-            };
-            let Some(generation) = rack.part_generation(slot) else {
-                return;
-            };
-            let Some(proj) = rack.perform_projection(slot) else {
-                return;
-            };
-            if !proj.articulations_playable {
-                return;
-            }
-            let mut map = lock(&p.shared.part_articulations);
-            let existing = map.get(&slot).filter(|s| s.generation == generation);
-            let (items, _, _) = resolve_articulations(&proj, existing);
-            if let Some(ks) = items.get(*idx).and_then(|&(_, k)| k) {
-                let entry = map.entry(slot).or_default();
-                if entry.generation != generation {
-                    *entry = PartArticulationState {
-                        generation,
-                        ..Default::default()
-                    };
+            let idx = *idx;
+            with_playable_articulation(p, rack, edit.slot, |_, _, items, entry| {
+                if let Some(ks) = items.get(idx).and_then(|&(_, k)| k) {
+                    entry.default_key = Some(ks);
                 }
-                entry.default_key = Some(ks);
-            }
+            });
         }
         Action::MoveArticulation { from, to, .. } => {
-            let Some(slot) = edit.slot else {
-                return;
-            };
-            let Some(generation) = rack.part_generation(slot) else {
-                return;
-            };
-            let Some(proj) = rack.perform_projection(slot) else {
-                return;
-            };
-            if !proj.articulations_playable {
-                return;
-            }
-            let mut map = lock(&p.shared.part_articulations);
-            let existing = map.get(&slot).filter(|s| s.generation == generation);
-            let (items, _, _) = resolve_articulations(&proj, existing);
-            let mut keys: Vec<u8> = items.iter().filter_map(|&(_, k)| k).collect();
-            if *from < keys.len() && *to < keys.len() && *from != *to {
-                let moved = keys.remove(*from);
-                keys.insert(*to, moved);
-                let entry = map.entry(slot).or_default();
-                if entry.generation != generation {
-                    *entry = PartArticulationState {
-                        generation,
-                        ..Default::default()
-                    };
+            let (from, to) = (*from, *to);
+            with_playable_articulation(p, rack, edit.slot, |_, _, items, entry| {
+                let mut keys: Vec<u8> = items.iter().filter_map(|&(_, k)| k).collect();
+                if from < keys.len() && to < keys.len() && from != to {
+                    let moved = keys.remove(from);
+                    keys.insert(to, moved);
+                    entry.order = keys;
                 }
-                entry.order = keys;
-            }
+            });
         }
         Action::Remove(_) => {
             if let Some(slot) = edit.slot {
@@ -1003,88 +989,63 @@ fn apply_overlay(
                         saved.parts.retain(|p| p.part != slot);
                     }
                     Action::CcClearAll(_) => saved.cc_bindings.retain(|b| b.part != slot),
-                    Action::Volume(_, db) => {
-                        if let Some(p) = ensure_saved_part(saved, slot) {
-                            p.gain = db_to_linear(*db as f32).clamp(0.0, 16.0);
-                        }
-                    }
-                    Action::Pan(_, pan) => {
-                        if let Some(p) = ensure_saved_part(saved, slot) {
-                            p.pan = (*pan as f32).clamp(-1.0, 1.0);
-                        }
-                    }
-                    Action::Tune(_, semi) => {
-                        if let Some(p) = ensure_saved_part(saved, slot) {
-                            p.tune = (*semi as f32).clamp(-36.0, 36.0);
-                        }
-                    }
-                    Action::Channel(_, c) => {
-                        if let Some(p) = ensure_saved_part(saved, slot) {
-                            p.channel = (*c).min(64);
-                        }
-                    }
-                    Action::Output(_, o) => {
-                        if let Some(p) = ensure_saved_part(saved, slot) {
-                            p.output = o.saturating_sub(1).min(OUTPUTS as u8 - 1);
-                        }
-                    }
-                    Action::Solo(_, on) => {
-                        if let Some(p) = ensure_saved_part(saved, slot) {
-                            p.solo = *on;
-                        }
-                    }
-                    Action::Mute(_, on) => {
-                        if let Some(p) = ensure_saved_part(saved, slot) {
-                            p.mute = *on;
-                        }
-                    }
-                    Action::NoteLength(_, on) => {
-                        if let Some(p) = ensure_saved_part(saved, slot) {
-                            p.note_length = *on;
-                        }
-                    }
-                    Action::Control {
-                        widget,
-                        cell: None,
-                        value,
-                        ..
-                    } if value.is_finite() => {
-                        if let Some(p) = ensure_saved_part(saved, slot) {
-                            p.direct_controls.retain(|c| {
-                                if !widget_name.is_empty() && !c.widget.is_empty() {
-                                    c.widget != *widget_name
-                                } else {
-                                    c.index != *widget
-                                }
-                            });
-                            p.direct_controls
-                                .push(kontra_host::state::SavedDirectControl {
-                                    widget: widget_name.clone(),
-                                    index: *widget,
+                    _ => {
+                        let Some(p) = ensure_saved_part(saved, slot) else {
+                            return;
+                        };
+                        match action {
+                            Action::Volume(_, db) => {
+                                p.gain = db_to_linear(*db as f32).clamp(0.0, 16.0);
+                            }
+                            Action::Pan(_, pan) => p.pan = (*pan as f32).clamp(-1.0, 1.0),
+                            Action::Tune(_, semi) => p.tune = (*semi as f32).clamp(-36.0, 36.0),
+                            Action::Channel(_, c) => p.channel = (*c).min(64),
+                            Action::Output(_, o) => {
+                                p.output = o.saturating_sub(1).min(OUTPUTS as u8 - 1);
+                            }
+                            Action::Solo(_, on) => p.solo = *on,
+                            Action::Mute(_, on) => p.mute = *on,
+                            Action::NoteLength(_, on) => p.note_length = *on,
+                            Action::Control {
+                                widget,
+                                cell: None,
+                                value,
+                                ..
+                            } if value.is_finite() => {
+                                p.direct_controls.retain(|c| {
+                                    if !widget_name.is_empty() && !c.widget.is_empty() {
+                                        c.widget != *widget_name
+                                    } else {
+                                        c.index != *widget
+                                    }
+                                });
+                                p.direct_controls
+                                    .push(kontra_host::state::SavedDirectControl {
+                                        widget: widget_name.clone(),
+                                        index: *widget,
+                                        value: *value,
+                                    });
+                                p.modified = true;
+                            }
+                            Action::Sound {
+                                group,
+                                param,
+                                value,
+                                ..
+                            } if value.is_finite() => {
+                                let param = editor::param_of(*param);
+                                p.sound_edits
+                                    .retain(|e| !(e.group == *group && e.param == param));
+                                p.sound_edits.push(kontra_host::state::SavedSoundEdit {
+                                    group: *group,
+                                    param,
                                     value: *value,
                                 });
-                            p.modified = true;
+                                p.modified = true;
+                            }
+                            _ => {}
                         }
                     }
-                    Action::Sound {
-                        group,
-                        param,
-                        value,
-                        ..
-                    } if value.is_finite() => {
-                        if let Some(p) = ensure_saved_part(saved, slot) {
-                            let param = editor::param_of(*param);
-                            p.sound_edits
-                                .retain(|e| !(e.group == *group && e.param == param));
-                            p.sound_edits.push(kontra_host::state::SavedSoundEdit {
-                                group: *group,
-                                param,
-                                value: *value,
-                            });
-                            p.modified = true;
-                        }
-                    }
-                    _ => {}
                 }
             }
         },
@@ -1108,6 +1069,11 @@ pub struct Shared {
     macro_names: AtomicU64,
     macro_names_told: AtomicU64,
     macro_targets: Mutex<macros::PerSlot<Option<kontra_host::rack::MacroTarget>>>,
+    /// Hash of `(macros text, part script generations + view revisions)` last sent via
+    /// `macros::send_targets`, so steady-state ticks avoid re-parsing the macro TSV.
+    macro_targets_sig: AtomicU64,
+    /// Whether `align::update` last sent non-zero holds, so off-mode ticks stay zero-alloc.
+    align_was_on: AtomicBool,
     /// The editor's keyboard into the rack, without the rack's lock.
     player: Mutex<Option<kontra_host::rack::Player>>,
     /// Bumped whenever `player` is replaced so `KontraView` refreshes its cached clone.
@@ -1217,6 +1183,9 @@ pub struct Shared {
     /// Rate-limits and threshold-gates `Rack::update_nui_meters` to ~30 Hz max
     /// so decaying silence never spams Lua NUI pages.
     nui_meter_gate: Mutex<NuiMeterGate>,
+    /// Live CPU/peak/disk/RSS load accumulator updated on the serialized `Tick`
+    /// thread so unchanged idle ticks skip cloning and publishing `Snapshot`.
+    readout: Mutex<readout::Readout>,
     /// Tests only: the next render panics, as a bug in it would.
     #[cfg(test)]
     inject_panic: AtomicBool,
@@ -1298,20 +1267,23 @@ const NUI_METER_THRESHOLD: f32 = 5e-3;
 
 struct NuiMeterGate {
     last_run: Option<std::time::Instant>,
-    parts: Vec<[f32; 2]>,
-    buses: Vec<Vec<[f32; 2]>>,
-    active_notes: [u128; 64],
-    cc4: [u8; 64],
+    initialized: bool,
+    parts: [[f32; 2]; kontra_protocol::MAX_PARTS],
+    buses: Box<[[[f32; 2]; kontra_protocol::BUSES]]>,
+    active_notes: [u128; kontra_protocol::MAX_PARTS],
+    cc4: [u8; kontra_protocol::MAX_PARTS],
 }
 
 impl Default for NuiMeterGate {
     fn default() -> Self {
         Self {
             last_run: None,
-            parts: Vec::new(),
-            buses: Vec::new(),
-            active_notes: [0; 64],
-            cc4: [0; 64],
+            initialized: false,
+            parts: [[0.0; 2]; kontra_protocol::MAX_PARTS],
+            buses: vec![[[0.0; 2]; kontra_protocol::BUSES]; kontra_protocol::MAX_PARTS]
+                .into_boxed_slice(),
+            active_notes: [0; kontra_protocol::MAX_PARTS],
+            cc4: [0; kontra_protocol::MAX_PARTS],
         }
     }
 }
@@ -1338,43 +1310,41 @@ impl NuiMeterGate {
         now: std::time::Instant,
     ) -> bool {
         let midi_changed = self.active_notes != meters.active_notes || self.cc4 != meters.cc4;
-        if !midi_changed
+        if self.initialized
+            && !midi_changed
             && self
                 .last_run
                 .is_some_and(|prev| now.duration_since(prev) < NUI_METER_INTERVAL)
         {
             return false;
         }
-        let parts_changed = self.parts.len() != meters.parts.len()
+        let parts_changed = !self.initialized
             || self
                 .parts
                 .iter()
                 .zip(&meters.parts)
                 .any(|(&p, &c)| Self::pair_changed(p, c));
-        let buses_changed = self.buses.len() != meters.buses.len()
-            || self.buses.iter().zip(&meters.buses).any(|(pb, cb)| {
-                pb.len() != cb.len() || pb.iter().zip(cb).any(|(&p, &c)| Self::pair_changed(p, c))
-            });
+        let buses_changed = !self.initialized
+            || self
+                .buses
+                .iter()
+                .zip(meters.buses.iter())
+                .any(|(pb, cb)| pb.iter().zip(cb).any(|(&p, &c)| Self::pair_changed(p, c)));
         if !midi_changed && !parts_changed && !buses_changed {
             return false;
         }
+        self.initialized = true;
         self.last_run = Some(now);
         self.active_notes = meters.active_notes;
         self.cc4 = meters.cc4;
-        self.parts = meters
-            .parts
-            .iter()
-            .map(|&[l, r]| [Self::snap(l), Self::snap(r)])
-            .collect();
-        self.buses = meters
-            .buses
-            .iter()
-            .map(|b| {
-                b.iter()
-                    .map(|&[l, r]| [Self::snap(l), Self::snap(r)])
-                    .collect()
-            })
-            .collect();
+        for (dst, &[l, r]) in self.parts.iter_mut().zip(&meters.parts) {
+            *dst = [Self::snap(l), Self::snap(r)];
+        }
+        for (dst_b, src_b) in self.buses.iter_mut().zip(meters.buses.iter()) {
+            for (dst, &[l, r]) in dst_b.iter_mut().zip(src_b) {
+                *dst = [Self::snap(l), Self::snap(r)];
+            }
+        }
         true
     }
 }
@@ -1945,8 +1915,8 @@ impl KontraParams {
     fn macro_presentation(&self, id: u32) -> Option<moose::params::ParameterPresentation> {
         let n = macros::index(id)?;
         let text = self.macros.read().unwrap_or_else(PoisonError::into_inner);
-        let label = macros::read(&text).into_iter().nth(n)??.label;
-        (!label.is_empty()).then(|| moose::params::ParameterPresentation {
+        let label = macros::label_of(&text, n)?;
+        Some(moose::params::ParameterPresentation {
             name: label,
             ..Default::default()
         })
@@ -2051,6 +2021,7 @@ pub struct Dsp {
     /// This block's host changes that split it: macro moves and transport.
     moves: Vec<(u32, Change)>,
     gain: f32,
+    gain_alpha: f32,
     rate: f64,
     until_tick: usize,
     was_active: bool,
@@ -2098,144 +2069,80 @@ fn is_continuous_control(rack: &Rack, slot: usize, widget: usize) -> bool {
     )
 }
 
-/// Coalesces consecutive continuous `Request::Ui(Action::Control)` moves for
-/// the exact same `(slot, widget, cell, keys)` to latest-wins (preserving the
-/// highest `seq` and tracking every coalesced `rev` so `StateJournal` prunes
-/// all consumed moves).
+#[derive(PartialEq, Eq)]
+enum RequestCoalesceKey {
+    Control(usize, usize, Option<u32>, kontra_ui_model::UiModifiers),
+    BusVolume(usize, u16),
+    BusPan(usize, u16),
+    ConsoleVolume(u8),
+    ConsolePan(u8),
+    ConsoleFxParam(kontra_protocol::mixer::ConsoleTarget, u8, u16),
+    SlotParam(usize, kontra_protocol::mixer::MixerRack, u8, u16),
+}
+
+fn request_coalesce_key(req: &Request, rack: &Rack) -> Option<RequestCoalesceKey> {
+    use kontra_ui::app::Action;
+    let Request::Ui(editor::Edit { slot, action, .. }) = req else {
+        return None;
+    };
+    match (*slot, action) {
+        (
+            Some(s),
+            Action::Control {
+                widget, cell, keys, ..
+            },
+        ) if is_continuous_control(rack, s, *widget) => {
+            Some(RequestCoalesceKey::Control(s, *widget, *cell, *keys))
+        }
+        (Some(s), Action::BusVolume { bus, .. }) => Some(RequestCoalesceKey::BusVolume(s, *bus)),
+        (Some(s), Action::BusPan { bus, .. }) => Some(RequestCoalesceKey::BusPan(s, *bus)),
+        (None, Action::ConsoleVolume { channel, .. }) => {
+            Some(RequestCoalesceKey::ConsoleVolume(*channel))
+        }
+        (None, Action::ConsolePan { channel, .. }) => {
+            Some(RequestCoalesceKey::ConsolePan(*channel))
+        }
+        (
+            None,
+            Action::ConsoleFxParam {
+                target,
+                slot,
+                param,
+                ..
+            },
+        ) => Some(RequestCoalesceKey::ConsoleFxParam(*target, *slot, *param)),
+        (
+            Some(s),
+            Action::SlotEdit {
+                rack: r,
+                slot: sl,
+                edit: kontra_protocol::mixer::SlotEdit::Param { param, .. },
+                ..
+            },
+        ) => Some(RequestCoalesceKey::SlotParam(s, *r, *sl, *param)),
+        _ => None,
+    }
+}
+
+/// Coalesces consecutive continuous `Request::Ui` moves targeting the exact
+/// same parameter to latest-wins (preserving the highest `seq` and tracking
+/// every coalesced `rev` so `StateJournal` prunes all consumed moves).
 pub(crate) fn coalesce_queued_requests(
     requests: Vec<QueuedRequest>,
     rack: &Rack,
 ) -> Vec<(Vec<u64>, Request)> {
-    use kontra_ui::app::Action;
     let mut out: Vec<(Vec<u64>, Request)> = Vec::with_capacity(requests.len());
+    let mut last_key: Option<RequestCoalesceKey> = None;
     for q in requests {
-        let same_continuous = match (out.last().map(|(_, r)| r), &q.req) {
-            (
-                Some(Request::Ui(editor::Edit {
-                    slot: Some(s1),
-                    action:
-                        Action::Control {
-                            widget: w1,
-                            cell: c1,
-                            keys: k1,
-                            ..
-                        },
-                    ..
-                })),
-                Request::Ui(editor::Edit {
-                    slot: Some(s2),
-                    action:
-                        Action::Control {
-                            widget: w2,
-                            cell: c2,
-                            keys: k2,
-                            ..
-                        },
-                    ..
-                }),
-            ) => (s1, w1, c1, k1) == (s2, w2, c2, k2) && is_continuous_control(rack, *s2, *w2),
-            (
-                Some(Request::Ui(editor::Edit {
-                    slot: Some(s1),
-                    action: Action::BusVolume { bus: b1, .. },
-                    ..
-                })),
-                Request::Ui(editor::Edit {
-                    slot: Some(s2),
-                    action: Action::BusVolume { bus: b2, .. },
-                    ..
-                }),
-            )
-            | (
-                Some(Request::Ui(editor::Edit {
-                    slot: Some(s1),
-                    action: Action::BusPan { bus: b1, .. },
-                    ..
-                })),
-                Request::Ui(editor::Edit {
-                    slot: Some(s2),
-                    action: Action::BusPan { bus: b2, .. },
-                    ..
-                }),
-            ) => (s1, b1) == (s2, b2),
-            (
-                Some(Request::Ui(editor::Edit {
-                    slot: None,
-                    action: Action::ConsoleVolume { channel: c1, .. },
-                    ..
-                })),
-                Request::Ui(editor::Edit {
-                    slot: None,
-                    action: Action::ConsoleVolume { channel: c2, .. },
-                    ..
-                }),
-            )
-            | (
-                Some(Request::Ui(editor::Edit {
-                    slot: None,
-                    action: Action::ConsolePan { channel: c1, .. },
-                    ..
-                })),
-                Request::Ui(editor::Edit {
-                    slot: None,
-                    action: Action::ConsolePan { channel: c2, .. },
-                    ..
-                }),
-            ) => c1 == c2,
-            (
-                Some(Request::Ui(editor::Edit {
-                    slot: None,
-                    action:
-                        Action::ConsoleFxParam {
-                            target: t1,
-                            slot: sl1,
-                            param: p1,
-                            ..
-                        },
-                    ..
-                })),
-                Request::Ui(editor::Edit {
-                    slot: None,
-                    action:
-                        Action::ConsoleFxParam {
-                            target: t2,
-                            slot: sl2,
-                            param: p2,
-                            ..
-                        },
-                    ..
-                }),
-            ) => (t1, sl1, p1) == (t2, sl2, p2),
-            (
-                Some(Request::Ui(editor::Edit {
-                    slot: Some(s1),
-                    action:
-                        Action::SlotEdit {
-                            rack: r1,
-                            slot: sl1,
-                            edit: kontra_protocol::mixer::SlotEdit::Param { param: p1, .. },
-                            ..
-                        },
-                    ..
-                })),
-                Request::Ui(editor::Edit {
-                    slot: Some(s2),
-                    action:
-                        Action::SlotEdit {
-                            rack: r2,
-                            slot: sl2,
-                            edit: kontra_protocol::mixer::SlotEdit::Param { param: p2, .. },
-                            ..
-                        },
-                    ..
-                }),
-            ) => (s1, r1, sl1, p1) == (s2, r2, sl2, p2),
-            _ => false,
-        };
-        if same_continuous && let Some((revs, last)) = out.last_mut() {
+        let key = request_coalesce_key(&q.req, rack);
+        if key.is_some()
+            && key == last_key
+            && let Some((revs, last)) = out.last_mut()
+        {
             revs.push(q.rev);
             *last = q.req;
         } else {
+            last_key = key;
             out.push((vec![q.rev], q.req));
         }
     }
@@ -2546,7 +2453,7 @@ impl BackgroundTask for Tick {
             }
             None => None,
         };
-        let latency = align::update(p.align.value(), rack);
+        let latency = align::update(p.align.value(), &p.shared.align_was_on, rack);
         p.shared.latency.store(latency, Ordering::Relaxed);
         rack.show_interfaces(interfaces);
         let want_edit = open_epoch.is_some() && p.shared.edit_open.load(Ordering::Acquire);
@@ -2676,8 +2583,8 @@ impl BackgroundTask for Tick {
             if lock(&p.shared.nui_meter_gate).should_update(&meters, std::time::Instant::now()) {
                 rack.update_nui_meters(&meters);
             }
-            let part_velocity = lock(&p.shared.part_velocity).clone();
-            let part_articulations = lock(&p.shared.part_articulations).clone();
+            let part_velocity = lock(&p.shared.part_velocity);
+            let part_articulations = lock(&p.shared.part_articulations);
             (
                 epoch,
                 editor::Snapshot::extract(
@@ -2711,27 +2618,52 @@ impl BackgroundTask for Tick {
         if let Some(midi) = exported_midi {
             *lock(&p.shared.exported_midi) = Some(midi);
         }
-        let mut next = (*prev_snap).clone();
-        next.applied = p.shared.ui_applied.load(Ordering::Acquire);
+        let applied = p.shared.ui_applied.load(Ordering::Acquire);
         // A closed editor's copy only keeps the report; it catches up on
-        // the first tick after the editor opens.
+        // the first tick after the editor opens. Idle open ticks with zero
+        // observable changes skip cloning and republishing `Arc<Snapshot>`.
         let refreshed = match prepared_snapshot {
             Some((epoch, extract, browser_extract)) => {
-                let opened = next.ready_epoch != epoch;
-                let changed = frames::time("copy", || {
-                    next.apply_extract(extract, browser_extract, report)
-                });
-                next.open_epoch = epoch;
-                next.ready_epoch = epoch;
-                p.shared.view.publish_for(epoch, Arc::new(next));
-                opened || changed
+                let opened = prev_snap.ready_epoch != epoch;
+                let readout_now = {
+                    let mut readout = lock(&p.shared.readout);
+                    if let Some(s) = &extract.stats {
+                        readout.peak(s, extract.rate);
+                    }
+                    let stats = extract.stats.as_ref().unwrap_or(&prev_snap.stats);
+                    readout.sample_stats(stats, extract.stream_stats, extract.pinned_bytes);
+                    readout.clone()
+                };
+                let need_publish = opened
+                    || applied != prev_snap.applied
+                    || !report.is_empty()
+                    || prev_snap.has_extract_changes(&extract, &browser_extract, &readout_now);
+                if need_publish {
+                    let mut next = (*prev_snap).clone();
+                    next.applied = applied;
+                    let changed = frames::time("copy", || {
+                        next.apply_extract(extract, browser_extract, report, Some(readout_now))
+                    });
+                    next.open_epoch = epoch;
+                    next.ready_epoch = epoch;
+                    p.shared.view.publish_for(epoch, Arc::new(next));
+                    opened || changed
+                } else {
+                    false
+                }
             }
             None => {
-                let reported = next.report(report);
-                if reported {
-                    p.shared.view.publish_report(Arc::new(next));
+                if !report.is_empty() {
+                    let mut next = (*prev_snap).clone();
+                    next.applied = applied;
+                    let reported = next.report(report);
+                    if reported {
+                        p.shared.view.publish_report(Arc::new(next));
+                    }
+                    reported
+                } else {
+                    false
                 }
-                reported
             }
         };
         if wake_for_deferred {
@@ -2827,6 +2759,12 @@ impl Plugin for Kontra {
         {
             p.shared.wake_tick();
         }
+        let tau_frames = 0.006 * c.sample_rate.max(1.0);
+        let gain_alpha = if tau_frames > 1.0 {
+            (1.0 - (-1.0 / tau_frames).exp()) as f32
+        } else {
+            1.0
+        };
         Ok(Dsp {
             audio,
             park: Arc::clone(&p.shared.parked),
@@ -2835,6 +2773,7 @@ impl Plugin for Kontra {
             chunk: Vec::with_capacity(EVENTS),
             moves: Vec::with_capacity(EVENTS),
             gain: db_to_linear(p.volume.value()),
+            gain_alpha,
             rate: c.sample_rate,
             until_tick: 0,
             was_active: false,
@@ -2940,20 +2879,29 @@ impl Plugin for Kontra {
                 tasks.spawn_coalescing(Tick);
             }
         }
-        // Sample-rate-invariant ~6 ms master gain smoother (invariant to DAW block
-        // size and macro/transport sub-chunk splits).
+        // Sample-rate-invariant ~6 ms master gain smoother (precomputed in `activate`).
         let target = db_to_linear(p.volume.value());
-        let gain_alpha = {
-            let tau_frames = 0.006 * s.rate.max(1.0);
-            if tau_frames > 1.0 {
-                (1.0 - (-1.0 / tau_frames).exp()) as f32
-            } else {
-                1.0
-            }
-        };
+        let gain_alpha = s.gain_alpha;
         let mut peak = 0.0f32;
-        for ch in 0..b.num_output_channels() {
-            b.output(ch).fill(0.0);
+        let total_ch = b.num_output_channels();
+        if cx.bus_routing.output_count() > 0 {
+            let mut routed_mask = 0u64;
+            for route in cx.bus_routing.outputs().take(OUTPUTS) {
+                if route.channel_count() >= 2
+                    && route.channel_start() + 2 <= total_ch
+                    && route.activation() != BusActivation::Inactive
+                {
+                    let ch = route.channel_start();
+                    if ch + 1 < 64 {
+                        routed_mask |= 3u64 << ch;
+                    }
+                }
+            }
+            for ch in 0..total_ch {
+                if ch >= 64 || (routed_mask & (1u64 << ch)) == 0 {
+                    b.output(ch).fill(0.0);
+                }
+            }
         }
         // Rendered in chunks, so a long offline block never reads past what
         // the engine looked ahead for.
@@ -2985,19 +2933,23 @@ impl Plugin for Kontra {
             let next = moves.peek().map_or(frames, |m| (m.0 as usize).min(frames));
             let len = chunk.min(frames - start).min(next - start);
             let end = (start + len) as u32;
-            s.chunk.clear();
-            s.chunk.extend(
-                (s.input.iter())
-                    .filter(|(at, _)| (start as u32..end).contains(at))
-                    .map(|&(at, e)| (at - start as u32, e)),
-            );
+            let chunk_events: &[(u32, Event)] = if start == 0 && len == frames {
+                &s.input
+            } else {
+                s.chunk.clear();
+                s.chunk.extend(
+                    (s.input.iter())
+                        .filter(|(at, _)| (start as u32..end).contains(at))
+                        .map(|&(at, e)| (at - start as u32, e)),
+                );
+                &s.chunk
+            };
             // A bounce waits for the disk; a live block never does.
             if cx.process_mode.is_offline() {
                 audio.settle();
             }
             // A panic in the render is silence and a message, never an unwind
             // into the host (catching costs nothing while nothing panics).
-            let chunk_events = &s.chunk;
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 #[cfg(test)]
                 assert!(
@@ -3232,6 +3184,9 @@ fn new_rack_pair(
     if let Some(saves) = kontra_host::rack::user_saves() {
         rack.set_saves(saves);
     }
+    lock(&p.shared.macro_targets).fill(None);
+    p.shared.macro_targets_sig.store(0, Ordering::Release);
+    p.shared.align_was_on.store(false, Ordering::Release);
     Some((rack, audio))
 }
 

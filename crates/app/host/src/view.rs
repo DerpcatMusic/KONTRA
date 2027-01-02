@@ -745,9 +745,8 @@ impl View {
         pages: &[Option<kontra_lua::Ui>],
         engine: &Engine,
         meta: &dyn Fn(&str) -> Option<model::ImageMeta>,
-        #[cfg_attr(not(feature = "compat"), allow(unused_variables))] diagnostics: &mut Vec<
-            ir::Diagnostic,
-        >,
+        #[cfg_attr(not(feature = "compat"), allow(unused_variables, clippy::ptr_arg))]
+        diagnostics: &mut Vec<ir::Diagnostic>,
     ) -> Option<SlotView> {
         let at = u8::try_from(slot).ok()?;
         let script_count = engine.plan().scripts.len();

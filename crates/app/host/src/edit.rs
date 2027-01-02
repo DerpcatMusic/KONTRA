@@ -11,8 +11,8 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
+use kontra_engine::Plan;
 use kontra_engine::edit::EditFrame;
-use kontra_engine::{Plan, ir};
 use kontra_protocol::edit::{DeltaPatch, EditOp, EditScope, EditorMacro, PeakWants};
 use moose_core::compare::Compare;
 use moose_core::undo::{History, StatePart, Step};
@@ -54,20 +54,9 @@ impl PeakDetail {
 /// for ahead of that.
 const PEAK_FRAMES_PER_TURN: u64 = 1 << 19;
 
-/// Saved zone entry captured before a destructive group removal so Undo
-/// restores the zone and its metadata losslessly.
-#[derive(Clone)]
-pub struct SavedZoneSnapshot {
-    pub index: usize,
-    pub zone: kontra_engine::Zone,
-    pub sample_name: String,
-    pub purged: Option<(u8, u8)>,
-    pub slices: Vec<u32>,
-}
-
 /// Exact pre-mutation snapshot captured before executing an [`EditOp`] so every
 /// Undo and Redo round-trips 100% losslessly.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum BeforeSnapshot {
     /// Pure self-invertible parameter/metadata edit whose inverse is an `EditOp`.
     Op(EditOp),
@@ -76,325 +65,11 @@ pub enum BeforeSnapshot {
         level: kontra_engine::Level,
         overridden: bool,
     },
-    /// Previous effect slot state (including all params & bypass) plus any
-    /// group modulation routes orphaned when an effect was removed.
-    EffectSlot {
-        at: ir::RackAt,
-        slot: u8,
-        previous: Option<ir::Effect>,
-        orphaned_mods: Vec<(usize, usize, ir::Mod)>,
-    },
-    /// Previous slot order and group modulation routes before `MoveEffect`.
-    MovedEffect {
-        at: ir::RackAt,
-        from: u8,
-        to: u8,
-        prev_mods: Vec<(usize, Vec<ir::Mod>)>,
-    },
-    /// Exact loop array (preserving `count`, `alternating`, `until_release`,
-    /// `tune_ratio`, and secondary loops) and `one_shot` flag before `SetZoneLoop`.
-    ZoneLoop {
-        zone: usize,
-        previous: Option<Arc<[kontra_engine::Loop]>>,
-        prev_one_shot: bool,
-    },
-    /// Exact LFO struct (preserving tempo-synced [`ir::Rate`] variants) before `SetGroupLfo`.
-    GroupLfo {
-        group: usize,
-        lfo_index: usize,
-        lfo: ir::Lfo,
-    },
-    /// Exact MPE curve points plus group shapers and mod routes before `SetMpeCurve`.
-    MpeCurve {
-        prev_curve: [f32; 5],
-        prev_groups: Vec<(Vec<ir::Transfer>, Vec<ir::Mod>)>,
-    },
-    /// Index of a newly appended modulation route before `AddModRoute`.
-    AddedModRoute {
-        group: usize,
-        route_index: usize,
-        /// Whether adding the route auto-seeded `Group::envelopes[0]` from `Group::envelope`.
-        seeded_env0: bool,
-    },
-    /// Exact previous modulation route before `SetModRoute`.
-    ModRoute {
-        group: usize,
-        route_index: usize,
-        route: ir::Mod,
-        /// Whether updating the route auto-seeded `Group::envelopes[0]` from `Group::envelope`.
-        seeded_env0: bool,
-    },
-    /// Exact removed modulation route and its original index before `RemoveModRoute`.
-    RemovedModRoute {
-        group: usize,
-        route_index: usize,
-        route: ir::Mod,
-    },
-    /// Exact compiled script plan & diagnostics before `RecompileScript`.
-    ScriptCompile {
-        slot: u8,
-        prev_scripts: Vec<(usize, kontra_engine::ScriptPlan)>,
-        prev_len: usize,
-        prev_channels: Vec<(Arc<kontra_lua::RuntimeChannel>, String)>,
-        prev_diagnostics: Vec<(u32, String)>,
-        prev_bindings: Box<ScriptBindings>,
-    },
-    /// Zone count and sample names before `AutoMapZones`.
-    AutoMappedZones {
-        prev_zone_count: usize,
-        prev_sample_names: Vec<String>,
-    },
-    /// Index of a newly appended group before `AddGroup`.
-    AddedGroup { group_index: usize },
-    /// Removed group, its zones, and mute/solo flags before `RemoveGroup`.
-    RemovedGroup {
-        group_index: usize,
-        group: Box<kontra_engine::Group>,
-        level_override: bool,
-        mixer_edits: Vec<crate::state::MixerEdit>,
-        zones: Vec<SavedZoneSnapshot>,
-        mute: bool,
-        solo: bool,
-    },
-    /// Index of a newly appended zone before `AddZone`.
-    AddedZone { zone_index: usize },
-    /// Removed zone and its metadata before `RemoveZone`.
-    RemovedZone {
-        zone_index: usize,
-        zone: Box<kontra_engine::Zone>,
-        sample_name: String,
-        purged: Option<(u8, u8)>,
-        slices: Vec<u32>,
-    },
-    /// Index of a newly appended bus before `AddBus`.
-    AddedBus { bus_index: usize },
-    /// Removed bus, every group's previous bus index, and every bus's previous
-    /// outgoing sends before `RemoveBus`.
-    RemovedBus {
-        bus_index: usize,
-        bus: Box<kontra_engine::Bus>,
-        mixer_edits: Vec<crate::state::MixerEdit>,
-        group_buses: Vec<usize>,
-        bus_sends: Vec<Vec<ir::BusSend>>,
-    },
-    /// Index of a newly appended LFO before `AddLfo`.
-    AddedLfo { group: usize, lfo_index: usize },
-    /// Removed LFO, its original index, and full prior modulation/shaper tables before `RemoveLfo`.
-    RemovedLfo {
-        group: usize,
-        lfo_index: usize,
-        lfo: ir::Lfo,
-        prev_mods: Vec<ir::Mod>,
-        prev_shapers: Vec<ir::Transfer>,
-        prev_oneshot_mask: u32,
-    },
-    /// Prior modulation envelope count before `AddModEnvelope`.
-    AddedModEnvelope { group: usize, prev_len: usize },
-    /// Exact prior modulation envelope before `SetModEnvelope`.
-    GroupModEnvelope {
-        group: usize,
-        envelope_index: usize,
-        envelope: ir::Breakpoints,
-    },
-    /// Removed modulation envelope and full prior modulation/shaper tables before `RemoveModEnvelope`.
-    RemovedModEnvelope {
-        group: usize,
-        envelope_index: usize,
-        envelope: ir::Breakpoints,
-        prev_mods: Vec<ir::Mod>,
-        prev_shapers: Vec<ir::Transfer>,
-        prev_tempo_sync_mask: u32,
-    },
-    /// Index of a newly appended macro before `AddMacro`.
-    AddedMacro { macro_index: usize },
-    /// Removed macro and its original index before `RemoveMacro`.
-    RemovedMacro {
-        macro_index: usize,
-        previous: EditorMacro,
-    },
-    /// Previous macro state before `BindMacro`.
-    MacroState {
-        macro_index: usize,
-        previous: EditorMacro,
-    },
-}
-
-impl fmt::Debug for BeforeSnapshot {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::GroupMix {
-                group,
-                level,
-                overridden,
-            } => f
-                .debug_tuple("GroupMix")
-                .field(group)
-                .field(level)
-                .field(overridden)
-                .finish(),
-            Self::Op(op) => f.debug_tuple("Op").field(op).finish(),
-            Self::EffectSlot {
-                at,
-                slot,
-                previous,
-                orphaned_mods,
-            } => f
-                .debug_struct("EffectSlot")
-                .field("at", at)
-                .field("slot", slot)
-                .field("had_effect", &previous.is_some())
-                .field("orphaned_mods", &orphaned_mods.len())
-                .finish(),
-            Self::MovedEffect { at, from, to, .. } => f
-                .debug_struct("MovedEffect")
-                .field("at", at)
-                .field("from", from)
-                .field("to", to)
-                .finish(),
-            Self::ZoneLoop {
-                zone,
-                previous,
-                prev_one_shot,
-            } => f
-                .debug_struct("ZoneLoop")
-                .field("zone", zone)
-                .field("loops", &previous.as_ref().map(|l| l.len()))
-                .field("prev_one_shot", prev_one_shot)
-                .finish(),
-            Self::GroupLfo {
-                group, lfo_index, ..
-            } => f
-                .debug_struct("GroupLfo")
-                .field("group", group)
-                .field("lfo_index", lfo_index)
-                .finish(),
-            Self::MpeCurve {
-                prev_curve,
-                prev_groups,
-            } => f
-                .debug_struct("MpeCurve")
-                .field("prev_curve", prev_curve)
-                .field("groups", &prev_groups.len())
-                .finish(),
-            Self::AddedModRoute {
-                group,
-                route_index,
-                seeded_env0,
-            } => f
-                .debug_struct("AddedModRoute")
-                .field("group", group)
-                .field("route_index", route_index)
-                .field("seeded_env0", seeded_env0)
-                .finish(),
-            Self::ModRoute {
-                group,
-                route_index,
-                seeded_env0,
-                ..
-            } => f
-                .debug_struct("ModRoute")
-                .field("group", group)
-                .field("route_index", route_index)
-                .field("seeded_env0", seeded_env0)
-                .finish(),
-            Self::RemovedModRoute {
-                group, route_index, ..
-            } => f
-                .debug_struct("RemovedModRoute")
-                .field("group", group)
-                .field("route_index", route_index)
-                .finish(),
-            Self::ScriptCompile { slot, .. } => {
-                f.debug_struct("ScriptCompile").field("slot", slot).finish()
-            }
-            Self::AutoMappedZones {
-                prev_zone_count, ..
-            } => f
-                .debug_struct("AutoMappedZones")
-                .field("prev_zone_count", prev_zone_count)
-                .finish(),
-            Self::AddedGroup { group_index } => f
-                .debug_struct("AddedGroup")
-                .field("group_index", group_index)
-                .finish(),
-            Self::RemovedGroup {
-                group_index, zones, ..
-            } => f
-                .debug_struct("RemovedGroup")
-                .field("group_index", group_index)
-                .field("zones", &zones.len())
-                .finish(),
-            Self::AddedZone { zone_index } => f
-                .debug_struct("AddedZone")
-                .field("zone_index", zone_index)
-                .finish(),
-            Self::RemovedZone { zone_index, .. } => f
-                .debug_struct("RemovedZone")
-                .field("zone_index", zone_index)
-                .finish(),
-            Self::AddedBus { bus_index } => f
-                .debug_struct("AddedBus")
-                .field("bus_index", bus_index)
-                .finish(),
-            Self::RemovedBus { bus_index, .. } => f
-                .debug_struct("RemovedBus")
-                .field("bus_index", bus_index)
-                .finish(),
-            Self::AddedLfo { group, lfo_index } => f
-                .debug_struct("AddedLfo")
-                .field("group", group)
-                .field("lfo_index", lfo_index)
-                .finish(),
-            Self::RemovedLfo {
-                group,
-                lfo_index,
-                prev_mods,
-                ..
-            } => f
-                .debug_struct("RemovedLfo")
-                .field("group", group)
-                .field("lfo_index", lfo_index)
-                .field("prev_mods", &prev_mods.len())
-                .finish(),
-            Self::AddedModEnvelope { group, prev_len } => f
-                .debug_struct("AddedModEnvelope")
-                .field("group", group)
-                .field("prev_len", prev_len)
-                .finish(),
-            Self::GroupModEnvelope {
-                group,
-                envelope_index,
-                ..
-            } => f
-                .debug_struct("GroupModEnvelope")
-                .field("group", group)
-                .field("envelope_index", envelope_index)
-                .finish(),
-            Self::RemovedModEnvelope {
-                group,
-                envelope_index,
-                prev_mods,
-                ..
-            } => f
-                .debug_struct("RemovedModEnvelope")
-                .field("group", group)
-                .field("envelope_index", envelope_index)
-                .field("prev_mods", &prev_mods.len())
-                .finish(),
-            Self::AddedMacro { macro_index } => f
-                .debug_struct("AddedMacro")
-                .field("macro_index", macro_index)
-                .finish(),
-            Self::RemovedMacro { macro_index, .. } => f
-                .debug_struct("RemovedMacro")
-                .field("macro_index", macro_index)
-                .finish(),
-            Self::MacroState { macro_index, .. } => f
-                .debug_struct("MacroState")
-                .field("macro_index", macro_index)
-                .finish(),
-        }
-    }
+    /// Complete macro list before `AddMacro` / `RemoveMacro` / `BindMacro` (no engine reinstall).
+    Macros(Vec<EditorMacro>),
+    /// Full lossless part snapshot (`Arc<Plan>` + mixer/editor/script state) for
+    /// structural, rack, modulation, loop, MPE, and script-compile edits.
+    Full(Box<AbSnapshot>),
 }
 
 impl BeforeSnapshot {
@@ -402,122 +77,20 @@ impl BeforeSnapshot {
     pub fn estimated_bytes(&self) -> usize {
         let base = size_of::<Self>();
         match self {
-            Self::Op(_)
-            | Self::GroupMix { .. }
-            | Self::AddedModRoute { .. }
-            | Self::AddedGroup { .. }
-            | Self::AddedZone { .. }
-            | Self::AddedBus { .. }
-            | Self::AddedLfo { .. }
-            | Self::AddedModEnvelope { .. }
-            | Self::AddedMacro { .. } => base,
-            Self::EffectSlot { orphaned_mods, .. } => {
-                base + orphaned_mods.len() * size_of::<(usize, usize, ir::Mod)>()
-            }
-            Self::MovedEffect { prev_mods, .. } => {
-                base + prev_mods
+            Self::Op(_) | Self::GroupMix { .. } => base,
+            Self::Macros(macros) => {
+                base + macros
                     .iter()
-                    .map(|(_, v)| v.len() * size_of::<ir::Mod>())
+                    .map(|m| size_of::<EditorMacro>() + m.name.len() + m.bindings.len() * 64)
                     .sum::<usize>()
             }
-            Self::ZoneLoop { previous, .. } => {
-                base + previous
-                    .as_ref()
-                    .map_or(0, |l| l.len() * size_of::<kontra_engine::Loop>())
-            }
-            Self::GroupLfo { .. } | Self::ModRoute { .. } | Self::RemovedModRoute { .. } => {
-                base + size_of::<ir::Mod>()
-            }
-            Self::GroupModEnvelope { envelope, .. } => {
-                base + envelope.points.len() * size_of::<ir::Breakpoint>()
-            }
-            Self::RemovedLfo {
-                prev_mods,
-                prev_shapers,
-                ..
-            } => {
-                base + size_of::<ir::Lfo>()
-                    + prev_mods.len() * size_of::<ir::Mod>()
-                    + prev_shapers
-                        .iter()
-                        .map(|s| size_of::<ir::Transfer>() + s.table.len() * size_of::<f32>())
-                        .sum::<usize>()
-            }
-            Self::RemovedModEnvelope {
-                envelope,
-                prev_mods,
-                prev_shapers,
-                ..
-            } => {
-                base + envelope.points.len() * size_of::<ir::Breakpoint>()
-                    + prev_mods.len() * size_of::<ir::Mod>()
-                    + prev_shapers
-                        .iter()
-                        .map(|s| size_of::<ir::Transfer>() + s.table.len() * size_of::<f32>())
-                        .sum::<usize>()
-            }
-            Self::MpeCurve { prev_groups, .. } => {
-                base + prev_groups
-                    .iter()
-                    .map(|(shapers, mods)| {
-                        shapers
-                            .iter()
-                            .map(|s| size_of::<ir::Transfer>() + s.table.len() * size_of::<f32>())
-                            .sum::<usize>()
-                            + mods.len() * size_of::<ir::Mod>()
-                    })
-                    .sum::<usize>()
-            }
-            Self::ScriptCompile {
-                prev_diagnostics,
-                prev_scripts,
-                prev_bindings,
-                ..
-            } => {
-                base + 2048 * prev_scripts.len().max(1)
-                    + prev_diagnostics.len() * 64
-                    + prev_bindings
-                        .symbols
-                        .iter()
-                        .flatten()
-                        .map(|s| s.len())
-                        .sum::<usize>()
-            }
-            Self::AutoMappedZones {
-                prev_sample_names, ..
-            } => base + prev_sample_names.iter().map(String::len).sum::<usize>(),
-            Self::RemovedGroup {
-                zones, mixer_edits, ..
-            } => {
-                base + size_of::<kontra_engine::Group>()
-                    + mixer_edits.len() * size_of::<crate::state::MixerEdit>()
-                    + zones.len() * (size_of::<kontra_engine::Zone>() + 64)
-            }
-            Self::RemovedZone {
-                sample_name,
-                slices,
-                ..
-            } => {
-                base + size_of::<kontra_engine::Zone>()
-                    + sample_name.len()
-                    + slices.len() * size_of::<u32>()
-            }
-            Self::RemovedBus {
-                group_buses,
-                bus_sends,
-                mixer_edits,
-                ..
-            } => {
-                base + size_of::<kontra_engine::Bus>()
-                    + mixer_edits.len() * size_of::<crate::state::MixerEdit>()
-                    + group_buses.len() * size_of::<usize>()
-                    + bus_sends
-                        .iter()
-                        .map(|s| s.len() * size_of::<ir::BusSend>())
-                        .sum::<usize>()
-            }
-            Self::MacroState { previous, .. } | Self::RemovedMacro { previous, .. } => {
-                base + previous.name.len() + previous.bindings.len() * 64
+            Self::Full(snap) => {
+                base + size_of::<AbSnapshot>()
+                    + snap.plan.groups.len() * size_of::<kontra_engine::Group>()
+                    + snap.plan.zones.len() * size_of::<kontra_engine::Zone>()
+                    + snap.plan.buses.len() * size_of::<kontra_engine::Bus>()
+                    + snap.plan.scripts.len() * 2048
+                    + snap.mixer_edits.len() * size_of::<crate::state::MixerEdit>()
             }
         }
     }
@@ -1570,6 +1143,27 @@ impl PartEditorState {
     #[must_use]
     pub fn is_zone_purged(&self, zone: usize) -> bool {
         self.zone_purged.get(zone).is_some_and(Option::is_some)
+    }
+
+    pub fn ensure_script_slot(&mut self, idx: usize, default_lang: &str) {
+        while self.script_sources.len() <= idx || self.script_languages.len() <= idx {
+            let n = self.script_sources.len().max(self.script_languages.len()) + 1;
+            if self.script_names.len() < n {
+                self.script_names.push(format!("Slot {n}"));
+            }
+            if self.script_languages.len() < n {
+                self.script_languages.push(default_lang.to_owned());
+            }
+            if self.script_sources.len() < n {
+                self.script_sources.push(String::new());
+            }
+            if self.script_bypassed.len() < n {
+                self.script_bypassed.push(false);
+            }
+            if self.script_diagnostics.len() < n {
+                self.script_diagnostics.push(Vec::new());
+            }
+        }
     }
 
     /// Records an edit delta into the `moose_core::undo::History`-backed log
