@@ -153,6 +153,8 @@ pub struct Capture {
     levels: Box<[Level]>,
     /// Whether a script switched each group's round robin on.
     cycles: Box<[bool]>,
+    /// The controllers the scripts' controls set.
+    sent: kontra_engine::Sent,
     at: Cursor,
 }
 
@@ -295,6 +297,7 @@ impl Capture {
             groups: 0,
             levels: Box::default(),
             cycles: Box::default(),
+            sent: kontra_engine::Sent::default(),
             at: Cursor::Start,
         })
     }
@@ -399,6 +402,7 @@ impl Capture {
         for (cycling, now) in self.cycles.iter_mut().zip(engine.group_cycles()) {
             *cycling = now == Some(true);
         }
+        self.sent = *engine.sent_controllers();
         for (slot, (seen, fresh)) in (0u8..).zip(self.seen.iter_mut().zip(self.fresh.iter_mut())) {
             let now = engine.vm(slot).map(kontra_engine::Vm::runs);
             *fresh = now.is_none() || *seen != now;
@@ -473,6 +477,13 @@ impl Capture {
         (self.at == Cursor::Done && self.cycles.contains(&true)).then(|| self.cycles.to_vec())
     }
 
+    /// The controllers the scripts' controls had set when it was read, with
+    /// their values; `None` before a read.
+    #[must_use]
+    pub fn controllers(&self) -> Option<Vec<(u8, u8)>> {
+        (self.at == Cursor::Done).then(|| self.sent.iter().collect())
+    }
+
     pub(crate) fn is_at_start(&self) -> bool {
         self.at == Cursor::Start
     }
@@ -532,11 +543,12 @@ pub(crate) fn landed(
     spare: &mut Option<Box<Capture>>,
 ) {
     // A group that loaded or purged after its script ran changes the capture
-    // with no script running since.
-    let purges_moved = latest
+    // with no script running since, and so does a played controller that a
+    // control had set.
+    let moved = latest
         .as_deref()
-        .is_none_or(|l| (l.groups, l.purged) != (c.groups, c.purged));
-    if c.at == Cursor::Done && (c.fresh.contains(&true) || purges_moved) {
+        .is_none_or(|l| (l.groups, l.purged, l.sent) != (c.groups, c.purged, c.sent));
+    if c.at == Cursor::Done && (c.fresh.contains(&true) || moved) {
         c.keep(latest.as_deref_mut());
         *spare = latest.replace(c);
     } else {

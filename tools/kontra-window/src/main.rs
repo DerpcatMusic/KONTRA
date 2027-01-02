@@ -55,6 +55,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             groups_purged: None,
             group_levels: None,
             group_cycles: None,
+            controllers: Vec::new(),
         }]);
         let params = plugin.params_arc();
         if let Ok(mut s) = params.saved.write() {

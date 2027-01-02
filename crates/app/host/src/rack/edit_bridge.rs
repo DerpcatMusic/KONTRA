@@ -1456,10 +1456,12 @@ impl Rack {
         edits: &[crate::state::MixerEdit],
     ) {
         self.drain_captures();
+        let controllers = self.saved_controllers(part);
         let Some(p) = self.part_mut(part) else { return };
         if p.script.latest.is_some() {
             p.script.loaded = p.script.saved();
         }
+        p.script.controllers = controllers;
         self.refresh_lua_inputs(part, &mut plan);
         #[cfg(feature = "compat")]
         let Some(p) = self.part(part) else { return };
@@ -1500,6 +1502,7 @@ impl Rack {
             }
             engine.restore_group_levels(&levels);
         }
+        engine.restore_sent(&p.script.controllers);
         super::requests::init_tables(&mut engine, &self.store.client());
         p.script.restore_controls(&mut engine);
         let plan = Arc::clone(engine.plan());
@@ -5591,6 +5594,25 @@ mod lane_d_tests {
             (rack.parts[0].as_ref().unwrap().plan.as_ref().unwrap().zones[0].gain - 0.42).abs()
                 < 1e-6
         );
+    }
+
+    #[test]
+    fn an_edit_that_builds_the_part_again_keeps_the_controllers_its_dials_sent() {
+        let (mut rack, mut audio) = build_rack_with_sine("edit_controllers");
+        pump(&mut rack, &mut audio, 3);
+        let p = rack.parts[0].as_mut().unwrap();
+        p.script.latest = None;
+        p.script.controllers = vec![(100, 30)];
+        let plan = p.plan.clone().unwrap();
+        rack.reinstall_part_plan(0, plan);
+        let engine = std::iter::from_fn(|| rack.channels.commands.recv())
+            .find_map(|cmd| match cmd {
+                Command::Install { engine, .. } => Some(engine),
+                _ => None,
+            })
+            .expect("rebuilt engine");
+        assert!(engine.sent_controllers().iter().eq([(100, 30)]));
+        assert_eq!(rack.saved_controllers(0), [(100, 30)]);
     }
 
     #[test]

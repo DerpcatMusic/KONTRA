@@ -198,6 +198,11 @@ pub struct SavedPart {
     /// scripts switched one on ([`kontra_engine::ir::Group::cycling`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_cycles: Option<Vec<bool>>,
+    /// MIDI controllers the part's own controls set, each with its value, kept
+    /// as [`Self::groups_purged`] is: a dial that only sends a controller does
+    /// not send it again on reopen.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub controllers: Vec<(u8, u8)>,
 }
 
 impl SavedPart {
@@ -229,6 +234,7 @@ impl SavedPart {
             groups_purged: None,
             group_levels: None,
             group_cycles: None,
+            controllers: Vec::new(),
         }
     }
 }
@@ -597,6 +603,7 @@ impl Rack {
             groups_purged: self.saved_purges(part),
             group_levels: self.saved_levels(part),
             group_cycles: self.saved_cycles(part),
+            controllers: self.saved_controllers(part),
         })
     }
 

@@ -469,6 +469,11 @@ fn read_instrument(
     );
     built.offers = Some(compute_offers(&built.loaded.diagnostics, &job.roots));
     built.levels = restored;
+    if scripts_override.is_none()
+        && let Some((p, _)) = restore
+    {
+        built.controllers.clone_from(&p.controllers);
+    }
     Ok(built)
 }
 

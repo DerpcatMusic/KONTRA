@@ -85,6 +85,31 @@ impl Engine {
         for vm in self.vms.iter_mut().flatten() {
             vm.reset_state();
         }
+        // They were the old values' settings.
+        self.sent.clear();
+    }
+
+    /// The controllers the scripts' controls set, for a project to save.
+    #[must_use]
+    pub fn sent_controllers(&self) -> &crate::Sent {
+        &self.sent
+    }
+
+    /// Sets the controllers [`Self::sent_controllers`] gave again, now that the
+    /// scripts have initialised. No script hears them, and the controls tied
+    /// to one stay where they were saved. Not real-time.
+    pub fn restore_sent(&mut self, saved: &[(u8, u8)]) {
+        for &(cc, value) in saved.iter().filter(|s| crate::Sent::keeps(s.0)) {
+            let value = value.min(127);
+            self.sent.keep(cc, value);
+            for (ch, ccs) in (0u8..).zip(self.cc_values.iter_mut()) {
+                if let Some(v) = ccs.get_mut(usize::from(cc)) {
+                    *v = value;
+                }
+                self.behaviour.set_cc(ch, cc, value);
+            }
+            self.refresh_all(Some(cc));
+        }
     }
 
     /// `read_persistent_var`: the saved values of the running slot in

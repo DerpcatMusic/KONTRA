@@ -1368,6 +1368,7 @@ impl Engine {
         let Ok(value) = u8::try_from(value.clamp(0, 127)) else {
             return;
         };
+        self.sent.record(&self.running, cc, value);
         for ch in self.cc_values.iter_mut() {
             if let Some(v) = ch.get_mut(usize::from(cc)) {
                 *v = value;

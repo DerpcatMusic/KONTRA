@@ -463,6 +463,9 @@ pub struct ScriptState {
     direct_macros: BTreeMap<u16, f32>,
     // Only saved or explicitly edited levels take precedence over script init.
     level_overrides: Vec<bool>,
+    /// The controllers the part was restored with, saved again until its
+    /// scripts are first read.
+    controllers: Vec<(u8, u8)>,
     pub vars: Vec<crate::persist::Vars>,
     pub loaded: Vec<Vec<String>>,
     pub slots: Vec<usize>,
@@ -822,6 +825,8 @@ pub(crate) struct Built {
     drum_kit_face: Option<kontra_ui_model::Interface>,
     /// A saved project's group levels; empty for a fresh load.
     levels: Vec<kontra_engine::Level>,
+    /// A saved project's controllers; empty for a fresh load.
+    controllers: Vec<(u8, u8)>,
     /// Missing-sample relink offers precomputed off the rack lock by the loader thread.
     offers: Option<loader::MissingOffers>,
 }
@@ -2560,6 +2565,19 @@ impl Rack {
         }
     }
 
+    /// The controllers `part`'s own controls set, with their values, as of the
+    /// last [`Rack::tick`].
+    #[must_use]
+    pub fn saved_controllers(&self, part: usize) -> Vec<(u8, u8)> {
+        let Some(p) = self.part(part) else {
+            return Vec::new();
+        };
+        let latest = p.script.latest.as_deref();
+        latest
+            .and_then(crate::persist::Capture::controllers)
+            .unwrap_or_else(|| p.script.controllers.clone())
+    }
+
     /// Saved script values for `part` as of the last [`Rack::tick`].
     #[must_use]
     pub fn saved_scripts(&self, part: usize) -> Vec<Vec<String>> {
@@ -2756,6 +2774,7 @@ impl Rack {
             ample_face,
             drum_kit_face,
             levels: Vec::new(),
+            controllers: Vec::new(),
             offers: None,
         }
     }
@@ -2782,6 +2801,7 @@ impl Rack {
             ample_face,
             drum_kit_face,
             levels,
+            controllers,
             offers,
         } = built;
         let tuning = tuning?;
@@ -2836,6 +2856,7 @@ impl Rack {
         // The scripts have initialised: one that always sets a level on load
         // (a mic it starts silent) would otherwise undo the saved one.
         engine.restore_group_levels(&levels);
+        engine.restore_sent(&controllers);
         requests::init_tables(&mut engine, &self.store.client());
         let near = source.as_deref().or(path.as_deref());
         #[cfg(feature = "compat")]
@@ -2987,6 +3008,7 @@ impl Rack {
             script: ScriptState {
                 tuning: tuning.map(Box::new),
                 level_overrides,
+                controllers,
                 #[cfg(feature = "compat")]
                 direct_macros,
                 vars: loaded.persist,
