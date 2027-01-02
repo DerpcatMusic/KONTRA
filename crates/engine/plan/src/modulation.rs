@@ -41,6 +41,8 @@ impl EnvScale {
 pub struct FlexMod {
     /// Additive stage level offset (`fm7_level1..8`).
     pub level: [f32; 8],
+    /// Multiplicative stage level scale, for routes with a gain law (`1.0` = unity).
+    pub level_scale: [f32; 8],
     /// Multiplicative stage time scale (`fm7_time1..8`, `1.0` = unity).
     pub time: [f32; 8],
     /// Additive stage slope/curve offset (`fm7_slope1..8`).
@@ -50,9 +52,19 @@ pub struct FlexMod {
 impl FlexMod {
     pub const IDENTITY: Self = Self {
         level: [0.0; 8],
+        level_scale: [1.0; 8],
         time: [1.0; 8],
         slope: [0.0; 8],
     };
+
+    /// Stage `i`'s authored level with its scale and offset applied.
+    fn level_at(&self, i: usize, level: f32) -> f32 {
+        let scaled = level * self.level_scale.get(i).copied().unwrap_or(1.0);
+        match self.level.get(i).copied().unwrap_or(0.0) {
+            0.0 => scaled,
+            offset => (scaled + offset).clamp(-1.0, 1.0),
+        }
+    }
 
     /// Applies one FlexEnv stage route (`FlexStageLevel`/`Time`/`Slope`).
     pub fn apply_route(
@@ -64,10 +76,15 @@ impl FlexMod {
     ) {
         match r.target {
             ir::ParamAddr::FlexStageLevel { stage, .. } => {
-                if let Some(dst) = self.level.get_mut(usize::from(stage))
+                let stage = usize::from(stage);
+                if let (Some(offset), Some(scale)) =
+                    (self.level.get_mut(stage), self.level_scale.get_mut(stage))
                     && let Some(x) = eval_unit(r.source)
                 {
-                    *dst += x * r.depth;
+                    match r.law {
+                        ir::RouteLaw::Gain(curve) => *scale *= curve.gain(r.depth, x),
+                        _ => *offset += x * r.depth,
+                    }
                 }
             }
             ir::ParamAddr::FlexStageTime { stage, .. } => {
@@ -513,12 +530,7 @@ pub fn breakpoints_scaled_tempo_flex(
         } else {
             level
         };
-        let dl = flex.level.get(i).copied().unwrap_or(0.0);
-        if dl != 0.0 {
-            (l + dl).clamp(-1.0, 1.0)
-        } else {
-            l
-        }
+        flex.level_at(i, l)
     };
     let held_curve = |i: usize, curve: f32| -> f32 {
         let dc = flex.slope.get(i).copied().unwrap_or(0.0);
@@ -550,14 +562,7 @@ pub fn breakpoints_scaled_tempo_flex(
         after,
         age.held - released,
         |i| rel * flex.time.get(rel_base + i).copied().unwrap_or(1.0).max(0.0),
-        |i, l| {
-            let dl = flex.level.get(rel_base + i).copied().unwrap_or(0.0);
-            if dl != 0.0 {
-                (l + dl).clamp(-1.0, 1.0)
-            } else {
-                l
-            }
-        },
+        |i, l| flex.level_at(rel_base + i, l),
         |i, c| c + flex.slope.get(rel_base + i).copied().unwrap_or(0.0),
     )
     .0
