@@ -2,34 +2,28 @@
 //! which keeps running underneath. A stopping fade ends the voice at
 //! silence; any other holds where it arrives until the next.
 
-/// The shape `c(t)` of a fade, `t` 0..=1 of its length. Rising, the gain is
-/// `from + (to − from)·c(t)`; falling, `to + (from − to)·c(1 − t)`, so a
-/// fade out mirrors the fade in.
+/// The shape `c(t)` of a fade, `t` 0..=1 of its length.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FadeCurve {
-    /// `t`.
     #[default]
     Linear,
-    /// `sin(πt/2)`: equal power.
     QuarterSine,
-    /// `(1 − cos πt)/2`.
     HalfCosine,
-    /// `t²`.
     Square,
-    /// `1 − (1 − t)²`.
     InverseSquare,
 }
-
 impl FadeCurve {
     #[inline(always)]
     #[must_use]
     pub fn at(self, t: f32) -> f32 {
-        use std::f32::consts::{FRAC_PI_2, PI};
         let t = t.clamp(0.0, 1.0);
         match self {
             Self::Linear => t,
-            Self::QuarterSine => (FRAC_PI_2 * t).sin(),
-            Self::HalfCosine => 0.5 * (1.0 - (PI * t).cos()),
+            Self::QuarterSine => kontra_dsp_core::math::fast_quarter_sine_f32(t),
+            Self::HalfCosine => {
+                let s = kontra_dsp_core::math::fast_quarter_sine_f32(t);
+                s * s
+            }
             Self::Square => t * t,
             Self::InverseSquare => {
                 let u = 1.0 - t;
@@ -38,19 +32,13 @@ impl FadeCurve {
         }
     }
 }
-
 /// Where a fade goes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FadeTarget {
-    /// To silence, where the voice ends.
     End,
-    /// To this gain (0 silent, 1 full), where the voice plays on.
     Hold(f32),
-    /// To full gain from silence, or from the current gain if already fading in.
     In,
 }
-
-/// The fade gain and where it is going.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Fade {
     level: f32,
@@ -62,9 +50,7 @@ pub(crate) struct Fade {
     stop: bool,
     curve: FadeCurve,
 }
-
 impl Fade {
-    /// Full level, not moving.
     pub(crate) const NONE: Self = Self {
         level: 1.0,
         from: 1.0,
@@ -75,16 +61,11 @@ impl Fade {
         stop: false,
         curve: FadeCurve::Linear,
     };
-
-    /// Silent, not moving: where a voice that fades in from its start begins.
     pub(crate) const SILENT: Self = Self {
         level: 0.0,
         to: 0.0,
         ..Self::NONE
     };
-
-    /// Ramps from where it is to `target` over `frames` (at least 2) along
-    /// `curve`. An ending fade is final: a later one may only end it sooner.
     pub(crate) fn start(&mut self, target: FadeTarget, frames: u32, curve: FadeCurve) {
         let frames = frames.max(2);
         let (to, stop) = match target {
@@ -96,11 +77,7 @@ impl Fade {
         if self.stop && !(stop && frames < self.left) {
             return;
         }
-        // Kontakt `fade_in`: starting a fade-in on a
-        // voice that is not already mid-fade-in resets its level to 0 first.
         let mid_fade_in = !self.stop && self.left > 0 && self.to > self.from;
-        // Already silent when asked to end: finish on the next frame instead
-        // of holding the voice slot open for a silent fade-out on rapid repeats.
         if stop && !mid_fade_in && self.level <= 0.0 {
             *self = Self {
                 level: 0.0,
@@ -131,13 +108,10 @@ impl Fade {
             ..*self
         };
     }
-
     #[inline(always)]
     pub(crate) fn level(&self) -> f32 {
         self.level
     }
-
-    /// The gain `frame` frames into the ramp, along `curve`.
     #[inline(always)]
     fn gain_at(&self, curve: FadeCurve, frame: u32) -> f32 {
         let t = frame as f32 * self.inv_frames;
@@ -147,8 +121,6 @@ impl Fade {
             self.to + (self.from - self.to) * curve.at(1.0 - t)
         }
     }
-
-    /// The gain for the next frame.
     #[inline(always)]
     pub(crate) fn next(&mut self) -> f32 {
         if self.left > 0 {
@@ -160,9 +132,7 @@ impl Fade {
         }
         self.level
     }
-
-    /// Multiplies `levels` by the gains [`Self::next`] would return, in turn
-    /// and bit for bit. A loop per polynomial curve, so each vectorizes.
+    #[inline(never)]
     pub(crate) fn scale(&mut self, levels: &mut [f32]) {
         match self.curve {
             FadeCurve::Linear => self.scale_along(FadeCurve::Linear, levels),
@@ -171,10 +141,8 @@ impl Fade {
             curve => self.scale_along(curve, levels),
         }
     }
-
     #[inline(always)]
     fn scale_along(&mut self, curve: FadeCurve, levels: &mut [f32]) {
-        // The ramp's last frame is exactly `to`: that one and any after step.
         let ramp = levels.len().min(self.left.saturating_sub(1) as usize);
         let (head, tail) = levels.split_at_mut(ramp);
         let (fade, played) = (*self, self.frames - self.left);
@@ -189,17 +157,13 @@ impl Fade {
             *level *= self.next();
         }
     }
-
-    /// No ramp in flight: each frame returns the same level.
     #[inline(always)]
     pub(crate) fn settled(&self) -> bool {
         self.left == 0
     }
-
     pub(crate) fn is_ending(&self) -> bool {
         self.stop
     }
-
     pub(crate) fn live_frames(&self, requested: usize) -> usize {
         if self.stop {
             requested.min(self.left.max(1) as usize)
@@ -207,8 +171,6 @@ impl Fade {
             requested
         }
     }
-
-    /// Whether a stopping fade has reached silence.
     #[inline(always)]
     pub(crate) fn ended(&self) -> bool {
         self.stop && self.left == 0

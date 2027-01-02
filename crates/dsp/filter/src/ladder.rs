@@ -104,11 +104,35 @@ impl Ladder {
         {
             return;
         }
+        let (params, state) = self.batch_parts(gain);
+        kontra_dsp_core::simd::filter::ladder_block(
+            io,
+            state,
+            params.a,
+            params.k_in,
+            params.k_held,
+            params.inv_1pgc,
+            params.gcm1,
+            params.gc_r2m1,
+            params.w,
+            params.gain,
+        );
+        flush(self.state.as_flattened_mut());
+    }
+
+    #[inline]
+    pub(crate) fn batch_parts(
+        &mut self,
+        gain: f64,
+    ) -> (
+        kontra_dsp_core::simd::filter::LadderVoiceParams,
+        &mut [[f64; 5]; 2],
+    ) {
         let (g, k) = (self.g, self.q * FEEDBACK);
         let inv_1pg = 1.0 / (1.0 + g);
         let a = g * inv_1pg;
         let out = compensation(self.q, self.row);
-        let [w0, w1, w2, w3, w4] = WEIGHTS
+        let w = WEIGHTS
             .get(self.row)
             .copied()
             .unwrap_or_default()
@@ -117,24 +141,19 @@ impl Ladder {
         let a2 = a * a;
         let a4 = a2 * a2;
         let k_inv = k / (1.0 + k * a4);
-        let k_in = k_inv * a4;
-        let k_held = k_inv * inv_1pg;
-        let inv_1pgc = 1.0 / (1.0 + gc);
-        let gcm1 = gc - 1.0;
-        let gc_r2m1 = gc * CORRECTION_R2M1;
-        kontra_dsp_core::simd::filter::ladder_block(
-            io,
+        (
+            kontra_dsp_core::simd::filter::LadderVoiceParams {
+                a,
+                k_in: k_inv * a4,
+                k_held: k_inv * inv_1pg,
+                inv_1pgc: 1.0 / (1.0 + gc),
+                gcm1: gc - 1.0,
+                gc_r2m1: gc * CORRECTION_R2M1,
+                w,
+                gain,
+            },
             &mut self.state,
-            a,
-            k_in,
-            k_held,
-            inv_1pgc,
-            gcm1,
-            gc_r2m1,
-            [w0, w1, w2, w3, w4],
-            gain,
-        );
-        flush(self.state.as_flattened_mut());
+        )
     }
 
     #[must_use]

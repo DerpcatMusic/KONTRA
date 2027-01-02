@@ -5,7 +5,7 @@ use kontra_stream::{Mix, StreamClient};
 use crate::resample::{
     BANK_PHASES, ExactRow, SincBank, hermite_stereo, sinc_half_for, sinc_params,
 };
-use crate::zone::{Loops, Region};
+use crate::zone::{Loop, Region};
 use crate::{SCRATCH, Scratch};
 
 /// Resampling law for ordinary sample voices.
@@ -61,6 +61,42 @@ impl Ramp {
     }
 }
 
+/// Single-run forward offset when `lo >= 0` stays inside a non-crossfaded 0/1-loop region.
+#[inline(always)]
+pub(crate) fn simple_forward_pos(
+    region: &Region,
+    loops: &[Loop],
+    lo: i64,
+    len: usize,
+    released: Option<u64>,
+) -> Option<u64> {
+    if region.reverse || lo < 0 {
+        return None;
+    }
+    let (pos, n) = (lo as u64, len as u64);
+    let p = region.start.saturating_add(pos);
+    if loops.is_empty() {
+        return (p.saturating_add(n) <= region.end).then_some(p);
+    }
+    let [l] = loops else { return None };
+    if l.alternating
+        || l.count != 0
+        || (l.until_release && released.is_some())
+        || l.start >= l.end
+        || l.start < region.start
+        || l.end > region.end
+    {
+        return None;
+    }
+    let safe_end = l.end - l.crossfade.min(l.end - l.start).min(l.start);
+    let mapped = if p < l.end {
+        p
+    } else {
+        l.start + (p - l.start) % (l.end - l.start)
+    };
+    (mapped.saturating_add(n) <= safe_end).then_some(mapped)
+}
+
 /// Fills `window` with the source frames from unrolled position `lo` on:
 /// each run of the loops read (reversed when it plays backwards), its
 /// crossfade blended in, silence where no run reaches. Returns the frames
@@ -68,13 +104,21 @@ impl Ramp {
 pub(crate) fn fill_window(
     region: &Region,
     client: &StreamClient,
-    (loops, released, mix): (&Loops, Option<u64>, Option<&Mix>),
+    (loops, released, mix): (&[Loop], Option<u64>, Option<&Mix>),
     lo: i64,
     partner: &mut [[f32; 2]],
-    [main, blend_cache]: &mut [Box<kontra_stream::Decoded>; 2],
+    (main, blend_cache): (
+        &mut kontra_stream::Decoded,
+        &mut Box<kontra_stream::Decoded>,
+    ),
     window: &mut [[f32; 2]],
 ) -> u32 {
     let sample = &region.sample;
+    if let Some(sp) = simple_forward_pos(region, loops, lo, window.len(), released) {
+        return sample
+            .read_cached(client, sp, window, mix, Some(main))
+            .missing;
+    }
     let mut missing = 0;
     // Runs tile the window from the first one's offset; each read writes
     // all its frames, so only what no run covers needs zeroing.
@@ -104,7 +148,7 @@ pub(crate) fn fill_window(
             )
         {
             missing += sample
-                .read_cached(client, xf.partner_low, blend, mix, Some(blend_cache))
+                .read_cached(client, xf.partner_low, blend, mix, Some(&mut **blend_cache))
                 .missing;
             if xf.descending {
                 blend.reverse();

@@ -124,19 +124,24 @@ impl SincBank {
         if !step.is_finite() || step <= 1.0 || step > MAX_STEP + 1e-6 {
             return None;
         }
+        let banks: &'static [Self] = &SINC_BANKS;
         let mut m = ((kontra_dsp_core::math::fast_log2_f32(step as f32) * BANKS_PER_OCTAVE as f32)
             .ceil() as isize)
             .clamp(0, MAX_M as isize) as usize;
         let scaled = step * INV_EDGE_SCALE;
-        while m < MAX_M && SINC_BANKS.get(m).is_some_and(|b| scaled > b.max_step) {
-            m += 1;
+        let mut bank = banks.get(m)?;
+        if scaled > bank.max_step {
+            while m < MAX_M && scaled > bank.max_step {
+                m += 1;
+                bank = banks.get(m)?;
+            }
+        } else if scaled <= bank.min_step {
+            while m > 0 && scaled <= bank.min_step {
+                m -= 1;
+                bank = banks.get(m)?;
+            }
         }
-        while m > 0 && SINC_BANKS.get(m).is_some_and(|b| scaled <= b.min_step) {
-            m -= 1;
-        }
-        SINC_BANKS
-            .get(m)
-            .filter(|b| m < MAX_M || scaled <= b.max_step)
+        (m < MAX_M || scaled <= bank.max_step).then_some(bank)
     }
 
     /// The frame at read offset `frac` in [-½, ½] from the centre of `taps`

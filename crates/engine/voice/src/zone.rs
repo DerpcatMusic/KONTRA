@@ -262,12 +262,49 @@ impl Region {
             .map(|run| (f64::from(run.tune_ratio), run.count as u64))
     }
 
+    #[inline]
     pub(crate) fn locate_with(
         &self,
         loops: &[Loop],
         logical: u64,
         released: Option<u64>,
     ) -> Option<Run> {
+        let plain_run = |first: u64, rem: u64, tune_ratio: f32| Run {
+            first,
+            count: usize::try_from(rem).unwrap_or(usize::MAX),
+            descending: false,
+            tune_ratio,
+            fade: None,
+        };
+        if !self.reverse {
+            if loops.is_empty() {
+                let rest = self.end.saturating_sub(self.start);
+                return (logical < rest)
+                    .then(|| plain_run(self.start + logical, rest - logical, 1.0));
+            }
+            if let [l] = loops
+                && !l.alternating
+                && l.count == 0
+                && !l.until_release
+                && l.crossfade == 0
+                && l.start < l.end
+                && l.start >= self.start
+                && l.end <= self.end
+            {
+                let pre = l.end - self.start;
+                if logical < pre {
+                    return Some(plain_run(self.start + logical, pre - logical, 1.0));
+                }
+                let turn = l.end - l.start;
+                let u = (logical - pre) % turn;
+                let tune = if l.tune_ratio > 0.0 && l.tune_ratio.is_finite() {
+                    l.tune_ratio
+                } else {
+                    1.0
+                };
+                return Some(plain_run(l.start + u, turn - u, tune));
+            }
+        }
         let mirror = self.reverse.then(|| self.sample.frames().max(self.end));
         let (r_start, r_end) = match mirror {
             Some(total) => (total - self.end, total - self.start),
@@ -360,12 +397,27 @@ impl Region {
     }
 
     /// Whether logical position `logical` is past everything the region plays.
+    #[inline]
     pub(crate) fn finished_with(
         &self,
         loops: &[Loop],
         logical: f64,
         released: Option<u64>,
     ) -> bool {
+        if !self.reverse {
+            if loops.is_empty() {
+                return (logical as u64) >= self.end.saturating_sub(self.start);
+            }
+            if let [l] = loops
+                && l.count == 0
+                && (!l.until_release || released.is_none())
+                && l.start < l.end
+                && l.start >= self.start
+                && l.end <= self.end
+            {
+                return false;
+            }
+        }
         self.locate_with(loops, logical as u64, released).is_none()
     }
 

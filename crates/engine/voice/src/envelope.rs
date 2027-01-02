@@ -11,32 +11,20 @@
 pub struct Ahdsr {
     pub attack: u32,
     pub hold: u32,
-    /// Frames from full level to sustain.
     pub decay: u32,
     pub sustain: f32,
-    /// Frames from the level at key-up to silence.
     pub release: u32,
-    /// Shape of the attack: 0 is linear, positive starts slowly.
     pub attack_shape: f32,
-    /// Shape of the decay.
     pub decay_shape: f32,
-    /// Shape of the release.
     pub release_shape: f32,
-    /// Silent frames at the start of an attack, taken out of its length.
     pub lag: u32,
-    /// Silent frames before the attack, even if the attack is instantaneous.
     pub delay: u32,
-    /// Silent-wait frames after release trigger before the release fade starts.
     pub release_delay: u32,
-    /// The gain is `floor + depth·level` while the envelope runs.
     pub floor: f32,
     pub depth: f32,
-    /// AHD-only one-shot mode: ignores key-up, decays to 0, and ends after decay.
     pub one_shot: bool,
 }
-
 impl Ahdsr {
-    /// No shaping: full level at once, sustain at 1, a short click guard on release.
     pub const GATE: Self = Self {
         attack: 0,
         hold: 0,
@@ -54,13 +42,10 @@ impl Ahdsr {
         one_shot: false,
     };
 }
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Stage {
     Delay(u32),
     Attack,
-    /// Retriggered attack ramping effective output gain directly (used when the
-    /// captured release gain starts below `settings.floor` or `depth == 0`).
     RetriggerAttack,
     Hold(u32),
     Decay,
@@ -70,8 +55,6 @@ enum Stage {
     Release,
     Off,
 }
-
-/// A moving stage: `level = from + scale·(state − 1)`, `state *= step` per frame.
 #[derive(Clone, Copy, Debug)]
 struct Segment {
     from: f32,
@@ -81,7 +64,6 @@ struct Segment {
     step: f64,
     left: u32,
 }
-
 impl Segment {
     const IDLE: Self = Self {
         from: 0.0,
@@ -91,9 +73,7 @@ impl Segment {
         step: 1.0,
         left: 0,
     };
-
     fn new(from: f32, to: f32, frames: u32, shape: f32) -> Self {
-        // Below this the shape is a straight line to f64 precision.
         let k = if shape.abs() < 1e-6 {
             1e-6
         } else {
@@ -108,19 +88,18 @@ impl Segment {
             left: frames,
         }
     }
-
-    /// The next frame's level, and whether the segment ended on it.
     fn next(&mut self) -> (f32, bool) {
         self.left = self.left.saturating_sub(1);
         if self.left == 0 {
             return (self.to, true);
         }
         self.state *= self.step;
-        let level = f64::from(self.from) + self.scale * (self.state - 1.0);
-        (level as f32, false)
+        (
+            (f64::from(self.from) + self.scale * (self.state - 1.0)) as f32,
+            false,
+        )
     }
 }
-
 /// A running amplitude envelope: one gain per frame.
 #[derive(Clone, Copy, Debug)]
 pub struct Envelope {
@@ -128,24 +107,17 @@ pub struct Envelope {
     stage: Stage,
     level: f32,
     segment: Segment,
-    /// Silent frames before the attack moves.
     wait: u32,
 }
-
-/// Smooth sustain-change ramp length when sustain is edited mid-note (~1.3 ms at 48 kHz).
 const SUSTAIN_GLIDE_FRAMES: u32 = 64;
-
 #[inline]
 fn effective_lag(s: Ahdsr) -> u32 {
     if s.attack > s.lag { s.lag } else { 0 }
 }
-
 #[inline]
 fn rescale_left(left: u32, new_total: u32, old_total: u32) -> u32 {
     ((f64::from(left) * f64::from(new_total) / f64::from(old_total.max(1))).round() as u32).max(1)
 }
-
-/// Frames left of a wait resized mid-way from `old` to `new` frames.
 #[inline]
 fn resize_left(left: u32, new: u32, old: u32) -> u32 {
     new.saturating_sub(old.saturating_sub(left))
@@ -416,24 +388,14 @@ impl Envelope {
             Stage::Off => "off",
         }
     }
-
-    /// Updates the release duration (in frames) before [`Self::release`] runs.
     pub fn set_release(&mut self, frames: u32) {
         self.settings.release = frames;
     }
-
-    /// The key-up: the release starts smoothly from the current output gain
-    /// (`floor + depth·level`), avoiding any cliff click when `floor > 0`.
-    /// Ignored in AHD one-shot mode.
     pub fn release(&mut self) {
         if !self.settings.one_shot {
             self.force_release();
         }
     }
-
-    /// Retriggers the envelope smoothly from its current output gain without
-    /// dropping to zero on rapid repeated notes. When already sounding, silent
-    /// pre-attack delay/lag is skipped so the ramp stays continuous.
     pub fn retrigger(&mut self, settings: Ahdsr) {
         let current_gain = self.output_gain();
         self.settings = settings;
@@ -463,7 +425,6 @@ impl Envelope {
             self.stage = Stage::RetriggerAttack;
         }
     }
-
     #[inline(never)]
     fn start_release(&mut self) {
         let s = self.settings;
@@ -471,7 +432,6 @@ impl Envelope {
         self.segment = Segment::new(self.level, 0.0, s.release.max(1), s.release_shape);
         self.stage = Stage::Release;
     }
-
     pub(crate) fn force_release(&mut self) {
         if matches!(
             self.stage,
@@ -479,31 +439,23 @@ impl Envelope {
         ) {
             return;
         }
-        // A note released/choked while still in pre-attack delay never sounded:
-        // end immediately so rapid repeated notes do not tie up voice slots.
         if matches!(self.stage, Stage::Delay(_)) {
-            self.wait = 0;
-            self.level = 0.0;
-            self.stage = Stage::Off;
+            (self.wait, self.level, self.stage) = (0, 0.0, Stage::Off);
             return;
         }
         let s = self.settings;
-        let current_gain = self.output_gain();
+        self.level = self.output_gain();
         self.wait = 0;
-        self.level = current_gain;
         if s.release_delay > 0 {
             self.stage = Stage::ReleaseDelay(s.release_delay);
         } else {
             self.start_release();
         }
     }
-
     #[inline(always)]
     pub(crate) fn level(&self) -> f32 {
         self.level
     }
-
-    /// Current effective output gain, including `floor` and `depth`.
     #[inline]
     pub(crate) fn output_gain(&self) -> f32 {
         match self.stage {
@@ -512,18 +464,13 @@ impl Envelope {
             _ => self.settings.floor + self.settings.depth * self.level,
         }
     }
-
     #[inline(always)]
     pub(crate) fn is_off(&self) -> bool {
         self.stage == Stage::Off
     }
-
     pub(crate) fn is_releasing(&self) -> bool {
         self.stage == Stage::Release
     }
-
-    /// The gain for the next frame: `floor + depth·level` while held/decaying,
-    /// smooth direct ramp to `0.0` during release, silent once off.
     #[inline]
     pub fn tick(&mut self) -> f32 {
         if let Stage::Delay(left) = self.stage {
@@ -541,8 +488,6 @@ impl Envelope {
             std::hint::cold_path();
             return 0.0;
         }
-        // The stage after the step decides the representation: a retrigger
-        // attack that just ended hands over a normalized level.
         if matches!(
             self.stage,
             Stage::ReleaseDelay(_) | Stage::Release | Stage::RetriggerAttack
@@ -595,10 +540,6 @@ impl Envelope {
         }
         (out.len(), false)
     }
-
-    /// Fills `out` with up to `out.len()` consecutive gain frames (equivalent
-    /// to calling [`Self::tick`] repeatedly, stopping right after the frame
-    /// that transitions the envelope to `Stage::Off`). Returns `(written, ended)`.
     pub fn fill_levels(&mut self, out: &mut [f32]) -> (usize, bool) {
         drive_envelope!(
             self, out.len(),
@@ -611,10 +552,6 @@ impl Envelope {
             single: |w, e| if let Some(d) = out.get_mut(w) { *d = e; },
         )
     }
-
-    /// Fuses envelope gain generation with stereo diagonal mixing
-    /// (`dst[i][0] += src[i][0] * (e * gl)`, `dst[i][1] += src[i][1] * (e * gr)`),
-    /// avoiding any intermediate per-frame level buffer. Returns `(written, ended)`.
     #[cfg(not(feature = "trace"))]
     #[inline]
     pub(crate) fn mix_stereo_diag(
@@ -633,7 +570,7 @@ impl Envelope {
                 kontra_dsp_core::simd::mix_scaled_stereo(dc, sc, e * gl, e * gr);
             },
             geom: |w, n, base, scale, step, state| if let (Some(dc), Some(sc)) = (dst.get_mut(w..w + n), src.get(w..w + n)) {
-                mix_geom_4(dc, sc, base, scale, step, state, gl, gr);
+                kontra_dsp_core::simd::mix_geom_env_stereo(dc, sc, [base, scale, step], state, [gl, gr]);
             },
             single: |w, e| if let (Some(d), Some(&[sl, sr])) = (dst.get_mut(w), src.get(w)) {
                 d[0] = d[0].algebraic_add(sl.algebraic_mul(e.algebraic_mul(gl)));
@@ -641,18 +578,33 @@ impl Envelope {
             },
         )
     }
-
-    /// What every [`Self::tick`] returns while it holds its sustain with no
-    /// wait left; None in any other state.
+    #[cfg(not(feature = "trace"))]
+    #[inline]
+    pub(crate) fn fill_stereo_diag(
+        &mut self,
+        dst: &mut [[f32; 2]],
+        gl: f32,
+        gr: f32,
+    ) -> (usize, bool) {
+        let total = dst.len();
+        drive_envelope!(
+            self, total,
+            off: |w| dst.get_mut(w).map_or(w, |d| { *d = [0.0, 0.0]; w + 1 }),
+            delay: |w, t| if let Some(dc) = dst.get_mut(w..w + t) { dc.fill([0.0, 0.0]); },
+            constant: |w, t, e| if let Some(dc) = dst.get_mut(w..w + t) {
+                dc.fill([e * gl, e * gr]);
+            },
+            geom: |w, n, base, scale, step, state| if let Some(dc) = dst.get_mut(w..w + n) {
+                kontra_dsp_core::simd::fill_geom_env_stereo(dc, [base, scale, step], state, [gl, gr]);
+            },
+            single: |w, e| if let Some(d) = dst.get_mut(w) { *d = [e * gl, e * gr]; },
+        )
+    }
     #[inline(always)]
     pub fn held(&self) -> Option<f32> {
         let s = self.settings;
         (self.stage == Stage::Sustain && self.wait == 0).then_some(s.floor + s.depth * s.sustain)
     }
-
-    /// Moves `frames` ticks on in one step while it holds its sustain (each
-    /// tick there only counts down `wait`, then reads the sustain level);
-    /// false, nothing moved, in any other stage.
     #[inline(always)]
     pub fn skip_sustain(&mut self, frames: usize) -> bool {
         if self.stage != Stage::Sustain {
@@ -665,8 +617,6 @@ impl Envelope {
         self.wait = self.wait.saturating_sub(frames);
         true
     }
-
-    /// The next frame's envelope level.
     #[inline(always)]
     fn step(&mut self) -> f32 {
         if self.wait > 0 && self.stage != Stage::Release {
@@ -705,9 +655,6 @@ impl Envelope {
         }
         self.level
     }
-
-    // Stage changes construct the next curve. Keep that work out of the
-    // per-sample recurrence, especially during a fade or a moving gain.
     #[inline(never)]
     fn finish_segment(&mut self) {
         match self.stage {
@@ -722,16 +669,9 @@ impl Envelope {
         }
     }
 }
-
-/// Geometric fill. The state follows the serial `state *= step` recurrence
-/// frame by frame and nothing is fused or reassociated, so a frame's level
-/// depends only on its position in the segment, never on how the host split
-/// the block (block-size invariance; `engine` tests it bit-exactly).
 #[inline]
 fn fill_geom_4(chunk: &mut [f32], base: f64, scale: f64, step: f64, state: &mut f64) {
     let mut st = *state;
-    // Keep the recurrence serial, but expose four independent gain
-    // conversions to the vectorizer without changing any rounding.
     let (quads, tail) = chunk.as_chunks_mut::<4>();
     for quad in quads {
         let a = st * step;
@@ -743,42 +683,6 @@ fn fill_geom_4(chunk: &mut [f32], base: f64, scale: f64, step: f64, state: &mut 
     for d in tail {
         st *= step;
         *d = (base + scale * st) as f32;
-    }
-    *state = st;
-}
-
-/// Fused geometric envelope + stereo diagonal mix. Levels come from the
-/// serial recurrence of [`fill_geom_4`] (eight per batch, so only that one
-/// multiply chain is serial); the mix is plain `d + s·g` per sample. Both are
-/// independent of where the block was split.
-#[cfg(not(feature = "trace"))]
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn mix_geom_4(
-    dst: &mut [[f32; 2]],
-    src: &[[f32; 2]],
-    base: f64,
-    scale: f64,
-    step: f64,
-    state: &mut f64,
-    gl: f32,
-    gr: f32,
-) {
-    let (base, scale, gl, gr) = if gl == gr {
-        (base * f64::from(gl), scale * f64::from(gl), 1.0, 1.0)
-    } else {
-        (base, scale, gl, gr)
-    };
-    let mut st = *state;
-    let mut env = [0.0f32; 8];
-    for (dc, sc) in dst.chunks_mut(8).zip(src.chunks(8)) {
-        let n = dc.len().min(sc.len());
-        let lv = env.get_mut(..n).unwrap_or_default();
-        fill_geom_4(lv, base, scale, step, &mut st);
-        for ((d, &[l, r]), &e) in dc.iter_mut().zip(sc).zip(lv.iter()) {
-            d[0] += l * (e * gl);
-            d[1] += r * (e * gr);
-        }
     }
     *state = st;
 }

@@ -1749,28 +1749,89 @@ mod silent_culling {
     /// A fade in after missing frames runs out under a mute, not after it.
     #[test]
     fn a_declick_does_not_wait_for_a_muted_voice() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct GatedSource {
+            gate: Arc<AtomicBool>,
+        }
+
+        impl kontra_stream::Source for GatedSource {
+            fn read(&self, _first: u64, out: &mut [u8]) -> std::io::Result<()> {
+                while !self.gate.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                let bytes = 0.8f32.to_le_bytes();
+                for chunk in out.as_chunks_mut::<4>().0 {
+                    *chunk = bytes;
+                }
+                Ok(())
+            }
+        }
+
+        struct OpenOnDrop(Arc<AtomicBool>);
+        impl OpenOnDrop {
+            fn open(&self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        impl Drop for OpenOnDrop {
+            fn drop(&mut self) {
+                self.open();
+            }
+        }
+
+        let gate = Arc::new(AtomicBool::new(false));
+        let guard = OpenOnDrop(Arc::clone(&gate));
         let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
         let client = store.client();
-        let region = crate::common::region_fn(&mut store, "declick", 16_384, 0, |_| 0.8).unwrap();
+        let frames = 16_384u64;
+        let sample = store
+            .load(
+                &BlobKey {
+                    file: "declick".into(),
+                    offset: 0,
+                    fmt: crate::common::FMT,
+                },
+                Arc::new(GatedSource { gate }),
+                frames,
+                &[],
+            )
+            .unwrap();
+        let region = Region {
+            mix: None,
+            table: None,
+            sample,
+            start: 0,
+            end: frames,
+            loops: Default::default(),
+            reverse: false,
+        };
         let mut muted = voice(region, 1.0, [[1.0, 0.0], [0.0, 1.0]], Ahdsr::GATE);
         let mut scratch = Scratch::allocate();
         let mut now = 0;
-        let mut render = |voice: &mut Voice, frames: usize| {
+        let mut render = |voice: &mut Voice, frames: usize, settle: bool| {
             let mut out = vec![[0.0f32; 2]; frames];
             voice.render(&mut scratch, &client, now, &mut out);
             now += frames as u64;
-            assert!(client.settle(std::time::Duration::from_secs(5)));
+            if settle {
+                assert!(client.settle(std::time::Duration::from_secs(5)));
+            }
             out
         };
-        render(&mut muted, 64);
+        // Gate stays closed during the first render so the background I/O thread
+        // cannot race ahead and satisfy page 0 before the audio thread misses.
+        render(&mut muted, 64, false);
         assert!(muted.missing_frames() > 0);
-        let rising = render(&mut muted, 32);
+        guard.open();
+        assert!(client.settle(std::time::Duration::from_secs(5)));
+        let rising = render(&mut muted, 32, true);
         assert!(rising[31][0] > 0.0 && rising[31][0] < 0.7, "{rising:?}");
         muted.set_lag(MUTE);
-        render(&mut muted, 1);
-        render(&mut muted, 512);
+        render(&mut muted, 1, true);
+        render(&mut muted, 512, true);
         muted.set_lag([Lag::NONE; kontra_voice::LAGS]);
-        assert_eq!(render(&mut muted, 64), [[0.8; 2]; 64]);
+        assert_eq!(render(&mut muted, 64, true), [[0.8; 2]; 64]);
     }
 
     /// The envelope keeps its rounding when a fade settles inside a chunk:

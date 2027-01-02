@@ -18,92 +18,17 @@ mod wavetable;
 mod window;
 mod zone;
 
-use std::sync::LazyLock;
-
 use crossbeam_queue::ArrayQueue;
-
-pub use window::SampleInterpolation;
+use fade::Fade;
+use kontra_stream::{Mix, Sample, StreamClient};
+use std::sync::LazyLock;
 use window::{
-    Ramp, WindowBuf, fill_window, interpolate_window, window_frames, window_span_with_bank,
+    Ramp, WindowBuf, fill_window, interpolate_window, simple_forward_pos, window_frames,
+    window_span_with_bank,
 };
 
-use kontra_stream::{Mix, Sample, StreamClient};
-
-/// Capacity of the lock-free audio-to-control reclaim ring for retired voice
-/// [`Region`] and [`Table`] handles (prevents `Arc<Sample>` / `Arc<[Loop]>` /
-/// `Arc<Table>` deallocations on the real-time audio thread).
-const RETIRED_RING_CAPACITY: usize = 4096;
-
-enum RetiredPayload {
-    Region(Region),
-    TableArcs(
-        std::sync::Arc<[i16]>,
-        std::sync::Arc<[(u32, u32)]>,
-        Option<std::sync::Arc<[i16]>>,
-    ),
-}
-
-static RETIRED_PAYLOADS: LazyLock<ArrayQueue<RetiredPayload>> =
-    LazyLock::new(|| ArrayQueue::new(RETIRED_RING_CAPACITY));
-
-#[inline]
-fn is_last<T: ?Sized>(arc: &std::sync::Arc<T>) -> bool {
-    std::sync::Arc::strong_count(arc) <= 1
-}
-
-#[inline]
-fn table_would_drop(t: &Table) -> bool {
-    is_last(&t.data) || is_last(&t.spans) || t.quad.as_ref().is_some_and(is_last)
-}
-
-#[inline]
-fn region_would_drop(r: &Region) -> bool {
-    is_last(&r.sample)
-        || r.loops.as_ref().is_some_and(is_last)
-        || r.mix.as_ref().is_some_and(is_last)
-        || r.table
-            .as_ref()
-            .is_some_and(|t| is_last(t) || table_would_drop(t))
-}
-
-#[inline]
-fn retire_region(region: Region) {
-    // Only defer when dropping could free the final `Arc` reference; otherwise
-    // dropping is a wait-free atomic decrement and avoids pinning purged samples.
-    if region_would_drop(&region) {
-        drop(RETIRED_PAYLOADS.push(RetiredPayload::Region(region)));
-    }
-}
-
-#[inline]
-fn retire_table(table: Table) {
-    if table_would_drop(&table) {
-        let arcs = RetiredPayload::TableArcs(table.data, table.spans, table.quad);
-        drop(RETIRED_PAYLOADS.push(arcs));
-    }
-}
-
-/// Drains and drops retired voice [`Region`] / [`Table`] handles off the audio thread.
-/// Returns the number of handles reclaimed.
-pub fn drain_retired() -> usize {
-    let mut n = 0usize;
-    while let Some(item) = RETIRED_PAYLOADS.pop() {
-        match item {
-            RetiredPayload::Region(region) => drop(region),
-            RetiredPayload::TableArcs(data, spans, quad) => drop((data, spans, quad)),
-        }
-        n += 1;
-    }
-    n
-}
-
-/// Number of retired voice handles currently queued for off-thread reclamation.
-#[must_use]
-pub fn retired_len() -> usize {
-    RETIRED_PAYLOADS.len()
-}
-
 pub use envelope::{Ahdsr, Envelope};
+pub use fade::{FadeCurve, FadeTarget};
 pub use granular::{GrainEnvelope, Granular, GranularMode, GranularSpec, MAX_GRAINS};
 pub use oscillator::{OSC_PERIOD, OscWave, Oscillator};
 pub use source_modes::{
@@ -116,6 +41,71 @@ pub use wavetable::{
     CYCLE, Inharmonic, LEVELS, ModOsc, ModOscKind, Osc, PERIOD, Quality, Read, SIZE, Shape, Shaper,
     Side, TOP, Table, Unit, Warp, shape, warp,
 };
+pub use window::SampleInterpolation;
+pub use zone::{Loop, Loops, Region};
+
+const RETIRED_RING_CAPACITY: usize = 4096;
+enum RetiredPayload {
+    Region(Region),
+    TableArcs(
+        std::sync::Arc<[i16]>,
+        std::sync::Arc<[(u32, u32)]>,
+        Option<std::sync::Arc<[i16]>>,
+    ),
+}
+static RETIRED_PAYLOADS: LazyLock<ArrayQueue<RetiredPayload>> =
+    LazyLock::new(|| ArrayQueue::new(RETIRED_RING_CAPACITY));
+
+#[inline]
+fn is_last<T: ?Sized>(arc: &std::sync::Arc<T>) -> bool {
+    std::sync::Arc::strong_count(arc) <= 1
+}
+#[inline]
+fn table_would_drop(t: &Table) -> bool {
+    is_last(&t.data) || is_last(&t.spans) || t.quad.as_ref().is_some_and(is_last)
+}
+#[inline]
+fn region_would_drop(r: &Region) -> bool {
+    is_last(&r.sample)
+        || r.loops.as_ref().is_some_and(is_last)
+        || r.mix.as_ref().is_some_and(is_last)
+        || r.table
+            .as_ref()
+            .is_some_and(|t| is_last(t) || table_would_drop(t))
+}
+#[inline]
+fn retire_region(region: Region) {
+    if region_would_drop(&region) {
+        drop(RETIRED_PAYLOADS.push(RetiredPayload::Region(region)));
+    }
+}
+#[inline]
+fn retire_table(table: Table) {
+    if table_would_drop(&table) {
+        drop(RETIRED_PAYLOADS.push(RetiredPayload::TableArcs(
+            table.data,
+            table.spans,
+            table.quad,
+        )));
+    }
+}
+/// Drains and drops retired voice [`Region`] / [`Table`] handles off the audio thread.
+pub fn drain_retired() -> usize {
+    let mut n = 0usize;
+    while let Some(item) = RETIRED_PAYLOADS.pop() {
+        match item {
+            RetiredPayload::Region(region) => drop(region),
+            RetiredPayload::TableArcs(data, spans, quad) => drop((data, spans, quad)),
+        }
+        n += 1;
+    }
+    n
+}
+/// Number of retired voice handles currently queued for off-thread reclamation.
+#[must_use]
+pub fn retired_len() -> usize {
+    RETIRED_PAYLOADS.len()
+}
 
 pub type HookState = ([f64; 6], [f32; 20], [u64; 3]);
 pub struct HookCtx<'a> {
@@ -138,83 +128,48 @@ pub fn resample_frame(win: &[[f32; 2]], x: f64, hq_step: Option<f64>) -> [f32; 2
         .and_then(|bank| bank.read_at(win, x))
         .unwrap_or_else(|| granular::read_at(win, x, None))
 }
-pub use zone::{Loop, Loops, Region};
 
-use fade::Fade;
-pub use fade::{FadeCurve, FadeTarget};
-
-/// How the host renders: live, where a read never waits, or offline (a
-/// bounce), where a read waits for the sample pages it needs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RenderMode {
     #[default]
     Live,
     Offline,
 }
-
-/// Result of [`Voice::render_pre_amp`]: constant stereo gain or per-frame curve in `amp_out`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PreAmpGain {
     Const([f32; 2]),
     PerFrame,
 }
-
-/// Which side of a voice's amplitude envelope and gain stage an insert callback
-/// runs on ([`Voice::render_through_stages`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VoiceStage {
-    /// Before the amplitude envelope, fade, lag, and voice gain/pan matrix.
     PreAmp,
-    /// After the amplitude envelope, fade, lag, and voice gain/pan matrix.
     PostAmp,
 }
 
-/// Source frames decoded per inner chunk. Bounds per-voice memory, not pitch.
 const SCRATCH: usize = 512;
-/// Source frames a voice decodes ahead in one read, in playback order
-/// (loops unrolled, crossfades blended): chunks slice it instead of
-/// assembling their window from the sample each time.
 const AHEAD: usize = 1024;
-/// A voice whose gain matrix and its target both stay under this (-140 dB)
-/// is culled: it renders nothing, while its cursor, envelope and gain move on.
 const CULL: f32 = 1e-7;
-/// Source frames a culled voice with pre-amp inserts replays through them,
-/// output discarded, when it comes back: their state as if they had run.
 const PREROLL: usize = 2048;
-/// Highest pitch step (source frames per output frame): +4 octaves at 4× rate.
 pub const MAX_STEP: f64 = 64.0;
-/// Output frames of source asked for ahead of the cursor each render.
 pub const LOOKAHEAD: f64 = 8192.0;
-/// One-pole gain smoothing time constant (ms), rate-invariant across host rates.
 const GAIN_SMOOTH_MS: f32 = 1.0;
-/// Micro-declick fade-in duration (ms) after DFD missing frames become resident.
 const MISSING_DECLICK_MS: f32 = 3.0;
-/// Default sample rate assumed by [`Voice::allocate`] until [`Voice::set_sample_rate`] is called.
 const DEFAULT_RATE: u32 = 48_000;
-/// The fastest a stretching voice plays (the stretch law's top).
 const MAX_SPEED: f64 = 8.0;
-/// A stretching voice's grain, output frames (43 ms at 48 kHz).
 const GRAIN: u64 = 2048;
+const TAIL_SILENCE: f32 = 1e-6;
+const TAIL_FRAMES: u32 = 512;
 
 #[inline]
 const fn stretch_grain_len(rate: u32) -> u64 {
     let mult = (rate + DEFAULT_RATE / 2) / DEFAULT_RATE;
     GRAIN * if mult > 1 { mult as u64 } else { 1 }
 }
-/// Silence tail threshold (-120 dBFS) and consecutive frames before culling a releasing voice.
-const TAIL_SILENCE: f32 = 1e-6;
-const TAIL_FRAMES: u32 = 512;
-
-/// Number of frames in the [`MISSING_DECLICK_MS`] fade-in at `rate` Hz (minimum 16 frames).
-#[must_use]
-fn missing_declick_frames(rate: u32) -> u32 {
+fn missing_declick_frames(rate: u32) -> u16 {
     (MISSING_DECLICK_MS * rate.max(1) as f32 / 1000.0)
         .round()
-        .max(16.0) as u32
+        .clamp(16.0, f32::from(u16::MAX)) as u16
 }
-
-/// Per-frame one-pole gain smoothing coefficient for [`GAIN_SMOOTH_MS`] at `rate` Hz.
-#[must_use]
 fn gain_smooth_coef(rate: u32) -> f32 {
     let frames = GAIN_SMOOTH_MS * rate.max(1) as f32 / 1000.0;
     if frames > 1.0 {
@@ -224,30 +179,20 @@ fn gain_smooth_coef(rate: u32) -> f32 {
     }
 }
 
-/// How each output channel (row) takes each source channel (column).
 pub type Gain = [[f32; 2]; 2];
-
-/// How many lagging gains a voice glides, each a one-pole of its own.
 pub const LAGS: usize = 4;
-
-/// A voice's lagging gains ([`Lag`]), multiplied.
 pub type Lags = [Lag; LAGS];
 
-/// A gain gliding as a one-pole toward `gain`, `coef` of the way each frame
-/// (1: at once).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Lag {
     pub gain: f32,
     pub coef: f32,
 }
-
 impl Lag {
     pub const NONE: Self = Self {
         gain: 1.0,
         coef: 1.0,
     };
-
-    /// Toward `gain` with time constant `tau_ms` at `rate`.
     #[must_use]
     pub fn new(gain: f32, tau_ms: f32, rate: u32) -> Self {
         let frames = tau_ms * rate as f32 / 1000.0;
@@ -260,135 +205,115 @@ impl Lag {
     }
 }
 
-/// Everything a voice needs to start, resolved by the engine from the plan.
 #[derive(Clone)]
 pub struct VoiceStart {
     pub region: Region,
-    /// Onset loop shift `[start, length]` as fractions of sample frames (zero
-    /// leaves loops untouched; the caller negates it for a reversed region).
-    /// Applied into [`Voice`]'s inline loop array with zero allocation.
     pub loop_shift: [f32; 2],
-    /// Optional modulated channel matrix overriding [`Region::mix`] at onset.
     pub mix: Option<Mix>,
-    /// Optional modulated wavetable read state overriding [`Table::read`] at onset.
     pub read: Option<Read>,
-    /// Optional real-time synth oscillator overriding sample playback (zero allocation).
     pub oscillator: Option<Oscillator>,
-    /// Optional real-time granular cloud generator reading from `region` (zero allocation).
     pub granular: Option<GranularSpec>,
-    /// Source frames per output frame: pitch and sample-rate ratio together.
     pub step: f64,
     pub gain: Gain,
-    /// Slower gains on top of `gain`: the routes that lag, each its own.
     pub lag: Lags,
     pub envelope: Ahdsr,
-    /// A fade its event asked for before it started; one up to a gain starts
-    /// it from silence.
     pub fade: Option<(FadeTarget, u32, FadeCurve)>,
-    /// Source time per output frame over the pitch's: 1 plays as recorded;
-    /// otherwise the voice stretches time at its own pitch.
     pub speed: f64,
 }
-
-/// What a voice does when its key goes up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyUp {
-    /// Its envelope releases.
     Release,
-    /// It plays on to its end (a one-shot).
     PlayOn,
 }
-
-/// Where a voice is between its start and its end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Life {
-    /// Its key is down.
     Held,
-    /// Its key is up; the engine frame its envelope began releasing (a
-    /// one-shot's never does).
-    Released(Option<u64>),
-    /// Fading out to its end: no longer counted as playing.
-    Ending(Option<u64>),
+    Released,
+    Ending,
 }
 
-pub struct Voice {
-    region: Option<Region>,
-    /// Per-voice inline copies of `region`'s mutable loop/mix/wavetable state
-    /// so [`Region`] stays compact (64 B) while [`Voice::start`] and live
-    /// modulation never allocate on the audio thread.
+const NO_FRAME: u64 = u64::MAX;
+const FLAG_SOURCE_ENGINE: u16 = 1 << 0;
+const FLAG_HAS_MIX: u16 = 1 << 1;
+const FLAG_HAS_TABLE: u16 = 1 << 2;
+const FLAG_HAS_OSC: u16 = 1 << 3;
+const FLAG_GRANULAR: u16 = 1 << 4;
+const FLAG_HAS_HOOK: u16 = 1 << 5;
+const FLAG_HAS_TUNED_LOOP: u16 = 1 << 6;
+const FLAG_CULLED: u16 = 1 << 7;
+const FLAG_WAS_MISSING: u16 = 1 << 8;
+const FLAG_AHEAD_RETRY: u16 = 1 << 9;
+const FLAG_COLD_DIRTY: u16 = 1 << 10;
+const SYNTH_MASK: u16 = FLAG_HAS_TABLE | FLAG_HAS_OSC | FLAG_GRANULAR;
+const CUSTOM_MODE_MASK: u16 = FLAG_SOURCE_ENGINE | FLAG_HAS_HOOK;
+const CLEAR_PAYLOAD_COLD_MASK: u16 = FLAG_HAS_MIX | FLAG_HAS_TABLE | FLAG_HAS_OSC | FLAG_GRANULAR;
+const COLD_ACTIVE_MASK: u16 = CUSTOM_MODE_MASK | CLEAR_PAYLOAD_COLD_MASK;
+
+/// Cold / infrequent per-voice state boxed off the hot [`Voice`] cache lines.
+struct VoiceCold {
     loops: Loops,
     mix: Option<Mix>,
     table: Option<Table>,
     osc: Option<Oscillator>,
     granular_state: Option<Box<Granular>>,
-    granular_active: bool,
+    source_hook: Option<(SourceHookFn, HookState)>,
+    source_engine: Box<SourceModeEngine>,
+    synth_work: Box<SynthWorkBuf>,
+    decoded_blend: Box<kontra_stream::Decoded>,
+    heads: [f64; 2],
+    grain: u64,
+    rate_ratio: f64,
+    offline_wait_timeouts: u64,
+    ahead_retry: i64,
+    life_release_frame: Option<u64>,
+}
+
+/// Hot per-voice state separated from `region` so `render_inner` borrows `&Region` in place.
+struct VoiceCore {
+    loop0: Loop,
+    loop_count: u8,
     interpolation: SampleInterpolation,
-    /// Position at `elapsed == 0`; moved only when the step changes, so the
-    /// cursor is the same whatever block sizes rendered it (rule 3).
+    mode: RenderMode,
+    flags: u16,
+    ahead_len: u16,
+    missing_declick_left: u16,
+    missing_declick_total: u16,
     anchor: f64,
     elapsed: u64,
     step: f64,
-    /// How the step moves from the anchor on (a glide), frame by frame.
     ramp: Ramp,
     gain: Gain,
     target: Gain,
-    /// Per-frame one-pole gain smoothing coefficient derived from the host sample rate.
     gain_smooth: f32,
+    sample_rate: f32,
     lagged: [f32; LAGS],
     lag: Lags,
     env: Envelope,
     fade: Fade,
     life: Life,
-    /// The codec block last decoded for the frames read and for the blend.
-    decoded: [Box<kontra_stream::Decoded>; 2],
-    /// Cursor position of the note's release, once it came.
-    released: Option<u64>,
+    decoded_main: Box<kontra_stream::Decoded>,
+    ahead: Box<[[f32; 2]; AHEAD]>,
+    ahead_lo: i64,
+    ahead_key: u64,
+    released: u64,
     missing: u64,
-    /// See [`VoiceStart::speed`]; the cursor moves at `step · speed`.
     speed: f64,
-    /// Sample rate divided by host sample rate (`zone.sample_rate / host_rate`).
-    rate_ratio: f64,
-    /// Active loop tuning multiplier (1.0 outside tuned loop repeats).
     loop_tune: f64,
-    /// Consecutive frames below `-120 dB` while releasing/ending.
     silent_tail: u32,
-    /// A stretching voice's two read heads, each a pitch-rate cursor that
-    /// restarts at the cursor once a grain, half a grain apart.
-    heads: [f64; 2],
-    /// Frames since the stretch began, which places its grains.
-    grain: u64,
     #[cfg(feature = "trace")]
     last_peak: f32,
-    /// A host's offline render: a read waits for its pages.
-    mode: RenderMode,
-    offline_wait_timeouts: u64,
-    /// Frames decoded ahead ([`AHEAD`]), from unrolled position `ahead_lo`;
-    /// `ahead_len` 0 when they are not valid. They hold for the release
-    /// state they were read with; a new channel matrix clears them.
-    ahead: Box<[[f32; 2]]>,
-    ahead_lo: i64,
-    ahead_len: usize,
-    ahead_key: Option<u64>,
-    /// After a read ahead met frames not yet streamed, chunks before this
-    /// position read their own window.
-    ahead_retry: i64,
-    /// Its last chunk was culled ([`CULL`]).
-    culled: bool,
-    /// True after a DFD cache miss / unresident deferred head produced zeros,
-    /// arming a short half-cosine declick fade-in when resident audio resumes.
-    was_missing: bool,
-    missing_declick_left: u32,
-    missing_declick_total: u32,
-    /// Cached `Region::has_tuned_loop(&self.loops)` computed once in `start`.
-    has_tuned_loop: bool,
-    /// Cursor position and release state at the last DFD prefetch walk.
     last_prefetch_pos: i64,
-    last_prefetch_released: Option<u64>,
-    source_hook: Option<(SourceHookFn, HookState)>,
-    source_engine: Box<SourceModeEngine>,
-    synth_work: Box<SynthWorkBuf>,
-    sample_rate: f32,
+    last_prefetch_released: u64,
+    cold: Box<VoiceCold>,
 }
+
+pub struct Voice {
+    region: Option<Region>,
+    core: VoiceCore,
+}
+
+#[cfg(not(feature = "trace"))]
+const _: () = assert!(std::mem::size_of::<Voice>() <= 512);
 
 /// Buffers reused by voices rendered in turn. Only interpolation
 /// coefficients, independent of the sample and voice, persist across reads.
@@ -496,418 +421,217 @@ macro_rules! record_peak {
     };
 }
 
-impl Voice {
-    #[must_use]
-    pub fn allocate() -> Self {
-        Self::allocate_with_granular(true)
+impl VoiceCore {
+    #[inline(always)]
+    fn has_flag(&self, flag: u16) -> bool {
+        (self.flags & flag) != 0
+    }
+    #[inline(always)]
+    fn set_flag(&mut self, flag: u16, on: bool) {
+        if on {
+            self.flags |= flag;
+        } else {
+            self.flags &= !flag;
+        }
+    }
+    #[inline(always)]
+    fn loops_slice(&self) -> &[Loop] {
+        match self.loop_count {
+            0 => &[],
+            1 => std::slice::from_ref(&self.loop0),
+            _ => self.cold.loops.as_slice(),
+        }
+    }
+    #[inline(always)]
+    fn mix_ref(&self) -> Option<&Mix> {
+        if self.has_flag(FLAG_HAS_MIX) {
+            self.cold.mix.as_ref()
+        } else {
+            None
+        }
+    }
+    #[inline(always)]
+    fn released_opt(&self) -> Option<u64> {
+        (self.released != NO_FRAME).then_some(self.released)
+    }
+    #[inline(always)]
+    fn at(&self, ahead: u64) -> f64 {
+        self.anchor
+            + self.ramp.travel(self.step, self.elapsed + ahead) * self.speed * self.loop_tune
+    }
+    #[inline(always)]
+    fn step(&self) -> f64 {
+        self.ramp.step_at(self.step, self.elapsed) * self.loop_tune
+    }
+    #[inline(always)]
+    fn active_ramp_inc(&self) -> f64 {
+        if self.ramp.per_frame == 0.0 || self.elapsed >= self.ramp.frames {
+            0.0
+        } else {
+            self.ramp.per_frame * self.loop_tune
+        }
+    }
+    #[inline(always)]
+    fn fade_and_lags_settled(&self) -> bool {
+        self.fade.settled() && !self.fade.ended() && self.lags_settled()
+    }
+    #[inline(always)]
+    fn settled(&self) -> bool {
+        self.fade_and_lags_settled()
+            && (self.gain == self.target
+                || self
+                    .gain
+                    .as_flattened()
+                    .iter()
+                    .zip(self.target.as_flattened())
+                    .all(|(&g, &t)| (g + (t - g) * self.gain_smooth).to_bits() == g.to_bits()))
+    }
+    #[inline(always)]
+    fn lags_settled(&self) -> bool {
+        self.lagged
+            .iter()
+            .zip(&self.lag)
+            .all(|(&at, l)| at == l.gain || (at + (l.gain - at) * l.coef).to_bits() == at.to_bits())
+    }
+    #[inline(always)]
+    fn muted(&self, releasing: bool) -> bool {
+        self.lagged_product() == 0.0
+            && self.lags_settled()
+            && (releasing || self.gain == self.target || self.env.held().is_none())
+    }
+    #[inline(always)]
+    fn lagged_product(&self) -> f32 {
+        self.lagged.iter().product()
+    }
+    #[inline]
+    fn tick_lags(&mut self) -> f32 {
+        let mut lagged = 1.0;
+        for (at, l) in self.lagged.iter_mut().zip(&self.lag) {
+            *at += (l.gain - *at) * l.coef;
+            lagged *= *at;
+        }
+        lagged
+    }
+    #[inline]
+    fn scaled_cursor_ramp(&self) -> ((f64, u64, f64), Ramp) {
+        (
+            (self.anchor, self.elapsed, self.step * self.loop_tune),
+            Ramp {
+                per_frame: self.ramp.per_frame * self.loop_tune,
+                frames: self.ramp.frames,
+            },
+        )
     }
 
-    #[must_use]
-    pub fn allocate_with_granular(with_granular: bool) -> Self {
-        // Eagerly initialize static tables and the lock-free reclaim ring off the audio thread.
-        resample::init();
-        let _ = LazyLock::force(&RETIRED_PAYLOADS);
-        Self {
-            region: None,
-            loops: Loops::new(),
-            mix: None,
-            table: None,
-            osc: None,
-            granular_state: with_granular
-                .then(|| Box::new(Granular::new(GranularSpec::default(), DEFAULT_RATE))),
-            granular_active: false,
-            interpolation: SampleInterpolation::Native,
-            anchor: 0.0,
-            elapsed: 0,
-            step: 1.0,
-            ramp: Ramp::NONE,
-            gain: [[0.0; 2]; 2],
-            target: [[0.0; 2]; 2],
-            gain_smooth: gain_smooth_coef(DEFAULT_RATE),
-            lagged: [1.0; LAGS],
-            lag: [Lag::NONE; LAGS],
-            env: Envelope::new(Ahdsr::GATE),
-            fade: Fade::NONE,
-            life: Life::Held,
-            decoded: [kontra_stream::Decoded::new(), kontra_stream::Decoded::new()],
-            released: None,
-            missing: 0,
-            speed: 1.0,
-            rate_ratio: 1.0,
-            loop_tune: 1.0,
-            silent_tail: 0,
-            heads: [0.0; 2],
-            grain: 0,
-            #[cfg(feature = "trace")]
-            last_peak: 0.0,
-            mode: RenderMode::Live,
-            ahead: vec![[0.0; 2]; AHEAD].into_boxed_slice(),
-            ahead_lo: 0,
-            ahead_len: 0,
-            ahead_key: None,
-            ahead_retry: i64::MIN,
-            culled: false,
-            was_missing: false,
-            missing_declick_left: 0,
-            missing_declick_total: missing_declick_frames(DEFAULT_RATE),
-            has_tuned_loop: false,
-            last_prefetch_pos: i64::MIN,
-            source_hook: None,
-            source_engine: SourceModeEngine::allocate(),
-            synth_work: SynthWorkBuf::allocate(),
-            sample_rate: DEFAULT_RATE as f32,
-            last_prefetch_released: None,
-            offline_wait_timeouts: 0,
+    #[inline]
+    fn fill_window_into(
+        &mut self,
+        region: &Region,
+        client: &StreamClient,
+        lo: i64,
+        released: Option<u64>,
+        partner: &mut [[f32; 2]],
+        dst: Option<&mut [[f32; 2]]>,
+    ) -> u32 {
+        let cold = &mut *self.cold;
+        let loops: &[Loop] = match self.loop_count {
+            0 => &[],
+            1 => std::slice::from_ref(&self.loop0),
+            _ => cold.loops.as_slice(),
+        };
+        let mix = if (self.flags & FLAG_HAS_MIX) != 0 {
+            cold.mix.as_ref()
+        } else {
+            None
+        };
+        let target = dst.unwrap_or(&mut *self.ahead);
+        fill_window(
+            region,
+            client,
+            (loops, released, mix),
+            lo,
+            partner,
+            (&mut self.decoded_main, &mut cold.decoded_blend),
+            target,
+        )
+    }
+
+    #[inline]
+    fn clear_payload(&mut self) {
+        let had_cold = self.loop_count > 1 || (self.flags & CLEAR_PAYLOAD_COLD_MASK) != 0;
+        self.loop_count = 0;
+        self.flags &= !(CLEAR_PAYLOAD_COLD_MASK | FLAG_HAS_TUNED_LOOP);
+        self.interpolation = SampleInterpolation::Native;
+        if had_cold {
+            self.clear_payload_cold();
         }
     }
 
-    /// Configures host sample rate for rate-invariant gain smoothing.
-    pub fn set_sample_rate(&mut self, rate: u32) {
-        self.sample_rate = rate.max(1) as f32;
-        self.gain_smooth = gain_smooth_coef(rate);
-        self.missing_declick_total = missing_declick_frames(rate);
+    #[inline(never)]
+    fn clear_payload_cold(&mut self) {
+        self.cold.loops.clear();
+        self.cold.mix = None;
+        if let Some(table) = self.cold.table.take() {
+            retire_table(table);
+        }
+        self.cold.osc = None;
     }
 
-    /// Starts playing. No allocation. The previous region's sample reference is
-    /// dropped here, so the plan must keep its samples alive until it retires.
-    pub fn start(&mut self, start: VoiceStart) {
-        self.ahead_len = 0;
-        self.ahead_retry = i64::MIN;
-        self.culled = false;
-        self.was_missing = false;
-        self.missing_declick_left = 0;
-        self.last_prefetch_pos = i64::MIN;
-        self.last_prefetch_released = None;
-        self.loops.clear();
-        // Capped at inline capacity (8) so the audio thread never spills to the heap.
-        let loops = start.region.loops_slice().iter().take(8);
-        self.loops.extend(loops.copied());
-        if start.loop_shift[0] != 0.0 || start.loop_shift[1] != 0.0 {
-            zone::shift_loops(
-                &mut self.loops,
-                start.region.sample.frames(),
-                start.region.start,
-                start.region.end,
-                start.loop_shift[0],
-                start.loop_shift[1],
+    #[inline(never)]
+    fn start_cold(&mut self, start: &VoiceStart) {
+        let loops = start.region.loops_slice();
+        let count = loops.len().min(8);
+        self.cold.loops.clear();
+        if count > 1 {
+            self.cold.loops.extend(loops.iter().take(count).copied());
+            apply_loop_shift(&mut self.cold.loops, &start.region, start.loop_shift);
+            self.loop0 = self.cold.loops.first().copied().unwrap_or_default();
+        } else if let Some(&l) = loops.first() {
+            self.loop0 = l;
+            apply_loop_shift(
+                std::slice::from_mut(&mut self.loop0),
+                &start.region,
+                start.loop_shift,
             );
         }
-        self.mix = start.mix.or_else(|| start.region.mix.as_deref().copied());
+        self.loop_count = count as u8;
+        self.cold.mix = start.mix.or_else(|| start.region.mix.as_deref().copied());
         if let Some(prev) =
-            std::mem::replace(&mut self.table, start.region.table.as_deref().cloned())
+            std::mem::replace(&mut self.cold.table, start.region.table.as_deref().cloned())
         {
             retire_table(prev);
         }
-        self.osc = start.oscillator;
-        if let Some(osc) = self.osc {
-            let seed =
-                osc.phase.to_bits() ^ start.step.to_bits().rotate_left(19) ^ 0x9E37_79B9_7F4A_7C15;
-            self.synth_work.reset(seed);
+        self.cold.osc = start.oscillator;
+        if let Some(osc) = self.cold.osc {
+            self.cold.synth_work.reset(
+                osc.phase.to_bits() ^ start.step.to_bits().rotate_left(19) ^ 0x9E37_79B9_7F4A_7C15,
+            );
         }
         let rate = self.sample_rate.round().max(1.0) as u32;
-        self.granular_active = start
+        let gran = start
             .granular
-            .zip(self.granular_state.as_mut())
+            .zip(self.cold.granular_state.as_mut())
             .is_some_and(|(spec, g)| {
                 g.reset(spec, rate);
                 true
             });
-        if let (Some(read), Some(table)) = (start.read, self.table.as_mut()) {
+        if let (Some(read), Some(table)) = (start.read, self.cold.table.as_mut()) {
             table.read = read;
         }
-        if let Some(prev) = self.region.replace(start.region) {
-            retire_region(prev);
-        }
-        self.anchor = 0.0;
-        self.elapsed = 0;
-        self.step = clamp_step(start.step);
-        self.ramp = Ramp::NONE;
-        self.gain = start.gain;
-        self.target = start.gain;
-        self.lagged = start.lag.map(|l| l.gain);
-        self.lag = start.lag;
-        self.env = Envelope::new(start.envelope);
-        self.fade = match start.fade {
-            Some((FadeTarget::Hold(level), ..)) if level > 0.0 => Fade::SILENT,
-            _ => Fade::NONE,
-        };
-        self.life = Life::Held;
-        if let Some((target, frames, curve)) = start.fade {
-            self.fade_along(target, frames, curve);
-        }
-        self.released = None;
-        self.missing = 0;
-        self.set_speed(start.speed);
-        self.rate_ratio = 1.0;
-        self.has_tuned_loop = zone::Region::has_tuned_loop(&self.loops);
-        self.loop_tune = 1.0;
-        self.silent_tail = 0;
-        self.heads = [0.0; 2];
-        self.grain = 0;
-        self.source_hook = None;
-        self.interpolation = SampleInterpolation::Native;
-        self.source_engine.deactivate();
-        #[cfg(feature = "trace")]
-        {
-            self.last_peak = 0.0;
-        }
-    }
-
-    /// Retriggers an active voice on a rapid repeated note without hard-resetting
-    /// the amplitude envelope or gain smoother to silence (avoiding step clicks
-    /// while restarting the sample/synth cursor cleanly). No allocation.
-    pub fn retrigger(&mut self, start: VoiceStart) {
-        let (prev_env, prev_gain, prev_lagged, prev_fade) =
-            (self.env, self.gain, self.lagged, self.fade);
-        let active = self.is_active();
-        let (envelope, has_fade) = (start.envelope, start.fade.is_some());
-        self.start(start);
-        if active {
-            (self.env, self.gain, self.lagged) = (prev_env, prev_gain, prev_lagged);
-            self.env.retrigger(envelope);
-            if !has_fade {
-                self.fade = prev_fade;
-            }
-        }
-    }
-
-    /// Sets the amplitude envelope's release duration before [`Self::key_up`].
-    pub fn set_release_frames(&mut self, frames: u32) {
-        self.env.set_release(frames);
-    }
-
-    pub fn release(&mut self) {
-        let at = self.at(0) as u64;
-        self.released = self.released.or(Some(at));
-        self.last_prefetch_pos = i64::MIN;
-        self.env.release();
-    }
-
-    /// Its key went up at engine frame `now`.
-    pub fn key_up(&mut self, now: u64, key_up: KeyUp) {
-        let at = (key_up == KeyUp::Release).then(|| {
-            self.release();
-            now
-        });
-        self.life = match self.life {
-            Life::Ending(_) => Life::Ending(at),
-            _ => Life::Released(at),
-        };
-    }
-
-    /// Ends it through its envelope's release at engine frame `now` (a voice
-    /// stopped by a rule that releases): it no longer counts as playing.
-    /// `true` when this first sets it ending.
-    pub fn end_by_release(&mut self, now: u64) -> bool {
-        let first = !self.is_ending();
-        let at = self.released_at().unwrap_or(now);
-        let position = self.at(0) as u64;
-        self.released = self.released.or(Some(position));
-        self.last_prefetch_pos = i64::MIN;
-        self.env.force_release();
-        self.life = Life::Ending(Some(at));
-        first
-    }
-
-    /// Fades over `frames` to `target`; ending (a stolen or choked voice)
-    /// is click-free, and a fade already ending it ends at the sooner.
-    /// `true` when this fade first sets it ending.
-    pub fn fade(&mut self, target: FadeTarget, frames: u32) -> bool {
-        self.fade_along(target, frames, FadeCurve::Linear)
-    }
-
-    /// As [`Self::fade`], along `curve`.
-    pub fn fade_along(&mut self, target: FadeTarget, frames: u32, curve: FadeCurve) -> bool {
-        self.fade.start(target, frames, curve);
-        let first = target == FadeTarget::End && !self.is_ending();
-        if target == FadeTarget::End {
-            self.life = Life::Ending(self.released_at());
-        }
-        first
-    }
-
-    /// Its key is up (an ending voice's may still be down).
-    #[must_use]
-    pub fn is_released(&self) -> bool {
-        matches!(self.life, Life::Released(_))
-    }
-    /// Fading to its end: it no longer counts as playing.
-    #[must_use]
-    pub fn is_ending(&self) -> bool {
-        matches!(self.life, Life::Ending(_))
-    }
-    /// The engine frame its envelope began releasing.
-    #[must_use]
-    pub fn released_at(&self) -> Option<u64> {
-        match self.life {
-            Life::Held => None,
-            Life::Released(at) | Life::Ending(at) => at,
-        }
-    }
-
-    fn clear_payload(&mut self) {
-        self.loops.clear();
-        self.mix = None;
-        if let Some(table) = self.table.take() {
-            retire_table(table);
-        }
-        self.osc = None;
-        self.granular_active = false;
-        self.interpolation = SampleInterpolation::Native;
-    }
-
-    /// Stops at once, without a release. Routes any active [`Region`] and
-    /// [`Table`] into the lock-free reclaim ring so `Arc` drops never run on
-    /// the audio thread.
-    pub fn kill(&mut self) {
-        if let Some(region) = self.region.take() {
-            retire_region(region);
-        }
-        self.clear_payload();
-    }
-
-    pub fn set_speed(&mut self, speed: f64) {
-        self.speed = if speed.is_finite() {
-            speed.clamp(0.0, MAX_SPEED)
-        } else {
-            1.0
-        };
-    }
-
-    /// Toggles sample playback direction (`playDirection` modulation).
-    /// When flipping mid-note on a non-looped region, mirrors `anchor` inside
-    /// the region span so playback immediately reverses from the current frame.
-    pub fn set_reverse(&mut self, reverse: bool) {
-        let Some(region) = self.region.as_mut() else {
-            return;
-        };
-        if region.reverse == reverse {
-            return;
-        }
-        let span = region.end.saturating_sub(region.start) as f64;
-        if span > 1.0 && self.anchor > 0.0 && self.anchor < span {
-            self.anchor = (span - 1.0 - self.anchor).clamp(0.0, span - 1.0);
-        }
-        region.reverse = reverse;
-        self.last_prefetch_pos = i64::MIN;
-        self.ahead_len = 0;
-        self.ahead_retry = i64::MIN;
-    }
-
-    pub fn set_rate_ratio(&mut self, ratio: f64) {
-        self.rate_ratio = if ratio.is_finite() && ratio > 0.0 {
-            ratio.clamp(0.05, 16.0)
-        } else {
-            1.0
-        };
-    }
-
-    pub fn set_source_hook(&mut self, hook: Option<(SourceHookFn, HookState)>) {
-        self.source_hook = hook;
-    }
-    pub fn set_sample_interpolation(&mut self, interpolation: SampleInterpolation) {
-        self.interpolation = interpolation;
-    }
-
-    pub fn source_hook(&self) -> Option<&HookState> {
-        self.source_hook.as_ref().map(|(_, s)| s)
-    }
-
-    pub fn source_hook_mut(&mut self) -> Option<&mut HookState> {
-        self.source_hook.as_mut().map(|(_, s)| s)
-    }
-
-    /// Configures or deactivates the voice's pre-allocated specialized sampler
-    /// source-mode DSP engine in place (zero allocation or deallocation on RT).
-    pub fn configure_source_mode(&mut self, spec: Option<&SourceModeSpec>) {
-        self.source_engine.configure(spec);
-    }
-
-    /// Updates live parameters of an active source-mode engine in place without
-    /// resetting cursor/phase if the mode matches; otherwise reconfigures.
-    pub fn update_source_mode(&mut self, spec: Option<&SourceModeSpec>) {
-        self.source_engine.update_params(spec);
-    }
-
-    /// Configures Beat Machine in place from a borrowed spec (zero allocation).
-    pub fn configure_beat_machine(&mut self, spec: &BeatMachineSpec) {
-        self.source_engine.configure_beat_machine(spec);
-    }
-
-    /// Updates live Beat Machine parameters in place without resetting playback cursor.
-    pub fn update_beat_machine(&mut self, spec: &BeatMachineSpec) {
-        self.source_engine.update_beat_machine(spec);
-    }
-
-    /// Normalized grain/window phase (`0.0..1.0`) of an active source-mode engine.
-    #[must_use]
-    pub fn source_mode_phase(&self) -> f64 {
-        self.source_engine.grain_phase()
-    }
-    /// Seeds normalized grain/window phase (`0.0..1.0`) for legato handoff.
-    pub fn set_source_mode_phase(&mut self, phase: f64) {
-        self.source_engine.set_grain_phase(phase);
-    }
-
-    /// Returns `true` if a specialized source-mode engine is currently active.
-    #[must_use]
-    pub fn is_source_mode_active(&self) -> bool {
-        self.source_engine.is_active()
-    }
-    /// Mutable access to the active specialized source-mode engine, if any.
-    pub fn source_mode_engine_mut(&mut self) -> Option<&mut SourceModeEngine> {
-        self.source_engine
-            .is_active()
-            .then_some(&mut *self.source_engine)
-    }
-
-    /// Updates host tempo (BPM) for tempo-synced Beat Machine slice playback.
-    pub fn set_tempo_bpm(&mut self, bpm: f64) {
-        self.source_engine.set_tempo_bpm(bpm);
-    }
-    #[must_use]
-    pub fn base_step(&self) -> f64 {
-        self.ramp.step_at(self.step, self.elapsed)
-    }
-
-    pub fn ramp_step_to(&mut self, to: f64, frames: u32) {
-        let (cur, target) = (self.base_step(), clamp_step(to));
-        if frames == 0 || (target - cur).abs() <= 1e-12 {
-            self.set_step(target);
-        } else {
-            self.set_step_ramp(cur, target, frames);
-        }
-    }
-
-    /// Changes pitch from the next frame.
-    pub fn set_step(&mut self, step: f64) {
-        self.anchor = self.at(0);
-        self.elapsed = 0;
-        self.step = clamp_step(step);
-        self.last_prefetch_pos = i64::MIN;
-        self.ramp = Ramp::NONE;
-    }
-
-    /// Changes pitch from the next frame to `from`, moving it linearly frame
-    /// by frame to `to` over `frames` frames and holding there: a glide is
-    /// smooth within a control step, not a stair of them.
-    pub fn set_step_ramp(&mut self, from: f64, to: f64, frames: u32) {
-        self.set_step(from);
-        if frames > 0 {
-            self.ramp = Ramp {
-                per_frame: (clamp_step(to) - self.step) / f64::from(frames),
-                frames: u64::from(frames),
-            };
-        }
-    }
-
-    /// Changes gain, smoothed over a few milliseconds.
-    pub fn set_gain(&mut self, gain: Gain) {
-        self.target = gain;
-    }
-    /// Changes the lagging gain, gliding at its own pace.
-    pub fn set_lag(&mut self, lag: Lags) {
-        self.lag = lag;
+        (self.cold.ahead_retry, self.cold.rate_ratio) = (i64::MIN, 1.0);
+        (self.cold.heads, self.cold.grain) = ([0.0; 2], 0);
+        self.cold.source_hook = None;
+        self.cold.source_engine.deactivate();
+        let flag = |on: bool, bit: u16| if on { bit } else { 0 };
+        self.flags = flag(self.cold.mix.is_some(), FLAG_HAS_MIX)
+            | flag(self.cold.table.is_some(), FLAG_HAS_TABLE)
+            | flag(self.cold.osc.is_some(), FLAG_HAS_OSC)
+            | flag(gran, FLAG_GRANULAR)
+            | flag(
+                zone::Region::has_tuned_loop(self.loops_slice()),
+                FLAG_HAS_TUNED_LOOP,
+            )
+            | flag(self.speed != 1.0, FLAG_COLD_DIRTY);
     }
 
     #[inline(always)]
@@ -918,94 +642,22 @@ impl Voice {
         len: usize,
     ) -> &'a [[f32; 2]] {
         match unity_src {
-            Some((WindowBuf::Ahead(from), start)) => ahead
-                .get(from + start..from + start + len)
-                .unwrap_or_default(),
-            Some((WindowBuf::Scratch, start)) => {
-                scratch.window.get(start..start + len).unwrap_or_default()
-            }
-            None => scratch.raw.get(..len).unwrap_or_default(),
-        }
-    }
-
-    #[inline(always)]
-    fn raw_dst<'a, const PRE_AMP: bool>(
-        out: &'a mut [[f32; 2]],
-        raw: &'a mut [[f32; 2]],
-        done: usize,
-        n: usize,
-    ) -> &'a mut [[f32; 2]] {
-        if PRE_AMP {
-            out.get_mut(done..done + n)
-        } else {
-            raw.get_mut(..n)
+            Some((WindowBuf::Ahead(from), start)) => ahead.get(from + start..from + start + len),
+            Some((WindowBuf::Scratch, start)) => scratch.window.get(start..start + len),
+            None => scratch.raw.get(..len),
         }
         .unwrap_or_default()
     }
 
-    #[inline(always)]
-    fn active_ramp_inc(&self) -> f64 {
-        if self.ramp.per_frame == 0.0 || self.elapsed >= self.ramp.frames {
-            0.0
-        } else {
-            self.ramp.per_frame * self.loop_tune
-        }
-    }
-
-    #[inline(always)]
-    fn fade_and_lags_settled(&self) -> bool {
-        self.fade.settled() && !self.fade.ended() && self.lags_settled()
-    }
-
-    /// Whether a frame leaves its fade, lags and gain bit for bit as they
-    /// are (the envelope aside): then frames can be skipped in one step.
-    #[inline(always)]
-    fn settled(&self) -> bool {
-        if !self.fade_and_lags_settled() {
-            return false;
-        }
-        if self.gain == self.target {
-            return true;
-        }
-        let still = |at: f32, to: f32, coef: f32| (at + (to - at) * coef).to_bits() == at.to_bits();
-        self.gain
-            .as_flattened()
-            .iter()
-            .zip(self.target.as_flattened())
-            .all(|(&g, &t)| still(g, t, self.gain_smooth))
-    }
-
-    #[inline(always)]
-    fn lags_settled(&self) -> bool {
-        let still = |at: f32, to: f32, coef: f32| {
-            at == to || (at + (to - at) * coef).to_bits() == at.to_bits()
-        };
-        self.lagged
-            .iter()
-            .zip(&self.lag)
-            .all(|(&at, l)| still(at, l.gain, l.coef))
-    }
-
-    /// Whether a zero lag holds every frame of the next chunk at exactly
-    /// zero, whatever the source, envelope, fade and gain do. Held voices
-    /// with a moving gain keep their own closed-form smoother.
-    #[inline(always)]
-    fn muted(&self, releasing: bool) -> bool {
-        self.lagged_product() == 0.0
-            && self.lags_settled()
-            && (releasing || self.gain == self.target || self.env.held().is_none())
-    }
-
-    /// Moves a [`Self::muted`] voice `n` frames on, as mixing them would:
-    /// envelope, fade, gain and the silent tail. False once the voice ends.
+    #[inline(never)]
     fn advance_muted(&mut self, n: usize, releasing: bool) -> bool {
         let tail = releasing && (self.fade.is_ending() || self.env.is_releasing());
-        // Once a chunk, as mixing does: a running fade needs tick rounding.
         let settled = self.fade.settled() && !self.fade.ended();
         let (mut levels, mut done, mut alive) = ([0.0; 64], 0, true);
         while done < n && alive {
-            let span = self.fade.live_frames((n - done).min(64));
-            let lv = levels.get_mut(..span).unwrap_or_default();
+            let lv = levels
+                .get_mut(..self.fade.live_frames((n - done).min(64)))
+                .unwrap_or_default();
             let (frames, ended) = if settled {
                 self.env.fill_levels(lv)
             } else {
@@ -1033,246 +685,80 @@ impl Voice {
         alive
     }
 
-    #[inline(always)]
-    fn lagged_product(&self) -> f32 {
-        self.lagged.iter().product()
-    }
-
-    fn tick_lags(&mut self) -> f32 {
-        let mut lagged = 1.0;
-        for (at, l) in self.lagged.iter_mut().zip(&self.lag) {
-            *at += (l.gain - *at) * l.coef;
-            lagged *= *at;
-        }
-        lagged
-    }
-
-    #[inline]
-    fn scaled_cursor_ramp(&self) -> ((f64, u64, f64), Ramp) {
-        (
-            (self.anchor, self.elapsed, self.step * self.loop_tune),
-            Ramp {
-                per_frame: self.ramp.per_frame * self.loop_tune,
-                frames: self.ramp.frames,
-            },
-        )
-    }
-
-    /// Changes the channel matrix (live cells) from the next chunk read.
-    ///
-    /// ponytail: a step at each refresh, not smoothed like the gain; ramp it
-    /// per chunk if a fast sweep zippers.
-    pub fn set_mix(&mut self, mix: Mix) {
-        // Compared here, once a span, rather than at every chunk's read.
-        if self.region.is_some() && self.mix != Some(mix) {
-            self.mix = Some(mix);
-            self.ahead_len = 0;
-            // A mix that moves every span would throw each read ahead away.
-            self.ahead_retry = self.at(0) as i64 + (AHEAD / 4) as i64;
-        }
-    }
-
-    /// Where a wavetable voice reads its table from now on; others ignore it.
-    pub fn set_read(&mut self, read: Read) {
-        if let Some(table) = self.table.as_mut() {
-            table.read = read;
-        }
-    }
-
-    /// Current normalized wavetable read position (`0.0..=1.0`), if playing a wavetable.
-    #[must_use]
-    pub fn wavetable_position(&self) -> Option<f32> {
-        self.table.as_ref().map(|t| t.read.position)
-    }
-
-    /// Updates the running amplitude envelope smoothly without clicks.
-    pub fn update_envelope(&mut self, settings: Ahdsr) {
-        self.env.update_params(settings);
-    }
-    /// Current gain matrix including its envelope and lag, before sample and effects.
-    #[must_use]
-    pub fn current_gain(&self) -> Gain {
-        let level = self.lagged_product() * self.env.output_gain() * self.fade.level();
-        self.gain.map(|row| row.map(|gain| gain * level))
-    }
-
-    /// The gain the voice is moving to, its lagging gain included.
-    #[must_use]
-    pub fn target_gain(&self) -> Gain {
-        let lagged: f32 = self.lag.iter().map(|l| l.gain).product();
-        self.target.map(|row| row.map(|g| g * lagged))
-    }
-
-    #[must_use]
-    pub fn is_active(&self) -> bool {
-        self.region.is_some()
-    }
-    /// Current amplitude envelope stage, for offline inspection.
-    #[must_use]
-    pub fn envelope_stage(&self) -> &'static str {
-        self.env.stage_name()
-    }
-    /// Current amplitude envelope level, 0..=1.
-    pub fn envelope_level(&self) -> f32 {
-        self.env.level()
-    }
-    /// Peak of this voice's last render call before group effects, when tracing is enabled.
-    #[cfg(feature = "trace")]
-    #[must_use]
-    pub fn last_peak(&self) -> f32 {
-        self.last_peak
-    }
-    /// How the host renders: offline, a read waits for its pages; never
-    /// offline in a live host.
-    pub fn set_render_mode(&mut self, mode: RenderMode) {
-        self.mode = mode;
-    }
-    /// How many offline page waits timed out, including previous notes in this slot.
-    #[must_use]
-    pub fn offline_wait_timeouts(&self) -> u64 {
-        self.offline_wait_timeouts
-    }
-    /// Source frames this voice read while their data was not in memory.
-    #[must_use]
-    pub fn missing_frames(&self) -> u64 {
-        self.missing
-    }
-    /// Whether this voice's last chunk was culled below [`CULL`].
-    #[must_use]
-    #[inline]
-    pub fn is_culled(&self) -> bool {
-        self.culled
-    }
-    /// Applies a ~3 ms half-cosine fade-in when recovering from unresident DFD
-    /// frames (`missing_frames` zero-fill -> resident PCM) so deferred-head
-    /// playback or disk misses never snap `0.0 -> ±full-scale` in 1 sample.
-    #[inline]
+    #[inline(never)]
+    #[cold]
     fn apply_missing_declick(&mut self, buf: &mut [[f32; 2]], chunk_missing: bool) {
         let total = self.missing_declick_total.max(1);
-        let inv_total = 1.0 / total as f32;
+        let inv_total = 1.0 / f32::from(total);
         for frame in buf.iter_mut() {
-            if chunk_missing && frame[0] == 0.0 && frame[1] == 0.0 {
-                self.was_missing = true;
+            if chunk_missing && *frame == [0.0, 0.0] {
+                self.set_flag(FLAG_WAS_MISSING, true);
                 self.missing_declick_left = total;
                 continue;
             }
-            if self.was_missing {
-                self.was_missing = false;
+            if self.has_flag(FLAG_WAS_MISSING) {
+                self.set_flag(FLAG_WAS_MISSING, false);
                 self.missing_declick_left = total;
             }
             if self.missing_declick_left > 0 {
-                let pos = total - self.missing_declick_left;
-                let t = pos as f32 * inv_total;
-                let gain = 0.5 - 0.5 * (std::f32::consts::PI * t).cos();
-                frame[0] *= gain;
-                frame[1] *= gain;
+                let s = kontra_dsp_core::math::fast_quarter_sine_f32(
+                    f32::from(total - self.missing_declick_left) * inv_total,
+                );
+                let gain = s * s;
+                *frame = [frame[0] * gain, frame[1] * gain];
                 self.missing_declick_left -= 1;
             }
         }
     }
 
-    /// Source frames per output frame at the current pitch (including active loop tuning).
-    #[must_use]
-    pub fn step(&self) -> f64 {
-        self.ramp.step_at(self.step, self.elapsed) * self.loop_tune
-    }
-
-    /// Frames played so far, in source frames from the region start.
-    #[must_use]
-    pub fn position(&self) -> f64 {
-        self.at(0)
-    }
-    /// The sample frame playing now in `region` (this voice's), through its
-    /// loops and reverse.
-    #[must_use]
-    pub fn sample_frame(&self, region: &Region) -> Option<u64> {
-        let loops = if self.region.is_some() {
-            self.loops.as_slice()
+    #[inline(never)]
+    fn do_prefetch(
+        &mut self,
+        region: &Region,
+        client: &StreamClient,
+        now: u64,
+        released: Option<u64>,
+        cur: f64,
+        stretched: bool,
+    ) {
+        let sample = &region.sample;
+        let from = if stretched {
+            self.cold.heads.iter().fold(cur, |a, &h| a.min(h))
         } else {
-            region.loops_slice()
+            cur
         };
-        region
-            .locate_with(loops, self.at(0).max(0.) as u64, self.released)
-            .map(|run| run.first)
-    }
-
-    /// Cursor position `ahead` output frames from now.
-    fn at(&self, ahead: u64) -> f64 {
-        self.anchor
-            + self.ramp.travel(self.step, self.elapsed + ahead) * self.speed * self.loop_tune
-    }
-
-    /// Mixes the next `out.len()` frames into `out`. `now` is the sample time of
-    /// `out[0]`, the deadline for the pages this render asks the store for.
-    pub fn render(
-        &mut self,
-        scratch: &mut Scratch,
-        client: &StreamClient,
-        now: u64,
-        out: &mut [[f32; 2]],
-    ) {
-        self.render_inner::<false, true, false>(scratch, client, now, out, &mut [], |_, _| {});
-    }
-
-    /// As [`Self::render`], with `insert` run on the interpolated signal
-    /// before the envelope and gain (a voice's own effects), in chunks of at
-    /// most 512 frames.
-    pub fn render_through(
-        &mut self,
-        scratch: &mut Scratch,
-        client: &StreamClient,
-        now: u64,
-        out: &mut [[f32; 2]],
-        mut insert: impl FnMut(&mut [[f32; 2]]),
-    ) {
-        self.render_inner::<false, false, false>(
-            scratch,
-            client,
-            now,
-            out,
-            &mut [],
-            |stage, io| {
-                if stage == VoiceStage::PreAmp {
-                    insert(io);
-                }
+        let from_i64 = from as i64;
+        let step = self.step() * self.speed;
+        let urgent = AHEAD.max(512 + (step * 128.0).ceil() as usize);
+        let ahead = ((LOOKAHEAD * step) as usize)
+            .min(client.lookahead_limit(sample))
+            .max(urgent)
+            + (cur - from) as usize;
+        let inv_step = 1.0 / step;
+        region.runs_with(
+            self.loops_slice(),
+            from_i64,
+            ahead,
+            released,
+            |offset, run| {
+                let due = now
+                    + if step == 1.0 {
+                        offset as u64
+                    } else {
+                        (offset as f64 * inv_step) as u64
+                    };
+                prefetch_run(sample, client, run, due, step);
             },
         );
+        self.last_prefetch_pos = from_i64;
+        self.last_prefetch_released = released.unwrap_or(NO_FRAME);
     }
 
-    pub fn render_pre_amp(
-        &mut self,
-        scratch: &mut Scratch,
-        client: &StreamClient,
-        now: u64,
-        raw_out: &mut [[f32; 2]],
-        amp_out: &mut [[f32; 2]],
-    ) -> PreAmpGain {
-        let total = raw_out.len().min(amp_out.len());
-        let (Some(raw), Some(amp)) = (raw_out.get_mut(..total), amp_out.get_mut(..total)) else {
-            return PreAmpGain::Const([0.0, 0.0]);
-        };
-        self.render_inner::<false, true, true>(scratch, client, now, raw, amp, |_, _| {})
-    }
-
-    /// As [`Self::render`], with `insert` invoked on both sides of the voice's
-    /// amplitude envelope, fade, lag and gain/pan stage: [`VoiceStage::PreAmp`]
-    /// on the interpolated chunk before amp, and [`VoiceStage::PostAmp`] on the
-    /// amp-shaped chunk before mixing into `out`.
-    pub fn render_through_stages(
-        &mut self,
-        scratch: &mut Scratch,
-        client: &StreamClient,
-        now: u64,
-        out: &mut [[f32; 2]],
-        insert: impl FnMut(VoiceStage, &mut [[f32; 2]]),
-    ) {
-        self.render_inner::<true, false, false>(scratch, client, now, out, &mut [], insert);
-    }
-
+    #[inline(never)]
     fn sync_loop_tune(&mut self, region: &Region, released: Option<u64>) -> Option<f64> {
         let pos = self.at(0);
         let (target_tune, run_left) =
-            region.tune_span(&self.loops, pos.max(0.0) as u64, released)?;
+            region.tune_span(self.loops_slice(), pos.max(0.0) as u64, released)?;
         if (target_tune - self.loop_tune).abs() > 1e-9 {
             self.anchor = pos;
             self.step = self.ramp.step_at(self.step, self.elapsed);
@@ -1283,77 +769,323 @@ impl Voice {
         Some(pos.max(0.0).floor() + run_left as f64)
     }
 
-    /// `PLAIN`: no inserts see the voice; `PRE_AMP`: write raw frames into `out`
-    /// and return/write the amp envelope curve in `amp_out`.
-    fn render_inner<const POST: bool, const PLAIN: bool, const PRE_AMP: bool>(
+    #[inline(never)]
+    fn render_synth_chunk<const PRE_AMP: bool>(
         &mut self,
+        region: &Region,
+        scratch: &mut Scratch,
+        client: &StreamClient,
+        out: &mut [[f32; 2]],
+        (done, n): (usize, usize),
+    ) -> usize {
+        let raw = if PRE_AMP {
+            out.get_mut(done..done + n)
+        } else {
+            scratch.raw.get_mut(..n)
+        }
+        .unwrap_or_default();
+        if self.has_flag(FLAG_HAS_OSC) {
+            let (sr, base, elapsed, ramp, lt) = (
+                self.sample_rate,
+                self.step,
+                self.elapsed,
+                self.ramp,
+                self.loop_tune,
+            );
+            let cold = &mut *self.cold;
+            if let Some(osc) = cold.osc.as_mut() {
+                if ramp.per_frame == 0.0 {
+                    osc.render_const_with_work(&mut cold.synth_work, sr, base * lt, raw);
+                } else {
+                    osc.render_with_work(
+                        &mut cold.synth_work,
+                        sr,
+                        |i| ramp.step_at(base, elapsed + i) * lt,
+                        raw,
+                    );
+                }
+                return raw.len();
+            }
+        }
+        if self.has_flag(FLAG_GRANULAR) {
+            let cur_step = self.step();
+            let cold = &mut *self.cold;
+            let mix = if (self.flags & FLAG_HAS_MIX) != 0 {
+                cold.mix.as_ref()
+            } else {
+                None
+            };
+            if let Some(gran) = cold.granular_state.as_deref_mut() {
+                self.missing += u64::from(gran.render(
+                    region,
+                    client,
+                    mix,
+                    &mut self.decoded_main,
+                    &mut scratch.window,
+                    cur_step,
+                    raw,
+                ));
+                return raw.len();
+            }
+        }
+        if self.has_flag(FLAG_HAS_TABLE) {
+            let (anchor, elapsed, step, ramp, rate_mul, lt) = (
+                self.anchor,
+                self.elapsed,
+                self.step,
+                self.ramp,
+                self.speed * self.loop_tune,
+                self.loop_tune,
+            );
+            let at = |ahead: u64| anchor + ramp.travel(step, elapsed + ahead) * rate_mul;
+            let gliding = if ramp.per_frame == 0.0 {
+                0
+            } else {
+                ramp.frames.saturating_sub(elapsed).min(n as u64)
+            };
+            let held = ramp.step_at(step, elapsed + gliding);
+            if let Some(tbl) = self.cold.table.as_mut()
+                && let Some((head, tail)) = raw.split_at_mut_checked(gliding as usize)
+            {
+                let first = ramp.step_at(step, elapsed) * rate_mul;
+                tbl.render(
+                    at,
+                    Some((first, ramp.per_frame * rate_mul)),
+                    ramp.step_at(step, elapsed) * lt,
+                    head,
+                );
+                tbl.render(
+                    |i| at(gliding + i),
+                    Some((held * rate_mul, 0.0)),
+                    held * lt,
+                    tail,
+                );
+            }
+            return raw.len();
+        }
+        0
+    }
+
+    #[inline(never)]
+    fn render_custom_chunk<const PRE_AMP: bool>(
+        &mut self,
+        region: &Region,
+        scratch: &mut Scratch,
+        client: &StreamClient,
+        out: &mut [[f32; 2]],
+        (done, n): (usize, usize),
+    ) -> (usize, bool) {
+        let raw = if PRE_AMP {
+            out.get_mut(done..done + n)
+        } else {
+            scratch.raw.get_mut(..n)
+        }
+        .unwrap_or_default();
+        let (inc, step, speed, released) = (
+            self.active_ramp_inc(),
+            self.step(),
+            self.speed,
+            self.released != NO_FRAME,
+        );
+        let cold = &mut *self.cold;
+        let mix = if (self.flags & FLAG_HAS_MIX) != 0 {
+            cold.mix.as_ref()
+        } else {
+            None
+        };
+        if (self.flags & FLAG_SOURCE_ENGINE) != 0 {
+            let loops: &[Loop] = match self.loop_count {
+                0 => &[],
+                1 => std::slice::from_ref(&self.loop0),
+                _ => cold.loops.as_slice(),
+            };
+            let mut ctx = ModeRenderCtx {
+                region,
+                loops,
+                released,
+                client,
+                mix,
+                decoded: &mut self.decoded_main,
+                win: &mut scratch.window,
+                step,
+                step_inc: inc,
+                speed,
+                rate_ratio: cold.rate_ratio,
+            };
+            let (miss, written, finished) = cold.source_engine.render(&mut ctx, raw);
+            self.missing += u64::from(miss);
+            return (written, !finished);
+        }
+        if (self.flags & FLAG_HAS_HOOK) != 0
+            && let Some((func, st)) = cold.source_hook.as_mut()
+        {
+            let ctx = HookCtx {
+                region,
+                client,
+                mix,
+                decoded: &mut self.decoded_main,
+                win: &mut scratch.window,
+                speed,
+                rate_ratio: cold.rate_ratio,
+            };
+            let (miss, written, finished) = func(st, ctx, step, inc, raw);
+            self.missing += u64::from(miss);
+            return (written, !finished);
+        }
+        (0, true)
+    }
+
+    #[inline(never)]
+    fn render_post_amp_chunk(
+        &mut self,
+        scratch: &mut Scratch,
+        out: &mut [[f32; 2]],
+        (done, limit): (usize, usize),
+        (releasing, chunk_missing): (bool, bool),
+        insert: &mut impl FnMut(VoiceStage, &mut [[f32; 2]]),
+    ) -> bool {
+        let mut alive = true;
+        let raw = scratch.raw.get_mut(..limit).unwrap_or_default();
+        let (mut amp_frames, mut max_gc) = (0usize, 0.0f32);
+        for sample in raw.iter_mut() {
+            let level = self.env.tick() * self.fade.next() * self.tick_lags();
+            smooth_gain_matrix(&mut self.gain, self.target, self.gain_smooth);
+            let [[ll, lr], [rl, rr]] = self.gain;
+            max_gc = max_gc.max(level.abs() * (ll.abs() + lr.abs()).max(rl.abs() + rr.abs()));
+            let (left, right) = apply_matrix(self.gain, sample[0] * level, sample[1] * level);
+            *sample = [left, right];
+            amp_frames += 1;
+            if self.env.is_off() || self.fade.ended() {
+                alive = false;
+                break;
+            }
+        }
+        let post = raw.get_mut(..amp_frames).unwrap_or_default();
+        if !post.is_empty() {
+            insert(VoiceStage::PostAmp, post);
+        }
+        let check_tail = releasing
+            && !chunk_missing
+            && (self.fade.is_ending() || self.env.is_releasing())
+            && max_gc < TAIL_SILENCE;
+        for (frame, &[left, right]) in out.iter_mut().skip(done).zip(post.iter()) {
+            record_peak!(self, left, right);
+            frame[0] += left;
+            frame[1] += right;
+            if advance_tail(&mut self.silent_tail, check_tail, left, right) {
+                alive = false;
+                break;
+            }
+        }
+        alive
+    }
+
+    #[inline(never)]
+    fn render_env_chunk_fallback<const PRE_AMP: bool>(
+        &mut self,
+        scratch: &Scratch,
+        (out, amp_out): (&mut [[f32; 2]], &mut [[f32; 2]]),
+        unity_src: Option<(WindowBuf, usize)>,
+        (done, limit, n): (usize, usize, usize),
+        (releasing, chunk_missing): (bool, bool),
+    ) -> bool {
+        let tail =
+            releasing && !chunk_missing && (self.fade.is_ending() || self.env.is_releasing());
+        let (fixed, settled) = (self.gain == self.target, self.fade_and_lags_settled());
+        let (mut silent_tail, mut gain, mut levels, mut off, mut alive) =
+            (self.silent_tail, self.gain, [0f32; 64], 0usize, true);
+        let total = if PRE_AMP {
+            limit
+        } else {
+            Self::chunk_src(self.ahead.as_slice(), scratch, unity_src, limit).len()
+        };
+        while off < total && alive {
+            let Some(lv) = levels.get_mut(..(total - off).min(64)) else {
+                break;
+            };
+            let (m, scale) = if settled {
+                let (w, ended) = self.env.fill_levels(lv);
+                alive &= !ended;
+                (w, self.fade.level() * self.lagged_product())
+            } else {
+                let span = self.fade.live_frames(lv.len());
+                let (w, ended) = self.env.fill_ticks(lv.get_mut(..span).unwrap_or_default());
+                if self.lags_settled() {
+                    let lag = self.lagged_product();
+                    let lv = lv.get_mut(..w).unwrap_or_default();
+                    self.fade.scale(lv);
+                    for level in lv {
+                        *level *= lag;
+                    }
+                } else {
+                    for level in lv.iter_mut().take(w) {
+                        *level = *level * self.fade.next() * self.tick_lags();
+                    }
+                }
+                alive &= !ended && !self.fade.ended();
+                (w, 1.0)
+            };
+            let dst = (if PRE_AMP { &mut *amp_out } else { &mut *out })
+                .get_mut(done + off..done + off + m)
+                .unwrap_or_default();
+            let src = Self::chunk_src(self.ahead.as_slice(), scratch, unity_src, limit);
+            let (w, stop, _peak) = kontra_dsp_core::simd::mix_env_chunk::<PRE_AMP>(
+                dst,
+                if PRE_AMP { None } else { src.get(off..off + m) },
+                lv.get(..m).unwrap_or_default(),
+                &mut gain,
+                self.target,
+                (self.gain_smooth, scale, fixed, cfg!(not(feature = "trace"))),
+                (&mut silent_tail, tail, TAIL_SILENCE, TAIL_FRAMES),
+            );
+            record_peak!(self, _peak, 0.0_f32);
+            off += w;
+            alive &= !stop;
+        }
+        if PRE_AMP {
+            silence(amp_out, done + off..done + n);
+        }
+        (self.gain, self.silent_tail) = (gain, silent_tail);
+        alive
+    }
+
+    fn render_with_region<const POST: bool, const PLAIN: bool, const PRE_AMP: bool>(
+        &mut self,
+        region: &Region,
         scratch: &mut Scratch,
         client: &StreamClient,
         now: u64,
-        out: &mut [[f32; 2]],
-        amp_out: &mut [[f32; 2]],
+        (out, amp_out): (&mut [[f32; 2]], &mut [[f32; 2]]),
         mut insert: impl FnMut(VoiceStage, &mut [[f32; 2]]),
-    ) -> PreAmpGain {
+    ) -> (bool, PreAmpGain) {
         #[cfg(feature = "trace")]
         {
             self.last_peak = 0.0;
         }
-        let released = self.released;
+        let released = self.released_opt();
         let stretched = self.speed != 1.0;
-        let synth = self.table.is_some() || self.osc.is_some() || self.granular_active;
-        let custom_mode = !synth && (self.source_hook.is_some() || self.source_engine.is_active());
+        let synth = (self.flags & SYNTH_MASK) != 0;
+        let custom_mode = !synth && (self.flags & CUSTOM_MODE_MASK) != 0;
         let unity =
             !stretched && self.ramp.per_frame == 0.0 && self.step == 1.0 && self.loop_tune == 1.0;
-        // All streaming paths share the same request horizon and cursor.
-        // A failed direct read can fall through without another prefetch.
-        if !synth
-            && let Some(region) = &self.region
-            && !region.sample.is_all_pinned()
-        {
-            let sample = &region.sample;
+        if !synth && !region.sample.is_all_pinned() {
             let cur = if unity {
                 self.anchor + self.elapsed as f64
             } else {
                 self.at(0)
             };
-            // A stretching voice's heads trail or lead the cursor by up to a grain.
-            let from = if stretched {
-                self.heads.iter().fold(cur, |a, &h| a.min(h))
-            } else {
-                cur
-            };
-            let from_i64 = from as i64;
-            let need_prefetch = stretched
+            let cur_i64 = cur as i64;
+            if stretched
                 || self.mode == RenderMode::Offline
-                || self.last_prefetch_released != released
-                || from_i64 < self.last_prefetch_pos
-                || from_i64 >= self.last_prefetch_pos.saturating_add(512);
-            if need_prefetch {
-                let step = self.step() * self.speed;
-                // At slow pitches, reach the next 512-frame prefetch check
-                // plus interpolation and decode margin before advancing.
-                let urgent = AHEAD.max(512 + (step * 128.0).ceil() as usize);
-                let ahead = ((LOOKAHEAD * step) as usize)
-                    .min(client.lookahead_limit(sample))
-                    .max(urgent)
-                    + (cur - from) as usize;
-                let inv_step = 1.0 / step;
-                region.runs_with(&self.loops, from_i64, ahead, released, |offset, run| {
-                    // The voice reaches this run `offset` source frames from now.
-                    let due = if step == 1.0 {
-                        now + offset as u64
-                    } else {
-                        now + (offset as f64 * inv_step) as u64
-                    };
-                    prefetch_run(sample, client, run, due, step);
-                });
-                self.last_prefetch_pos = from_i64;
-                self.last_prefetch_released = released;
+                || self.last_prefetch_released != self.released
+                || cur_i64 < self.last_prefetch_pos
+                || cur_i64 >= self.last_prefetch_pos.saturating_add(512)
+            {
+                self.do_prefetch(region, client, now, released, cur, stretched);
             }
         }
 
-        // Fast straight-through unity-pitch sustain path: zero Region move,
-        // no scratch.window copy (fused decode+scale into out).
+        // Fast straight-through unity-pitch sustain path: direct decode or fused decode+scale.
         if cfg!(not(feature = "trace"))
             && PLAIN
             && !POST
@@ -1361,88 +1093,56 @@ impl Voice {
             && !synth
             && !custom_mode
             && unity
-            && !self.has_tuned_loop
+            && !self.has_flag(FLAG_HAS_TUNED_LOOP | FLAG_HAS_MIX | FLAG_CULLED | FLAG_WAS_MISSING)
             && self.anchor.fract() == 0.0
-            && self.mix.is_none()
             && self.mode == RenderMode::Live
-            && !self.culled
-            && !self.was_missing
             && self.missing_declick_left == 0
-            && self.released.is_none()
-            && !self.is_ending()
+            && released.is_none()
+            && self.life != Life::Ending
             && let Some(held) = self.env.held()
             && self.settled()
-            // A muted voice reads nothing at all, further down.
             && (PRE_AMP || self.lagged_product() != 0.0)
             && self.gain[0][1] == 0.0
             && self.gain[1][0] == 0.0
             && (self.gain[0][0].abs() >= CULL || self.gain[1][1].abs() >= CULL)
-            && let Some(region) = self.region.as_ref()
             && !region.reverse
         {
-            let pos_i64 = self.anchor as i64 + self.elapsed as i64;
-            if pos_i64 >= 0 {
-                let pos = pos_i64 as u64;
-                let n = out.len() as u64;
-                let sample_pos = if self.loops.is_empty() {
-                    let p = region.start.saturating_add(pos);
-                    (p.saturating_add(n) < region.end).then_some(p)
-                } else if let [l] = self.loops.as_slice()
-                    && !l.alternating
-                    && l.count == 0
-                    && l.start < l.end
-                    && l.start >= region.start
-                    && l.end <= region.end
-                {
-                    let fade = l.crossfade.min(l.end - l.start).min(l.start);
-                    let safe_end = l.end - fade;
-                    let raw_p = region.start.saturating_add(pos);
-                    let mapped = if raw_p < l.end {
-                        raw_p
-                    } else {
-                        l.start + (raw_p - l.start) % (l.end - l.start)
-                    };
-                    (mapped.saturating_add(n) <= safe_end).then_some(mapped)
+            let (pos_i64, n) = (self.anchor as i64 + self.elapsed as i64, out.len());
+            if let Some(sp) = simple_forward_pos(region, self.loops_slice(), pos_i64, n, None)
+                && (self.loop_count > 0 || sp.saturating_add(n as u64) < region.end)
+            {
+                let level = held * self.fade.level() * self.lagged_product();
+                let (gl, gr) = (self.gain[0][0] * level, self.gain[1][1] * level);
+                let miss = if PRE_AMP {
+                    let m = region
+                        .sample
+                        .read_cached(client, sp, out, None, Some(&mut self.decoded_main))
+                        .missing;
+                    if m != 0 {
+                        self.apply_missing_declick(out, true);
+                    }
+                    Some(m)
                 } else {
-                    None
+                    region
+                        .sample
+                        .mix_scaled_cached(sp, out, gl, gr, &mut self.decoded_main)
+                        .map(|r| r.missing)
                 };
-                if let Some(sp) = sample_pos {
-                    let level = held * self.fade.level() * self.lagged_product();
-                    let (gl, gr) = (self.gain[0][0] * level, self.gain[1][1] * level);
-                    if PRE_AMP {
-                        out.fill([0.0; 2]);
+                if let Some(m) = miss {
+                    self.missing += u64::from(m);
+                    if m != 0 {
+                        self.last_prefetch_pos = i64::MIN;
                     }
-                    let (mgl, mgr) = if PRE_AMP { (1.0, 1.0) } else { (gl, gr) };
-                    if let Some(read) =
-                        region
-                            .sample
-                            .mix_scaled_cached(sp, out, mgl, mgr, &mut self.decoded[0])
-                    {
-                        self.missing += u64::from(read.missing);
-                        if read.missing != 0 {
-                            self.last_prefetch_pos = i64::MIN;
-                        }
-                        self.env.skip_sustain(out.len());
-                        self.silent_tail = 0;
-                        self.elapsed += n;
-                        return PreAmpGain::Const([gl, gr]);
-                    }
+                    self.env.skip_sustain(n);
+                    self.silent_tail = 0;
+                    self.elapsed += n as u64;
+                    return (true, PreAmpGain::Const([gl, gr]));
                 }
             }
         }
 
-        let Some(region) = self.region.take() else {
-            if PRE_AMP {
-                out.fill([0.0; 2]);
-            }
-            return PreAmpGain::Const([0.0, 0.0]);
-        };
-        // A live voice never stalls waiting on storage (02-ENGINE.md §5): any
-        // unresident frames render as silence while the cursor keeps exact time,
-        // preserving phase alignment across multi-mic layers. Offline bounces
-        // settle inside `read_window`.
-        let has_tuned = !synth && !custom_mode && self.has_tuned_loop;
-        let releasing = self.released.is_some() || self.is_ending();
+        let has_tuned = !synth && !custom_mode && self.has_flag(FLAG_HAS_TUNED_LOOP);
+        let releasing = released.is_some() || self.life == Life::Ending;
         let plain_sample = PLAIN && !POST && !synth && !custom_mode && !stretched;
         let plain_unity = plain_sample
             && !has_tuned
@@ -1460,9 +1160,7 @@ impl Voice {
         } else {
             0
         };
-        let mut done = 0;
-        let mut alive = true;
-        let mut gain_mode: Option<PreAmpGain> = None;
+        let (mut done, mut alive, mut gain_mode) = (0, true, None::<PreAmpGain>);
         let promote_amp = |gm: &mut Option<PreAmpGain>, amp: &mut [[f32; 2]], d: usize| {
             if let Some(PreAmpGain::Const(prev)) = *gm
                 && let Some(p) = amp.get_mut(..d)
@@ -1474,7 +1172,7 @@ impl Voice {
         while done < out.len() && alive {
             let tune_boundary = if has_tuned {
                 std::hint::cold_path();
-                self.sync_loop_tune(&region, released)
+                self.sync_loop_tune(region, released)
             } else {
                 None
             };
@@ -1489,18 +1187,15 @@ impl Voice {
                     fit_frames(peak)
                 }
             };
-            let mut n = fit.min(out.len() - done);
+            let mut n = fit.min(rem_out);
             if stretched {
                 std::hint::cold_path();
-                // Heads restart only at a chunk's start.
                 let half_grain = stretch_grain_len(self.sample_rate as u32) / 2;
-                n = n.min((half_grain - self.grain % half_grain) as usize);
+                n = n.min((half_grain - self.cold.grain % half_grain) as usize);
             }
             if let Some(boundary) = tune_boundary
                 && self.at(n as u64) >= boundary
             {
-                // The first cursor at or beyond the boundary belongs to the
-                // next chunk. Search the same ramp positions that rendering uses.
                 let (mut lo, mut hi) = (1, n);
                 while lo < hi {
                     let mid = lo + (hi - lo) / 2;
@@ -1513,7 +1208,6 @@ impl Voice {
                 n = lo;
             }
             let missing_before = self.missing;
-            // A voice with post-amp inserts is never culled: their tails ring on.
             let silent = !POST
                 && !synth
                 && !stretched
@@ -1523,16 +1217,14 @@ impl Voice {
             let muted = plain_sample && !PRE_AMP && !silent && self.muted(releasing);
             if silent {
                 std::hint::cold_path();
-                self.culled = true;
-            } else if self.culled {
+                self.set_flag(FLAG_CULLED, true);
+            } else if self.has_flag(FLAG_CULLED) {
                 std::hint::cold_path();
-                self.culled = false;
+                self.set_flag(FLAG_CULLED, false);
                 if !PLAIN && !synth && !stretched {
-                    self.preroll(scratch, client, &region, &mut insert);
+                    self.preroll(scratch, client, region, &mut insert);
                 }
             }
-            // For plain unity-pitch integer-aligned playback, read directly from
-            // the decoded window into the amp/mix stage with zero `scratch.raw` copy.
             let mut unity_src: Option<(WindowBuf, usize)> = None;
             let filled = if silent {
                 if PRE_AMP {
@@ -1546,113 +1238,15 @@ impl Voice {
                 }
             } else if muted {
                 n
-            } else if let Some(mut osc) = self.osc.take() {
-                let raw = Self::raw_dst::<PRE_AMP>(out, &mut scratch.raw, done, n);
-                let sr = self.sample_rate;
-                if self.ramp.per_frame == 0.0 {
-                    osc.render_const_with_work(
-                        &mut self.synth_work,
-                        sr,
-                        self.step * self.loop_tune,
-                        raw,
-                    );
-                } else {
-                    let (base_step, elapsed, ramp, loop_tune) =
-                        (self.step, self.elapsed, self.ramp, self.loop_tune);
-                    osc.render_with_work(
-                        &mut self.synth_work,
-                        sr,
-                        |i| ramp.step_at(base_step, elapsed + i) * loop_tune,
-                        raw,
-                    );
-                }
-                self.osc = Some(osc);
-                raw.len()
-            } else if self.granular_active
-                && let Some(mut gran) = self.granular_state.take()
-            {
-                let raw = Self::raw_dst::<PRE_AMP>(out, &mut scratch.raw, done, n);
-                let cur_step = self.step();
-                let [main_decoded, _] = &mut self.decoded;
-                let miss = gran.render(
-                    &region,
-                    client,
-                    self.mix.as_ref(),
-                    main_decoded,
-                    &mut scratch.window,
-                    cur_step,
-                    raw,
-                );
-                self.missing += u64::from(miss);
-                self.granular_state = Some(gran);
-                raw.len()
-            } else if let Some(mut tbl) = self.table.take() {
-                let raw = Self::raw_dst::<PRE_AMP>(out, &mut scratch.raw, done, n);
-                // The frames still gliding, then those at a held step.
-                let (ramp, rate_mul) = (self.ramp, self.speed * self.loop_tune);
-                let gliding = if ramp.per_frame == 0.0 {
-                    0
-                } else {
-                    ramp.frames.saturating_sub(self.elapsed).min(n as u64)
-                };
-                let held = ramp.step_at(self.step, self.elapsed + gliding);
-                if let Some((head, tail)) = raw.split_at_mut_checked(gliding as usize) {
-                    let first = ramp.step_at(self.step, self.elapsed) * rate_mul;
-                    let glide = Some((first, ramp.per_frame * rate_mul));
-                    tbl.render(|i| self.at(i), glide, self.step(), head);
-                    let hold = Some((held * rate_mul, 0.0));
-                    tbl.render(|i| self.at(gliding + i), hold, held * self.loop_tune, tail);
-                }
-                self.table = Some(tbl);
-                raw.len()
-            } else if self.source_engine.is_active() {
-                let (raw, inc, step, released) = (
-                    Self::raw_dst::<PRE_AMP>(out, &mut scratch.raw, done, n),
-                    self.active_ramp_inc(),
-                    self.step(),
-                    self.released.is_some(),
-                );
-                let [decoded, _] = &mut self.decoded;
-                let mut ctx = ModeRenderCtx {
-                    region: &region,
-                    loops: &self.loops,
-                    released,
-                    client,
-                    mix: self.mix.as_ref(),
-                    decoded,
-                    win: &mut scratch.window,
-                    step,
-                    step_inc: inc,
-                    speed: self.speed,
-                    rate_ratio: self.rate_ratio,
-                };
-                let (miss, written, finished) = self.source_engine.render(&mut ctx, raw);
-                self.missing += u64::from(miss);
-                alive &= !finished;
-                written
-            } else if let Some((func, mut st)) = self.source_hook.take() {
-                let (raw, inc, step) = (
-                    Self::raw_dst::<PRE_AMP>(out, &mut scratch.raw, done, n),
-                    self.active_ramp_inc(),
-                    self.step(),
-                );
-                let [decoded, _] = &mut self.decoded;
-                let ctx = HookCtx {
-                    region: &region,
-                    client,
-                    mix: self.mix.as_ref(),
-                    decoded,
-                    win: &mut scratch.window,
-                    speed: self.speed,
-                    rate_ratio: self.rate_ratio,
-                };
-                let (miss, written, finished) = func(&mut st, ctx, step, inc, raw);
-                self.source_hook = Some((func, st));
-                self.missing += u64::from(miss);
-                alive &= !finished;
+            } else if synth {
+                self.render_synth_chunk::<PRE_AMP>(region, scratch, client, out, (done, n))
+            } else if custom_mode {
+                let (written, keep) =
+                    self.render_custom_chunk::<PRE_AMP>(region, scratch, client, out, (done, n));
+                alive &= keep;
                 written
             } else if stretched {
-                let k = self.read_stretched(scratch, client, &region, n);
+                let k = self.read_stretched(scratch, client, region, n);
                 if PRE_AMP
                     && let (Some(dst), Some(src)) =
                         (out.get_mut(done..done + k), scratch.raw.get(..k))
@@ -1660,16 +1254,20 @@ impl Voice {
                     dst.copy_from_slice(src);
                 }
                 k
-            } else if PLAIN
-                && !POST
-                && self.ramp.per_frame == 0.0
-                && (self.step * self.loop_tune) == 1.0
-                && self.anchor.fract() == 0.0
-            {
+            } else if plain_unity {
                 let pos = self.anchor as i64 + self.elapsed as i64;
-                // A declick edits its frames, so it reads its own window.
-                let ahead = (!PRE_AMP && !self.was_missing && self.missing_declick_left == 0)
-                    .then(|| self.read_ahead(scratch, client, &region, pos, n))
+                let direct_sp = (self.mode == RenderMode::Live)
+                    .then(|| simple_forward_pos(region, self.loops_slice(), pos, n, released))
+                    .flatten();
+                let ahead = direct_sp
+                    .is_none()
+                    .then(|| {
+                        (!PRE_AMP
+                            && !self.has_flag(FLAG_WAS_MISSING)
+                            && self.missing_declick_left == 0)
+                            .then(|| self.read_ahead(scratch, client, region, pos, n))
+                            .flatten()
+                    })
                     .flatten();
                 if let Some(from) = ahead {
                     unity_src = Some((WindowBuf::Ahead(from), 0));
@@ -1679,18 +1277,30 @@ impl Voice {
                 } else {
                     scratch.window.get_mut(..n)
                 } {
-                    self.settle_offline(client, &region, pos, window.len(), 1.0);
-                    let ctx = (&self.loops, released, self.mix.as_ref());
-                    let missing = fill_window(
-                        &region,
-                        client,
-                        ctx,
-                        pos,
-                        &mut scratch.partner,
-                        &mut self.decoded,
-                        window,
-                    );
-                    self.missing += u64::from(missing);
+                    let miss = if let Some(sp) = direct_sp {
+                        let mix = if self.has_flag(FLAG_HAS_MIX) {
+                            self.cold.mix.as_ref()
+                        } else {
+                            None
+                        };
+                        region
+                            .sample
+                            .read_cached(client, sp, window, mix, Some(&mut self.decoded_main))
+                            .missing
+                    } else {
+                        if self.mode == RenderMode::Offline {
+                            self.settle_offline_slow(client, region, pos, window.len(), 1.0);
+                        }
+                        self.fill_window_into(
+                            region,
+                            client,
+                            pos,
+                            released,
+                            &mut scratch.partner,
+                            Some(window),
+                        )
+                    };
+                    self.missing += u64::from(miss);
                     if !PRE_AMP {
                         unity_src = Some((WindowBuf::Scratch, 0));
                     }
@@ -1705,7 +1315,7 @@ impl Voice {
                 } else {
                     None
                 };
-                self.read_window(scratch, client, &region, n, cursor, ramp, raw_dst)
+                self.read_window(scratch, client, region, n, (cursor, ramp), raw_dst)
             };
             let chunk_missing = self.missing != missing_before;
             if chunk_missing {
@@ -1718,7 +1328,9 @@ impl Voice {
             if limit > 0
                 && !silent
                 && !muted
-                && (chunk_missing || self.was_missing || self.missing_declick_left > 0)
+                && (chunk_missing
+                    || self.has_flag(FLAG_WAS_MISSING)
+                    || self.missing_declick_left > 0)
             {
                 let buf = if PRE_AMP {
                     out.get_mut(done..done + limit)
@@ -1732,8 +1344,10 @@ impl Voice {
                 }
             }
             if !PLAIN && limit > 0 && !silent {
-                let raw = scratch.raw.get_mut(..limit).unwrap_or_default();
-                insert(VoiceStage::PreAmp, raw);
+                insert(
+                    VoiceStage::PreAmp,
+                    scratch.raw.get_mut(..limit).unwrap_or_default(),
+                );
             }
             let fill_const_amp =
                 |gm: &mut Option<PreAmpGain>, amp: &mut [[f32; 2]], g: [f32; 2], k: usize| {
@@ -1767,71 +1381,49 @@ impl Voice {
                     self.silent_tail = 0;
                 }
             } else if muted {
-                if !self.was_missing {
-                    self.missing_declick_left =
-                        self.missing_declick_left.saturating_sub(limit as u32);
+                if !self.has_flag(FLAG_WAS_MISSING) {
+                    self.missing_declick_left = self
+                        .missing_declick_left
+                        .saturating_sub(limit.min(usize::from(u16::MAX)) as u16);
                 }
                 alive &= self.advance_muted(limit, releasing);
             } else if POST {
-                let raw = scratch.raw.get_mut(..limit).unwrap_or_default();
-                let mut amp_frames = 0usize;
-                let mut max_gc = 0.0f32;
-                for sample in raw.iter_mut() {
-                    let level = self.env.tick() * self.fade.next() * self.tick_lags();
-                    smooth_gain_matrix(&mut self.gain, self.target, self.gain_smooth);
-                    let [[ll, lr], [rl, rr]] = self.gain;
-                    max_gc =
-                        max_gc.max(level.abs() * (ll.abs() + lr.abs()).max(rl.abs() + rr.abs()));
-                    let (left, right) =
-                        apply_matrix(self.gain, sample[0] * level, sample[1] * level);
-                    *sample = [left, right];
-                    amp_frames += 1;
-                    if self.env.is_off() || self.fade.ended() {
-                        alive = false;
-                        break;
-                    }
-                }
-                let post = raw.get_mut(..amp_frames).unwrap_or_default();
-                if !post.is_empty() {
-                    insert(VoiceStage::PostAmp, post);
-                }
-                let decaying = self.fade.is_ending() || self.env.is_releasing();
-                let check_tail = releasing && !chunk_missing && decaying && max_gc < TAIL_SILENCE;
-                for (frame, &[left, right]) in out.iter_mut().skip(done).zip(post.iter()) {
-                    record_peak!(self, left, right);
-                    frame[0] += left;
-                    frame[1] += right;
-                    if advance_tail(&mut self.silent_tail, check_tail, left, right) {
-                        alive = false;
-                        break;
-                    }
-                }
+                alive &= self.render_post_amp_chunk(
+                    scratch,
+                    out,
+                    (done, limit),
+                    (releasing, chunk_missing),
+                    &mut insert,
+                );
             } else if let Some(held) = self.env.held().filter(|_| !releasing && self.settled()) {
-                let level = held * self.fade.level() * self.lagged_product();
-                let gain = self.gain;
+                let (level, gain) = (held * self.fade.level() * self.lagged_product(), self.gain);
                 let count = if PRE_AMP {
-                    let g = [
-                        (gain[0][0] + gain[0][1]) * level,
-                        (gain[1][0] + gain[1][1]) * level,
-                    ];
-                    fill_const_amp(&mut gain_mode, amp_out, g, limit);
+                    fill_const_amp(
+                        &mut gain_mode,
+                        amp_out,
+                        [
+                            (gain[0][0] + gain[0][1]) * level,
+                            (gain[1][0] + gain[1][1]) * level,
+                        ],
+                        limit,
+                    );
                     limit
                 } else {
-                    let src = Self::chunk_src(&self.ahead, scratch, unity_src, limit);
-                    let dst_slice = out.get_mut(done..done + src.len()).unwrap_or_default();
+                    let src = Self::chunk_src(self.ahead.as_slice(), scratch, unity_src, limit);
+                    let dst = out.get_mut(done..done + src.len()).unwrap_or_default();
                     if gain[0][1] == 0.0 && gain[1][0] == 0.0 {
                         let (gl, gr) = (gain[0][0] * level, gain[1][1] * level);
                         #[cfg(not(feature = "trace"))]
-                        kontra_dsp_core::simd::mix_scaled_stereo(dst_slice, src, gl, gr);
+                        kontra_dsp_core::simd::mix_scaled_stereo(dst, src, gl, gr);
                         #[cfg(feature = "trace")]
-                        for (frame, &[l, r]) in dst_slice.iter_mut().zip(src.iter()) {
+                        for (frame, &[l, r]) in dst.iter_mut().zip(src.iter()) {
                             let (left, right) = (l * gl, r * gr);
                             self.last_peak = self.last_peak.max(left.abs()).max(right.abs());
                             frame[0] += left;
                             frame[1] += right;
                         }
                     } else {
-                        for (frame, &[l, r]) in dst_slice.iter_mut().zip(src.iter()) {
+                        for (frame, &[l, r]) in dst.iter_mut().zip(src.iter()) {
                             let (left, right) = apply_matrix(gain, l * level, r * level);
                             record_peak!(self, left, right);
                             frame[0] += left;
@@ -1844,8 +1436,7 @@ impl Voice {
                     self.env.skip_sustain(count);
                     self.silent_tail = 0;
                 }
-            } else if !PRE_AMP
-                && cfg!(not(feature = "trace"))
+            } else if cfg!(not(feature = "trace"))
                 && self.fade_and_lags_settled()
                 && self.gain == self.target
                 && !releasing
@@ -1854,11 +1445,24 @@ impl Voice {
             {
                 #[cfg(not(feature = "trace"))]
                 {
-                    let level_scale = self.fade.level() * self.lagged_product();
-                    let (gl, gr) = (self.gain[0][0] * level_scale, self.gain[1][1] * level_scale);
-                    let src = Self::chunk_src(&self.ahead, scratch, unity_src, limit);
-                    let dst_slice = out.get_mut(done..done + src.len()).unwrap_or_default();
-                    let (written, ended) = self.env.mix_stereo_diag(dst_slice, src, gl, gr);
+                    let ls = self.fade.level() * self.lagged_product();
+                    let (gl, gr) = (self.gain[0][0] * ls, self.gain[1][1] * ls);
+                    let (written, ended) = if PRE_AMP {
+                        promote_amp(&mut gain_mode, amp_out, done);
+                        let (w, e) = amp_out
+                            .get_mut(done..done + limit)
+                            .map_or((0, false), |a| self.env.fill_stereo_diag(a, gl, gr));
+                        silence(amp_out, done + w..done + n);
+                        (w, e)
+                    } else {
+                        let src = Self::chunk_src(self.ahead.as_slice(), scratch, unity_src, limit);
+                        self.env.mix_stereo_diag(
+                            out.get_mut(done..done + src.len()).unwrap_or_default(),
+                            src,
+                            gl,
+                            gr,
+                        )
+                    };
                     if ended {
                         alive = false;
                     }
@@ -1876,26 +1480,31 @@ impl Voice {
                         && self.target[1][0] == 0.0
                 })
             {
-                let level = held * self.fade.level() * self.lagged_product();
-                use kontra_stream::Sample as S;
-                let (cur, tgt, c) = (
+                let (level, cur, tgt, c) = (
+                    held * self.fade.level() * self.lagged_product(),
                     [self.gain[0][0], self.gain[1][1]],
                     [self.target[0][0], self.target[1][1]],
                     self.gain_smooth,
                 );
                 let (gl, gr, count) = if PRE_AMP {
                     promote_amp(&mut gain_mode, amp_out, done);
-                    let (gl, gr) = if let Some(a) = amp_out.get_mut(done..done + limit) {
-                        S::fill_smooth_diag_amp(a, cur, tgt, c, level)
-                    } else {
-                        (cur[0], cur[1])
-                    };
+                    let (gl, gr) = amp_out
+                        .get_mut(done..done + limit)
+                        .map_or((cur[0], cur[1]), |a| {
+                            kontra_dsp_core::simd::fill_smooth_diag_amp_simd(a, cur, tgt, c, level)
+                        });
                     silence(amp_out, done + limit..done + n);
                     (gl, gr, limit)
                 } else {
-                    let src = Self::chunk_src(&self.ahead, scratch, unity_src, limit);
-                    let dst = out.get_mut(done..done + src.len()).unwrap_or_default();
-                    let (gl, gr) = S::mix_smooth_diag_stereo(dst, src, cur, tgt, c, level);
+                    let src = Self::chunk_src(self.ahead.as_slice(), scratch, unity_src, limit);
+                    let (gl, gr) = kontra_dsp_core::simd::mix_smooth_diag_stereo_simd(
+                        out.get_mut(done..done + src.len()).unwrap_or_default(),
+                        src,
+                        cur,
+                        tgt,
+                        c,
+                        level,
+                    );
                     (gl, gr, src.len())
                 };
                 (self.gain[0][0], self.gain[1][1]) = (gl, gr);
@@ -1904,87 +1513,37 @@ impl Voice {
                     self.silent_tail = 0;
                 }
             } else {
-                use kontra_dsp_core::simd::mix_env_chunk;
                 if PRE_AMP {
                     promote_amp(&mut gain_mode, amp_out, done);
                 }
-                let tail = releasing
-                    && !chunk_missing
-                    && (self.fade.is_ending() || self.env.is_releasing());
-                let fixed = self.gain == self.target;
-                let settled = self.fade_and_lags_settled();
-                let (mut silent_tail, mut gain, mut levels, mut off) =
-                    (self.silent_tail, self.gain, [0f32; 64], 0usize);
-                let c_len = Self::chunk_src(&self.ahead, scratch, unity_src, limit).len();
-                let total = if PRE_AMP { limit } else { c_len };
-                while off < total && alive {
-                    let Some(lv) = levels.get_mut(..(total - off).min(64)) else {
-                        break;
-                    };
-                    let (m, scale) = if settled {
-                        let (w, ended) = self.env.fill_levels(lv);
-                        alive &= !ended;
-                        (w, self.fade.level() * self.lagged_product())
-                    } else {
-                        // Preserve tick rounding during a fade. Do not advance
-                        // the envelope after a stopping fade's last sample.
-                        let span = self.fade.live_frames(lv.len());
-                        let (w, ended) =
-                            self.env.fill_ticks(lv.get_mut(..span).unwrap_or_default());
-                        if self.lags_settled() {
-                            let lag = self.lagged_product();
-                            let lv = lv.get_mut(..w).unwrap_or_default();
-                            self.fade.scale(lv);
-                            for level in lv {
-                                *level *= lag;
-                            }
-                        } else {
-                            for level in lv.iter_mut().take(w) {
-                                *level = *level * self.fade.next() * self.tick_lags();
-                            }
-                        }
-                        alive &= !ended && !self.fade.ended();
-                        (w, 1.0)
-                    };
-                    let dst = (if PRE_AMP { &mut *amp_out } else { &mut *out })
-                        .get_mut(done + off..done + off + m)
-                        .unwrap_or_default();
-                    let cfg = (self.gain_smooth, scale, fixed, cfg!(not(feature = "trace")));
-                    let tcfg = (&mut silent_tail, tail, TAIL_SILENCE, TAIL_FRAMES);
-                    let src = Self::chunk_src(&self.ahead, scratch, unity_src, limit);
-                    let (w, stop, _peak) = mix_env_chunk::<PRE_AMP>(
-                        dst,
-                        if PRE_AMP { None } else { src.get(off..off + m) },
-                        lv.get(..m).unwrap_or_default(),
-                        &mut gain,
-                        self.target,
-                        cfg,
-                        tcfg,
-                    );
-                    record_peak!(self, _peak, 0.0_f32);
-                    off += w;
-                    alive &= !stop;
-                }
-                if PRE_AMP {
-                    silence(amp_out, done + off..done + n);
-                }
-                (self.gain, self.silent_tail) = (gain, silent_tail);
+                alive &= self.render_env_chunk_fallback::<PRE_AMP>(
+                    scratch,
+                    (out, amp_out),
+                    unity_src,
+                    (done, limit, n),
+                    (releasing, chunk_missing),
+                );
             }
             let pos_before = self.at(0);
             self.elapsed += n as u64;
-            let ended = if silent && self.source_engine.is_active() {
-                let motion = (self.at(0) - pos_before, self.speed, self.rate_ratio);
-                self.source_engine.advance_silent(
-                    &region,
-                    &self.loops,
+            let ended = if silent && self.has_flag(FLAG_SOURCE_ENGINE) {
+                let (delta, speed, cold) = (self.at(0) - pos_before, self.speed, &mut *self.cold);
+                let loops = match self.loop_count {
+                    0 => &[][..],
+                    1 => std::slice::from_ref(&self.loop0),
+                    _ => cold.loops.as_slice(),
+                };
+                cold.source_engine.advance_silent(
+                    region,
+                    loops,
                     released.is_some(),
                     n,
-                    motion,
+                    (delta, speed, cold.rate_ratio),
                 )
             } else {
                 !synth
                     && (!custom_mode || silent)
-                    && region.finished_with(&self.loops, self.at(0), released)
+                    && region.finished_with(self.loops_slice(), self.at(0), released)
             };
             alive &= !ended;
             done += n;
@@ -1997,18 +1556,10 @@ impl Voice {
                 silence(amp_out, done..total);
             }
         }
-        if alive {
-            self.region = Some(region);
-        } else {
-            retire_region(region);
-            self.clear_payload();
-        }
-        gain_mode.unwrap_or(PreAmpGain::Const([0.0, 0.0]))
+        (alive, gain_mode.unwrap_or(PreAmpGain::Const([0.0, 0.0])))
     }
 
-    /// Replays the [`PREROLL`] source frames before the cursor through the
-    /// pre-amp inserts at the current step, output discarded: a voice back
-    /// from being culled resumes with its filters' state as if they had run.
+    #[inline(never)]
     fn preroll(
         &mut self,
         scratch: &mut Scratch,
@@ -2018,18 +1569,15 @@ impl Voice {
     ) {
         let (step, now, missing) = (self.step(), self.at(0), self.missing);
         let frames = PREROLL.min((now / step).max(0.0) as usize);
-        let fit = fit_frames(step).min(SCRATCH);
-        let mut done = 0;
+        let (fit, mut done) = (fit_frames(step).min(SCRATCH), 0);
         while done < frames {
             let n = fit.min(frames - done);
-            let from = now - step * (frames - done) as f64;
             let filled = self.read_window(
                 scratch,
                 client,
                 region,
                 n,
-                (from, 0, step),
-                Ramp::NONE,
+                ((now - step * (frames - done) as f64, 0, step), Ramp::NONE),
                 None,
             );
             let Some(raw) = scratch.raw.get_mut(..filled).filter(|r| !r.is_empty()) else {
@@ -2041,13 +1589,7 @@ impl Voice {
         self.missing = missing;
     }
 
-    /// `n` frames of a stretching voice into `raw`: its two heads read at the
-    /// pitch's rate, each faded in and out over its grain (triangles that sum
-    /// to one), so the cursor moves at `speed` while the pitch holds. A head
-    /// restarts near the cursor, where it meets the other head in phase
-    /// ([`Self::restart_at`]). Head 0 plays the note's start in full.
-    // ponytail: a fixed 2048-frame grain; Time Machine's grain length and
-    // smoothing are held for scripts, not played.
+    #[inline(never)]
     fn read_stretched(
         &mut self,
         scratch: &mut Scratch,
@@ -2055,43 +1597,60 @@ impl Voice {
         region: &Region,
         n: usize,
     ) -> usize {
-        let at = self.at(0);
-        let step = self.step();
-        let grain_len = stretch_grain_len(self.sample_rate as u32);
+        let (at, step, grain_len) = (
+            self.at(0),
+            self.step(),
+            stretch_grain_len(self.sample_rate as u32),
+        );
         let half_grain = grain_len / 2;
-        if self.grain % grain_len == half_grain {
-            self.heads[0] = self.restart_at(scratch, client, region, (self.heads[1], at, step));
+        if self.cold.grain % grain_len == half_grain {
+            let h1 = self.cold.heads[1];
+            self.cold.heads[0] = self.restart_at(scratch, client, region, (h1, at, step));
         }
-        if self.grain.is_multiple_of(grain_len) {
-            self.heads[1] = self.restart_at(scratch, client, region, (self.heads[0], at, step));
+        if self.cold.grain.is_multiple_of(grain_len) {
+            let h0 = self.cold.heads[0];
+            self.cold.heads[1] = self.restart_at(scratch, client, region, (h0, at, step));
         }
-        let (h0, h1) = (self.heads[0], self.heads[1]);
-        let a = self.read_window(scratch, client, region, n, (h0, 0, step), Ramp::NONE, None);
+        let (h0, h1) = (self.cold.heads[0], self.cold.heads[1]);
+        let a = self.read_window(
+            scratch,
+            client,
+            region,
+            n,
+            ((h0, 0, step), Ramp::NONE),
+            None,
+        );
         if let (Some(head), Some(raw)) = (scratch.head.get_mut(..a), scratch.raw.get(..a)) {
             head.copy_from_slice(raw);
         }
-        let filled =
-            a.min(self.read_window(scratch, client, region, n, (h1, 0, step), Ramp::NONE, None));
-        let grain = self.grain;
-        let inv_grain = 1.0 / grain_len as f32;
-        let pairs = scratch.raw.iter_mut().zip(scratch.head.iter()).take(filled);
-        for (i, (b, a)) in pairs.enumerate() {
-            let phase = ((grain + half_grain + i as u64) % grain_len) as f32 * inv_grain;
-            let w = 1.0 - (2.0 * phase - 1.0).abs();
+        let filled = a.min(self.read_window(
+            scratch,
+            client,
+            region,
+            n,
+            ((h1, 0, step), Ramp::NONE),
+            None,
+        ));
+        let (grain, inv_grain) = (self.cold.grain, 1.0 / grain_len as f32);
+        for (i, (b, a)) in scratch
+            .raw
+            .iter_mut()
+            .zip(scratch.head.iter())
+            .take(filled)
+            .enumerate()
+        {
+            let w = 1.0
+                - (2.0 * ((grain + half_grain + i as u64) % grain_len) as f32 * inv_grain - 1.0)
+                    .abs();
             *b = [w * a[0] + (1.0 - w) * b[0], w * a[1] + (1.0 - w) * b[1]];
         }
-        for h in &mut self.heads {
+        for h in &mut self.cold.heads {
             *h += n as f64 * step;
         }
-        self.grain += n as u64;
+        self.cold.grain += n as u64;
         filled
     }
 
-    /// Where a head restarting at the cursor `at` starts, the other head now
-    /// at `other`, both reading at `step`: moved by up to [`align::RADIUS`]
-    /// output frames to where its first frames best match the other head's
-    /// next ones ([`align`]). The search reads ahead of what plays, so the
-    /// frames it finds not in memory are not counted as missing.
     fn restart_at(
         &mut self,
         scratch: &mut Scratch,
@@ -2099,17 +1658,18 @@ impl Voice {
         region: &Region,
         (other, at, step): (f64, f64, f64),
     ) -> f64 {
-        let min_span = (align::SPAN + 2 * align::MIN_RADIUS + 4) as f64;
-        let stride = (min_span * step / (SCRATCH - 4) as f64).ceil().max(1.0);
+        let stride = ((align::SPAN + 2 * align::MIN_RADIUS + 4) as f64 * step
+            / (SCRATCH - 4) as f64)
+            .ceil()
+            .max(1.0);
         let a_step = step * stride;
         let mono_fit = (((SCRATCH - 4) as f64 / a_step.max(1e-6)).floor() as usize).max(1);
         let radius = align::RADIUS.min(mono_fit.saturating_sub(align::SPAN + 4) / 2);
         if radius < align::MIN_RADIUS {
             return at;
         }
-        let missing = self.missing;
-        let mut template = [0.0; align::SPAN];
-        let mut candidates = [0.0; align::CANDIDATES];
+        let (missing, mut template, mut candidates) =
+            (self.missing, [0.0; align::SPAN], [0.0; align::CANDIDATES]);
         let shift = if self.read_mono(scratch, client, region, (other, a_step), &mut template)
             && let Some(template) = align::Template::new(&template)
             && let Some(candidates) = candidates.get_mut(..align::SPAN + 2 * radius)
@@ -2128,6 +1688,7 @@ impl Voice {
         at + shift as f64 * a_step
     }
 
+    #[inline(always)]
     fn window_slice<'a>(
         ahead: &'a [[f32; 2]],
         scratch_window: &'a [[f32; 2]],
@@ -2141,7 +1702,9 @@ impl Voice {
         .unwrap_or_default()
     }
 
-    fn settle_offline(
+    #[inline(never)]
+    #[cold]
+    fn settle_offline_slow(
         &mut self,
         client: &StreamClient,
         region: &Region,
@@ -2149,21 +1712,20 @@ impl Voice {
         len: usize,
         step: f64,
     ) {
-        if self.mode != RenderMode::Offline {
-            return;
-        }
-        std::hint::cold_path();
-        region.runs_with(&self.loops, lo, len, self.released, |_, run| {
-            prefetch_run(&region.sample, client, run, 0, step);
-        });
+        region.runs_with(
+            self.loops_slice(),
+            lo,
+            len,
+            self.released_opt(),
+            |_, run| {
+                prefetch_run(&region.sample, client, run, 0, step);
+            },
+        );
         if !client.settle(std::time::Duration::from_secs(5)) {
-            self.offline_wait_timeouts += 1;
+            self.cold.offline_wait_timeouts += 1;
         }
     }
 
-    /// The mono sums of `out.len()` frames of the region read from `base`
-    /// at `step`, linearly interpolated: plain, but enough to match
-    /// waveforms by. False when the read window cannot hold them all.
     fn read_mono(
         &mut self,
         scratch: &mut Scratch,
@@ -2177,13 +1739,11 @@ impl Voice {
             client,
             region,
             out.len(),
-            (base, 0, step),
-            Ramp::NONE,
-            None,
+            ((base, 0, step), Ramp::NONE, None),
         ) else {
             return false;
         };
-        let window = Self::window_slice(&self.ahead, &scratch.window, buf, span);
+        let window = Self::window_slice(self.ahead.as_slice(), &scratch.window, buf, span);
         for (i, v) in out.iter_mut().enumerate() {
             let x = base + step * i as f64 - lo as f64;
             let b = x.floor();
@@ -2199,10 +1759,7 @@ impl Voice {
         true
     }
 
-    /// Where `self.ahead` holds the `span` frames from unrolled position `lo`,
-    /// decoding [`AHEAD`] more when it does not. None when they cannot all be
-    /// had: a stretching or offline voice, or frames not yet streamed.
-    #[inline]
+    #[inline(always)]
     fn read_ahead(
         &mut self,
         scratch: &mut Scratch,
@@ -2215,39 +1772,48 @@ impl Voice {
         if self.ahead_len > 0
             && self.ahead_key == key
             && lo >= self.ahead_lo
-            && lo + span as i64 <= self.ahead_lo + self.ahead_len as i64
+            && lo + span as i64 <= self.ahead_lo + i64::from(self.ahead_len)
         {
             return Some((lo - self.ahead_lo) as usize);
         }
-        std::hint::cold_path();
-        if self.mode != RenderMode::Live || self.speed != 1.0 || lo < self.ahead_retry {
+        self.read_ahead_miss(scratch, client, region, lo, span, key)
+    }
+
+    #[inline(never)]
+    fn read_ahead_miss(
+        &mut self,
+        scratch: &mut Scratch,
+        client: &StreamClient,
+        region: &Region,
+        lo: i64,
+        span: usize,
+        key: u64,
+    ) -> Option<usize> {
+        if span > AHEAD
+            || self.mode != RenderMode::Live
+            || self.speed != 1.0
+            || (self.has_flag(FLAG_AHEAD_RETRY) && lo < self.cold.ahead_retry)
+        {
             return None;
         }
-        let missing = fill_window(
+        let missing = self.fill_window_into(
             region,
             client,
-            (&self.loops, key, self.mix.as_ref()),
             lo,
+            (key != NO_FRAME).then_some(key),
             &mut scratch.partner,
-            &mut self.decoded,
-            &mut self.ahead,
+            None,
         );
         if missing != 0 {
             self.ahead_len = 0;
-            self.ahead_retry = lo + (AHEAD / 4) as i64;
+            self.cold.ahead_retry = lo + (AHEAD / 4) as i64;
+            self.flags |= FLAG_AHEAD_RETRY | FLAG_COLD_DIRTY;
             return None;
         }
-        (self.ahead_lo, self.ahead_len, self.ahead_key) = (lo, AHEAD, key);
-        (span <= AHEAD).then_some(0)
+        (self.ahead_lo, self.ahead_len, self.ahead_key) = (lo, AHEAD as u16, key);
+        Some(0)
     }
 
-    /// Ensures the decoded source window for `n` frames at cursor `cur`
-    /// is available in either `self.ahead` or `scratch.window`, returning which buffer
-    /// holds it along with `(lo, span)`.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "takes each buffer and coefficient as its own argument"
-    )]
     #[inline]
     fn prepare_window(
         &mut self,
@@ -2255,45 +1821,36 @@ impl Voice {
         client: &StreamClient,
         region: &Region,
         n: usize,
-        cur: (f64, u64, f64),
-        ramp: Ramp,
-        bank: Option<&'static resample::SincBank>,
+        (cur, ramp, bank): ((f64, u64, f64), Ramp, Option<&'static resample::SincBank>),
     ) -> Option<(WindowBuf, i64, usize)> {
         let (lo, span) = window_span_with_bank(n, cur, ramp, bank, self.interpolation);
         let span = span.min(SCRATCH);
         if let Some(from) = self.read_ahead(scratch, client, region, lo, span) {
             return Some((WindowBuf::Ahead(from), lo, span));
         }
-        let step = ramp.step_at(cur.2, cur.1);
-        self.settle_offline(client, region, lo, span, step);
+        if self.mode == RenderMode::Offline {
+            self.settle_offline_slow(client, region, lo, span, ramp.step_at(cur.2, cur.1));
+        }
         let window = scratch.window.get_mut(..span)?;
-        let ctx = (&self.loops, self.released, self.mix.as_ref());
-        let missing = fill_window(
+        let missing = self.fill_window_into(
             region,
             client,
-            ctx,
             lo,
+            self.released_opt(),
             &mut scratch.partner,
-            &mut self.decoded,
-            window,
+            Some(window),
         );
         self.missing += u64::from(missing);
         Some((WindowBuf::Scratch, lo, span))
     }
 
-    /// Reads the region about a cursor at the pitch's step, frame `i` at
-    /// `base + travel(frames + i)` (a closed form from the anchor, so every
-    /// host block size lands on the same positions), and interpolates `n`
-    /// frames into `raw`; returns how many it filled.
-    #[allow(clippy::too_many_arguments, reason = "optional direct raw destination")]
     fn read_window(
         &mut self,
         scratch: &mut Scratch,
         client: &StreamClient,
         region: &Region,
         n: usize,
-        cursor: (f64, u64, f64),
-        ramp: Ramp,
+        (cursor, ramp): ((f64, u64, f64), Ramp),
         raw_dst: Option<&mut [[f32; 2]]>,
     ) -> usize {
         let bank = (self.interpolation == SampleInterpolation::Native
@@ -2302,15 +1859,14 @@ impl Voice {
             .then(|| resample::SincBank::of(cursor.2))
             .flatten();
         let Some((buf, lo, span)) =
-            self.prepare_window(scratch, client, region, n, cursor, ramp, bank)
+            self.prepare_window(scratch, client, region, n, (cursor, ramp, bank))
         else {
             return 0;
         };
-        let window = Self::window_slice(&self.ahead, &scratch.window, buf, span);
-        let dst = raw_dst.unwrap_or(&mut scratch.raw);
+        let window = Self::window_slice(self.ahead.as_slice(), &scratch.window, buf, span);
         interpolate_window(
             window,
-            dst,
+            raw_dst.unwrap_or(&mut scratch.raw),
             lo,
             n,
             cursor,
@@ -2322,10 +1878,557 @@ impl Voice {
     }
 }
 
+impl Voice {
+    #[must_use]
+    pub fn allocate() -> Self {
+        Self::allocate_with_granular(true)
+    }
+
+    #[must_use]
+    pub fn allocate_with_granular(with_granular: bool) -> Self {
+        resample::init();
+        let _ = LazyLock::force(&RETIRED_PAYLOADS);
+        let cold = Box::new(VoiceCold {
+            loops: Loops::new(),
+            mix: None,
+            table: None,
+            osc: None,
+            granular_state: with_granular
+                .then(|| Box::new(Granular::new(GranularSpec::default(), DEFAULT_RATE))),
+            source_hook: None,
+            source_engine: SourceModeEngine::allocate(),
+            synth_work: SynthWorkBuf::allocate(),
+            decoded_blend: kontra_stream::Decoded::new(),
+            heads: [0.0; 2],
+            grain: 0,
+            rate_ratio: 1.0,
+            offline_wait_timeouts: 0,
+            ahead_retry: i64::MIN,
+            life_release_frame: None,
+        });
+        Self {
+            region: None,
+            core: VoiceCore {
+                loop0: Loop::default(),
+                loop_count: 0,
+                interpolation: SampleInterpolation::Native,
+                mode: RenderMode::Live,
+                flags: 0,
+                ahead_len: 0,
+                missing_declick_left: 0,
+                missing_declick_total: missing_declick_frames(DEFAULT_RATE),
+                anchor: 0.0,
+                elapsed: 0,
+                step: 1.0,
+                ramp: Ramp::NONE,
+                gain: [[0.0; 2]; 2],
+                target: [[0.0; 2]; 2],
+                gain_smooth: gain_smooth_coef(DEFAULT_RATE),
+                sample_rate: DEFAULT_RATE as f32,
+                lagged: [1.0; LAGS],
+                lag: [Lag::NONE; LAGS],
+                env: Envelope::new(Ahdsr::GATE),
+                fade: Fade::NONE,
+                life: Life::Held,
+                decoded_main: kontra_stream::Decoded::new(),
+                ahead: Box::new([[0.0; 2]; AHEAD]),
+                ahead_lo: 0,
+                ahead_key: NO_FRAME,
+                released: NO_FRAME,
+                missing: 0,
+                speed: 1.0,
+                loop_tune: 1.0,
+                silent_tail: 0,
+                #[cfg(feature = "trace")]
+                last_peak: 0.0,
+                last_prefetch_pos: i64::MIN,
+                last_prefetch_released: NO_FRAME,
+                cold,
+            },
+        }
+    }
+
+    pub fn set_sample_rate(&mut self, rate: u32) {
+        self.core.sample_rate = rate.max(1) as f32;
+        self.core.gain_smooth = gain_smooth_coef(rate);
+        self.core.missing_declick_total = missing_declick_frames(rate);
+    }
+
+    pub fn start(&mut self, start: VoiceStart) {
+        let c = &mut self.core;
+        (
+            c.ahead_len,
+            c.missing_declick_left,
+            c.last_prefetch_pos,
+            c.last_prefetch_released,
+        ) = (0, 0, i64::MIN, NO_FRAME);
+        (c.anchor, c.elapsed, c.step, c.ramp) = (0.0, 0, clamp_step(start.step), Ramp::NONE);
+        (c.gain, c.target, c.lagged, c.lag) =
+            (start.gain, start.gain, start.lag.map(|l| l.gain), start.lag);
+        c.env = Envelope::new(start.envelope);
+        c.fade = match start.fade {
+            Some((FadeTarget::Hold(level), ..)) if level > 0.0 => Fade::SILENT,
+            _ => Fade::NONE,
+        };
+        (
+            c.life,
+            c.released,
+            c.missing,
+            c.loop_tune,
+            c.silent_tail,
+            c.interpolation,
+        ) = (Life::Held, NO_FRAME, 0, 1.0, 0, SampleInterpolation::Native);
+        c.speed = if start.speed.is_finite() {
+            start.speed.clamp(0.0, MAX_SPEED)
+        } else {
+            1.0
+        };
+        #[cfg(feature = "trace")]
+        {
+            c.last_peak = 0.0;
+        }
+        let loops = start.region.loops_slice();
+        let need_cold = (c.flags & (COLD_ACTIVE_MASK | FLAG_AHEAD_RETRY | FLAG_COLD_DIRTY)) != 0
+            || c.loop_count > 1
+            || loops.len() > 1
+            || start.mix.is_some()
+            || start.region.mix.is_some()
+            || start.region.table.is_some()
+            || start.oscillator.is_some()
+            || start.granular.is_some()
+            || c.speed != 1.0;
+        if need_cold {
+            c.start_cold(&start);
+        } else if let Some(&l) = loops.first() {
+            (c.loop0, c.loop_count) = (l, 1);
+            apply_loop_shift(
+                std::slice::from_mut(&mut c.loop0),
+                &start.region,
+                start.loop_shift,
+            );
+            c.flags = if (c.loop0.tune_ratio - 1.0).abs() > 1e-6 {
+                FLAG_HAS_TUNED_LOOP
+            } else {
+                0
+            };
+        } else {
+            (c.loop_count, c.flags) = (0, 0);
+        }
+        if let Some((target, frames, curve)) = start.fade {
+            self.fade_along(target, frames, curve);
+        }
+        if let Some(prev) = self.region.replace(start.region) {
+            retire_region(prev);
+        }
+    }
+
+    pub fn retrigger(&mut self, start: VoiceStart) {
+        let (prev_env, prev_gain, prev_lagged, prev_fade) = (
+            self.core.env,
+            self.core.gain,
+            self.core.lagged,
+            self.core.fade,
+        );
+        let (active, envelope, has_fade) = (self.is_active(), start.envelope, start.fade.is_some());
+        self.start(start);
+        if active {
+            (self.core.env, self.core.gain, self.core.lagged) = (prev_env, prev_gain, prev_lagged);
+            self.core.env.retrigger(envelope);
+            if !has_fade {
+                self.core.fade = prev_fade;
+            }
+        }
+    }
+
+    pub fn set_release_frames(&mut self, frames: u32) {
+        self.core.env.set_release(frames);
+    }
+    pub fn release(&mut self) {
+        if self.core.released == NO_FRAME {
+            self.core.released = self.core.at(0) as u64;
+        }
+        self.core.last_prefetch_pos = i64::MIN;
+        self.core.env.release();
+    }
+    pub fn key_up(&mut self, now: u64, key_up: KeyUp) {
+        self.core.cold.life_release_frame = (key_up == KeyUp::Release).then(|| {
+            self.release();
+            now
+        });
+        if self.core.life != Life::Ending {
+            self.core.life = Life::Released;
+        }
+    }
+    pub fn end_by_release(&mut self, now: u64) -> bool {
+        let (first, at) = (!self.is_ending(), self.released_at().unwrap_or(now));
+        if self.core.released == NO_FRAME {
+            self.core.released = self.core.at(0) as u64;
+        }
+        self.core.last_prefetch_pos = i64::MIN;
+        self.core.env.force_release();
+        self.core.cold.life_release_frame = Some(at);
+        self.core.life = Life::Ending;
+        first
+    }
+    pub fn fade(&mut self, target: FadeTarget, frames: u32) -> bool {
+        self.fade_along(target, frames, FadeCurve::Linear)
+    }
+    pub fn fade_along(&mut self, target: FadeTarget, frames: u32, curve: FadeCurve) -> bool {
+        self.core.fade.start(target, frames, curve);
+        let first = target == FadeTarget::End && !self.is_ending();
+        if target == FadeTarget::End {
+            self.core.cold.life_release_frame = self.released_at();
+            self.core.life = Life::Ending;
+        }
+        first
+    }
+    #[must_use]
+    pub fn is_released(&self) -> bool {
+        self.core.life == Life::Released
+    }
+    #[must_use]
+    pub fn is_ending(&self) -> bool {
+        self.core.life == Life::Ending
+    }
+    #[must_use]
+    pub fn released_at(&self) -> Option<u64> {
+        (self.core.life != Life::Held)
+            .then_some(self.core.cold.life_release_frame)
+            .flatten()
+    }
+    pub fn kill(&mut self) {
+        if let Some(region) = self.region.take() {
+            retire_region(region);
+        }
+        self.core.clear_payload();
+    }
+    pub fn set_speed(&mut self, speed: f64) {
+        let clamped = if speed.is_finite() {
+            speed.clamp(0.0, MAX_SPEED)
+        } else {
+            1.0
+        };
+        self.core.speed = clamped;
+        if clamped != 1.0 {
+            self.core.flags |= FLAG_COLD_DIRTY;
+        }
+    }
+    pub fn set_reverse(&mut self, reverse: bool) {
+        let Some(region) = self.region.as_mut() else {
+            return;
+        };
+        if region.reverse == reverse {
+            return;
+        }
+        let span = region.end.saturating_sub(region.start) as f64;
+        if span > 1.0 && self.core.anchor > 0.0 && self.core.anchor < span {
+            self.core.anchor = (span - 1.0 - self.core.anchor).clamp(0.0, span - 1.0);
+        }
+        region.reverse = reverse;
+        self.core.last_prefetch_pos = i64::MIN;
+        self.core.ahead_len = 0;
+        self.core.set_flag(FLAG_AHEAD_RETRY, false);
+    }
+    pub fn set_rate_ratio(&mut self, ratio: f64) {
+        self.core.cold.rate_ratio = if ratio.is_finite() && ratio > 0.0 {
+            ratio.clamp(0.05, 16.0)
+        } else {
+            1.0
+        };
+        self.core.flags |= FLAG_COLD_DIRTY;
+    }
+    pub fn set_source_hook(&mut self, hook: Option<(SourceHookFn, HookState)>) {
+        self.core.set_flag(FLAG_HAS_HOOK, hook.is_some());
+        self.core.cold.source_hook = hook;
+    }
+    pub fn set_sample_interpolation(&mut self, interpolation: SampleInterpolation) {
+        self.core.interpolation = interpolation;
+    }
+    pub fn source_hook(&self) -> Option<&HookState> {
+        self.core
+            .has_flag(FLAG_HAS_HOOK)
+            .then(|| self.core.cold.source_hook.as_ref().map(|(_, s)| s))
+            .flatten()
+    }
+    pub fn source_hook_mut(&mut self) -> Option<&mut HookState> {
+        self.core
+            .has_flag(FLAG_HAS_HOOK)
+            .then(|| self.core.cold.source_hook.as_mut().map(|(_, s)| s))
+            .flatten()
+    }
+    pub fn configure_source_mode(&mut self, spec: Option<&SourceModeSpec>) {
+        self.core.cold.source_engine.configure(spec);
+        let active = self.core.cold.source_engine.is_active();
+        self.core.set_flag(FLAG_SOURCE_ENGINE, active);
+    }
+    pub fn update_source_mode(&mut self, spec: Option<&SourceModeSpec>) {
+        self.core.cold.source_engine.update_params(spec);
+        let active = self.core.cold.source_engine.is_active();
+        self.core.set_flag(FLAG_SOURCE_ENGINE, active);
+    }
+    pub fn configure_beat_machine(&mut self, spec: &BeatMachineSpec) {
+        self.core.cold.source_engine.configure_beat_machine(spec);
+        self.core.set_flag(FLAG_SOURCE_ENGINE, true);
+    }
+    pub fn update_beat_machine(&mut self, spec: &BeatMachineSpec) {
+        self.core.cold.source_engine.update_beat_machine(spec);
+        self.core.set_flag(FLAG_SOURCE_ENGINE, true);
+    }
+    #[must_use]
+    pub fn source_mode_phase(&self) -> f64 {
+        if self.core.has_flag(FLAG_SOURCE_ENGINE) {
+            self.core.cold.source_engine.grain_phase()
+        } else {
+            0.0
+        }
+    }
+    pub fn set_source_mode_phase(&mut self, phase: f64) {
+        if self.core.has_flag(FLAG_SOURCE_ENGINE) {
+            self.core.cold.source_engine.set_grain_phase(phase);
+        }
+    }
+    #[must_use]
+    #[inline(always)]
+    pub fn is_source_mode_active(&self) -> bool {
+        self.core.has_flag(FLAG_SOURCE_ENGINE)
+    }
+    pub fn source_mode_engine_mut(&mut self) -> Option<&mut SourceModeEngine> {
+        self.core
+            .has_flag(FLAG_SOURCE_ENGINE)
+            .then_some(&mut *self.core.cold.source_engine)
+    }
+    pub fn set_tempo_bpm(&mut self, bpm: f64) {
+        if self.core.has_flag(FLAG_SOURCE_ENGINE) {
+            self.core.cold.source_engine.set_tempo_bpm(bpm);
+        }
+    }
+    #[must_use]
+    pub fn base_step(&self) -> f64 {
+        self.core.ramp.step_at(self.core.step, self.core.elapsed)
+    }
+    pub fn ramp_step_to(&mut self, to: f64, frames: u32) {
+        let (cur, target) = (self.base_step(), clamp_step(to));
+        if frames == 0 || (target - cur).abs() <= 1e-12 {
+            self.set_step(target);
+        } else {
+            self.set_step_ramp(cur, target, frames);
+        }
+    }
+    pub fn set_step(&mut self, step: f64) {
+        (
+            self.core.anchor,
+            self.core.elapsed,
+            self.core.step,
+            self.core.last_prefetch_pos,
+            self.core.ramp,
+        ) = (self.core.at(0), 0, clamp_step(step), i64::MIN, Ramp::NONE);
+    }
+    pub fn set_step_ramp(&mut self, from: f64, to: f64, frames: u32) {
+        self.set_step(from);
+        if frames > 0 {
+            self.core.ramp = Ramp {
+                per_frame: (clamp_step(to) - self.core.step) / f64::from(frames),
+                frames: u64::from(frames),
+            };
+        }
+    }
+    pub fn set_gain(&mut self, gain: Gain) {
+        self.core.target = gain;
+    }
+    pub fn set_lag(&mut self, lag: Lags) {
+        self.core.lag = lag;
+    }
+    pub fn set_mix(&mut self, mix: Mix) {
+        if self.region.is_some() && self.core.mix_ref() != Some(&mix) {
+            self.core.cold.mix = Some(mix);
+            self.core.ahead_len = 0;
+            self.core.cold.ahead_retry = self.core.at(0) as i64 + (AHEAD / 4) as i64;
+            self.core.flags |= FLAG_HAS_MIX | FLAG_AHEAD_RETRY | FLAG_COLD_DIRTY;
+        }
+    }
+    pub fn set_read(&mut self, read: Read) {
+        if self.core.has_flag(FLAG_HAS_TABLE)
+            && let Some(table) = self.core.cold.table.as_mut()
+        {
+            table.read = read;
+        }
+    }
+    #[must_use]
+    pub fn wavetable_position(&self) -> Option<f32> {
+        self.core
+            .has_flag(FLAG_HAS_TABLE)
+            .then(|| self.core.cold.table.as_ref().map(|t| t.read.position))
+            .flatten()
+    }
+    pub fn update_envelope(&mut self, settings: Ahdsr) {
+        self.core.env.update_params(settings);
+    }
+    #[must_use]
+    pub fn current_gain(&self) -> Gain {
+        let level =
+            self.core.lagged_product() * self.core.env.output_gain() * self.core.fade.level();
+        self.core.gain.map(|row| row.map(|g| g * level))
+    }
+    #[must_use]
+    pub fn target_gain(&self) -> Gain {
+        let lagged: f32 = self.core.lag.iter().map(|l| l.gain).product();
+        self.core.target.map(|row| row.map(|g| g * lagged))
+    }
+    #[must_use]
+    #[inline(always)]
+    pub fn is_active(&self) -> bool {
+        self.region.is_some()
+    }
+    #[must_use]
+    pub fn envelope_stage(&self) -> &'static str {
+        self.core.env.stage_name()
+    }
+    pub fn envelope_level(&self) -> f32 {
+        self.core.env.level()
+    }
+    #[cfg(feature = "trace")]
+    #[must_use]
+    pub fn last_peak(&self) -> f32 {
+        self.core.last_peak
+    }
+    pub fn set_render_mode(&mut self, mode: RenderMode) {
+        self.core.mode = mode;
+    }
+    #[must_use]
+    pub fn offline_wait_timeouts(&self) -> u64 {
+        self.core.cold.offline_wait_timeouts
+    }
+    #[must_use]
+    pub fn missing_frames(&self) -> u64 {
+        self.core.missing
+    }
+    #[must_use]
+    #[inline(always)]
+    pub fn is_culled(&self) -> bool {
+        self.core.has_flag(FLAG_CULLED)
+    }
+    #[must_use]
+    pub fn step(&self) -> f64 {
+        self.core.step()
+    }
+    #[must_use]
+    pub fn position(&self) -> f64 {
+        self.core.at(0)
+    }
+    #[must_use]
+    pub fn sample_frame(&self, region: &Region) -> Option<u64> {
+        let loops = if self.region.is_some() {
+            self.core.loops_slice()
+        } else {
+            region.loops_slice()
+        };
+        region
+            .locate_with(
+                loops,
+                self.core.at(0).max(0.) as u64,
+                self.core.released_opt(),
+            )
+            .map(|r| r.first)
+    }
+
+    pub fn render(
+        &mut self,
+        scratch: &mut Scratch,
+        client: &StreamClient,
+        now: u64,
+        out: &mut [[f32; 2]],
+    ) {
+        self.render_inner::<false, true, false>(scratch, client, now, out, &mut [], |_, _| {});
+    }
+    pub fn render_through(
+        &mut self,
+        scratch: &mut Scratch,
+        client: &StreamClient,
+        now: u64,
+        out: &mut [[f32; 2]],
+        mut insert: impl FnMut(&mut [[f32; 2]]),
+    ) {
+        self.render_inner::<false, false, false>(
+            scratch,
+            client,
+            now,
+            out,
+            &mut [],
+            |stage, io| {
+                if stage == VoiceStage::PreAmp {
+                    insert(io);
+                }
+            },
+        );
+    }
+    pub fn render_pre_amp(
+        &mut self,
+        scratch: &mut Scratch,
+        client: &StreamClient,
+        now: u64,
+        raw_out: &mut [[f32; 2]],
+        amp_out: &mut [[f32; 2]],
+    ) -> PreAmpGain {
+        let total = raw_out.len().min(amp_out.len());
+        let (Some(raw), Some(amp)) = (raw_out.get_mut(..total), amp_out.get_mut(..total)) else {
+            return PreAmpGain::Const([0.0, 0.0]);
+        };
+        self.render_inner::<false, true, true>(scratch, client, now, raw, amp, |_, _| {})
+    }
+    pub fn render_through_stages(
+        &mut self,
+        scratch: &mut Scratch,
+        client: &StreamClient,
+        now: u64,
+        out: &mut [[f32; 2]],
+        insert: impl FnMut(VoiceStage, &mut [[f32; 2]]),
+    ) {
+        self.render_inner::<true, false, false>(scratch, client, now, out, &mut [], insert);
+    }
+
+    #[inline]
+    fn render_inner<const POST: bool, const PLAIN: bool, const PRE_AMP: bool>(
+        &mut self,
+        scratch: &mut Scratch,
+        client: &StreamClient,
+        now: u64,
+        out: &mut [[f32; 2]],
+        amp_out: &mut [[f32; 2]],
+        insert: impl FnMut(VoiceStage, &mut [[f32; 2]]),
+    ) -> PreAmpGain {
+        let Some(region) = self.region.as_ref() else {
+            if PRE_AMP {
+                out.fill([0.0; 2]);
+            }
+            return PreAmpGain::Const([0.0, 0.0]);
+        };
+        let (alive, gm) = self.core.render_with_region::<POST, PLAIN, PRE_AMP>(
+            region,
+            scratch,
+            client,
+            now,
+            (out, amp_out),
+            insert,
+        );
+        if !alive {
+            std::hint::cold_path();
+            if let Some(region) = self.region.take() {
+                retire_region(region);
+            }
+            self.core.clear_payload();
+        }
+        gm
+    }
+}
+
+fn apply_loop_shift(loops: &mut [Loop], r: &Region, shift: [f32; 2]) {
+    if shift != [0.0, 0.0] {
+        zone::shift_loops(loops, r.sample.frames(), r.start, r.end, shift[0], shift[1]);
+    }
+}
 fn silence(buf: &mut [[f32; 2]], range: std::ops::Range<usize>) {
     buf.get_mut(range).unwrap_or_default().fill([0.0; 2]);
 }
-
 fn clamp_step(step: f64) -> f64 {
     if step.is_finite() {
         step.clamp(1.0 / 1024.0, MAX_STEP)

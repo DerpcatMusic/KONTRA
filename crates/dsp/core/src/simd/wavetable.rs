@@ -686,85 +686,53 @@ pub fn sinc_const_stereo_fast(
         {
             // SAFETY: runtime CPU features verified (`has_avx512` or `detect_tier() >= 2`),
             // and both `window` and `rows` bounds are proved for every frame `0..raw.len()`.
+            macro_rules! run_const {
+                ($f:ident) => {
+                    match chunks_per_row {
+                        4 => $f::<4>(
+                            window,
+                            raw,
+                            rows,
+                            bank_phases,
+                            4,
+                            half,
+                            base,
+                            lo,
+                            start_frame,
+                            first_step,
+                        ),
+                        3 => $f::<3>(
+                            window,
+                            raw,
+                            rows,
+                            bank_phases,
+                            3,
+                            half,
+                            base,
+                            lo,
+                            start_frame,
+                            first_step,
+                        ),
+                        _ => $f::<0>(
+                            window,
+                            raw,
+                            rows,
+                            bank_phases,
+                            chunks_per_row,
+                            half,
+                            base,
+                            lo,
+                            start_frame,
+                            first_step,
+                        ),
+                    }
+                };
+            }
             unsafe {
                 if has_avx512() {
-                    match chunks_per_row {
-                        4 => sinc_const_8x_avx512::<4>(
-                            window,
-                            raw,
-                            rows,
-                            bank_phases,
-                            4,
-                            half,
-                            base,
-                            lo,
-                            start_frame,
-                            first_step,
-                        ),
-                        3 => sinc_const_8x_avx512::<3>(
-                            window,
-                            raw,
-                            rows,
-                            bank_phases,
-                            3,
-                            half,
-                            base,
-                            lo,
-                            start_frame,
-                            first_step,
-                        ),
-                        _ => sinc_const_8x_avx512::<0>(
-                            window,
-                            raw,
-                            rows,
-                            bank_phases,
-                            chunks_per_row,
-                            half,
-                            base,
-                            lo,
-                            start_frame,
-                            first_step,
-                        ),
-                    }
+                    run_const!(sinc_const_8x_avx512);
                 } else {
-                    match chunks_per_row {
-                        4 => sinc_const_4x_avx2::<4>(
-                            window,
-                            raw,
-                            rows,
-                            bank_phases,
-                            4,
-                            half,
-                            base,
-                            lo,
-                            start_frame,
-                            first_step,
-                        ),
-                        3 => sinc_const_4x_avx2::<3>(
-                            window,
-                            raw,
-                            rows,
-                            bank_phases,
-                            3,
-                            half,
-                            base,
-                            lo,
-                            start_frame,
-                            first_step,
-                        ),
-                        _ => sinc_const_4x_avx2::<0>(
-                            window,
-                            raw,
-                            rows,
-                            bank_phases,
-                            chunks_per_row,
-                            half,
-                            base,
-                            lo,
-                            start_frame,
-                            first_step,
-                        ),
-                    }
+                    run_const!(sinc_const_4x_avx2);
                 }
             }
             return raw.len();
@@ -823,91 +791,56 @@ pub fn sinc_ramped_bank_stereo_fast(
         {
             // SAFETY: runtime CPU features verified (`has_avx512` or `detect_tier() >= 2`),
             // and `window`/`rows` bounds are proved for every frame `0..raw.len()`.
+            macro_rules! run_ramped {
+                ($f:ident) => {
+                    match chunks_per_row {
+                        4 => $f::<4>(
+                            window,
+                            raw,
+                            rows,
+                            bank_phases,
+                            4,
+                            half,
+                            base_minus_lo,
+                            first_step,
+                            per_frame,
+                            ramp_frames,
+                            start_k,
+                        ),
+                        3 => $f::<3>(
+                            window,
+                            raw,
+                            rows,
+                            bank_phases,
+                            3,
+                            half,
+                            base_minus_lo,
+                            first_step,
+                            per_frame,
+                            ramp_frames,
+                            start_k,
+                        ),
+                        _ => $f::<0>(
+                            window,
+                            raw,
+                            rows,
+                            bank_phases,
+                            chunks_per_row,
+                            half,
+                            base_minus_lo,
+                            first_step,
+                            per_frame,
+                            ramp_frames,
+                            start_k,
+                        ),
+                    }
+                };
+            }
             unsafe {
                 if has_avx512() {
-                    match chunks_per_row {
-                        4 => sinc_ramped_8x_avx512::<4>(
-                            window,
-                            raw,
-                            rows,
-                            bank_phases,
-                            4,
-                            half,
-                            base_minus_lo,
-                            first_step,
-                            per_frame,
-                            ramp_frames,
-                            start_k,
-                        ),
-                        3 => sinc_ramped_8x_avx512::<3>(
-                            window,
-                            raw,
-                            rows,
-                            bank_phases,
-                            3,
-                            half,
-                            base_minus_lo,
-                            first_step,
-                            per_frame,
-                            ramp_frames,
-                            start_k,
-                        ),
-                        _ => sinc_ramped_8x_avx512::<0>(
-                            window,
-                            raw,
-                            rows,
-                            bank_phases,
-                            chunks_per_row,
-                            half,
-                            base_minus_lo,
-                            first_step,
-                            per_frame,
-                            ramp_frames,
-                            start_k,
-                        ),
-                    }
+                    run_ramped!(sinc_ramped_8x_avx512);
                 } else {
-                    match chunks_per_row {
-                        4 => sinc_ramped_4x_avx2::<4>(
-                            window,
-                            raw,
-                            rows,
-                            bank_phases,
-                            4,
-                            half,
-                            base_minus_lo,
-                            first_step,
-                            per_frame,
-                            ramp_frames,
-                            start_k,
-                        ),
-                        3 => sinc_ramped_4x_avx2::<3>(
-                            window,
-                            raw,
-                            rows,
-                            bank_phases,
-                            3,
-                            half,
-                            base_minus_lo,
-                            first_step,
-                            per_frame,
-                            ramp_frames,
-                            start_k,
-                        ),
-                        _ => sinc_ramped_4x_avx2::<0>(
-                            window,
-                            raw,
-                            rows,
-                            bank_phases,
-                            chunks_per_row,
-                            half,
-                            base_minus_lo,
-                            first_step,
-                            per_frame,
-                            ramp_frames,
-                            start_k,
-                        ),
-                    }
+                    run_ramped!(sinc_ramped_4x_avx2);
                 }
             }
             return raw.len();
@@ -931,17 +864,21 @@ pub fn sinc_ramped_bank_stereo_fast(
 
 /// Computes `(lr0, lr1)` as two `__m128` vectors (each holding `[L, R, _, _]`)
 /// for a single frame using 2-way FMA trees to halve dependency latency.
+/// Computes the phase-blended unreduced 4-stereo-pair `__m256` accumulator for one sinc frame.
+/// Blending at 256-bit before reduction cuts shuffle/add work in half and enables a 4x4 64-bit
+/// transpose reduction across 4 frames with zero register spills.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[inline]
-unsafe fn sinc_frame_pair_avx2<const CHUNKS: usize>(
+#[inline(always)]
+unsafe fn sinc_frame_blended_avx2<const CHUNKS: usize>(
     win_ptr: *const f32,
     row_ptr: *const f32,
     row_chunks: usize,
-) -> (std::arch::x86_64::__m128, std::arch::x86_64::__m128) {
+    alpha: f32,
+) -> std::arch::x86_64::__m256 {
     use std::arch::x86_64::{
-        _mm_add_ps, _mm_movehl_ps, _mm256_add_ps, _mm256_castps256_ps128, _mm256_extractf128_ps,
-        _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_setzero_ps,
+        _mm256_add_ps, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_set1_ps,
+        _mm256_setzero_ps, _mm256_sub_ps,
     };
     // SAFETY: Caller proved `win_ptr[0..row_chunks*8]` and `row_ptr[0..2*row_chunks*8]` are in bounds.
     let (acc0, acc1) = unsafe {
@@ -951,7 +888,6 @@ unsafe fn sinc_frame_pair_avx2<const CHUNKS: usize>(
             let x1 = _mm256_loadu_ps(win_ptr.add(8));
             let x2 = _mm256_loadu_ps(win_ptr.add(16));
             let x3 = _mm256_loadu_ps(win_ptr.add(24));
-
             let a0_a = _mm256_fmadd_ps(
                 x2,
                 _mm256_loadu_ps(row_ptr.add(16)),
@@ -999,9 +935,25 @@ unsafe fn sinc_frame_pair_avx2<const CHUNKS: usize>(
             (a0, a1)
         } else {
             let u1_ptr = row_ptr.add(row_chunks * 8);
-            let mut a0 = _mm256_setzero_ps();
-            let mut a1 = _mm256_setzero_ps();
-            for c in 0..row_chunks {
+            let mut a0_a = _mm256_setzero_ps();
+            let mut a0_b = _mm256_setzero_ps();
+            let mut a1_a = _mm256_setzero_ps();
+            let mut a1_b = _mm256_setzero_ps();
+            let mut c = 0usize;
+            while c + 2 <= row_chunks {
+                let off0 = c * 8;
+                let off1 = off0 + 8;
+                let vx0 = _mm256_loadu_ps(win_ptr.add(off0));
+                let vx1 = _mm256_loadu_ps(win_ptr.add(off1));
+                a0_a = _mm256_fmadd_ps(vx0, _mm256_loadu_ps(row_ptr.add(off0)), a0_a);
+                a0_b = _mm256_fmadd_ps(vx1, _mm256_loadu_ps(row_ptr.add(off1)), a0_b);
+                a1_a = _mm256_fmadd_ps(vx0, _mm256_loadu_ps(u1_ptr.add(off0)), a1_a);
+                a1_b = _mm256_fmadd_ps(vx1, _mm256_loadu_ps(u1_ptr.add(off1)), a1_b);
+                c += 2;
+            }
+            let mut a0 = _mm256_add_ps(a0_a, a0_b);
+            let mut a1 = _mm256_add_ps(a1_a, a1_b);
+            if c < row_chunks {
                 let off = c * 8;
                 let vx = _mm256_loadu_ps(win_ptr.add(off));
                 a0 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(row_ptr.add(off)), a0);
@@ -1010,25 +962,57 @@ unsafe fn sinc_frame_pair_avx2<const CHUNKS: usize>(
             (a0, a1)
         }
     };
-    let s0 = _mm_add_ps(
-        _mm256_castps256_ps128(acc0),
-        _mm256_extractf128_ps::<1>(acc0),
-    );
-    let s1 = _mm_add_ps(
-        _mm256_castps256_ps128(acc1),
-        _mm256_extractf128_ps::<1>(acc1),
-    );
-    (
-        _mm_add_ps(s0, _mm_movehl_ps(s0, s0)),
-        _mm_add_ps(s1, _mm_movehl_ps(s1, s1)),
+    _mm256_fmadd_ps(_mm256_set1_ps(alpha), _mm256_sub_ps(acc1, acc0), acc0)
+}
+
+/// Horizontally reduces 4 stereo-pair `__m256` accumulators into `[L0,R0, L1,R1, L2,R2, L3,R3]`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline(always)]
+fn hsum_stereo4_avx2(
+    r0: std::arch::x86_64::__m256,
+    r1: std::arch::x86_64::__m256,
+    r2: std::arch::x86_64::__m256,
+    r3: std::arch::x86_64::__m256,
+) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::{
+        _mm256_add_ps, _mm256_castpd_ps, _mm256_castps_pd, _mm256_permute2f128_ps,
+        _mm256_unpackhi_pd, _mm256_unpacklo_pd,
+    };
+    let s02 = _mm256_castps_pd(_mm256_add_ps(
+        _mm256_permute2f128_ps::<0x20>(r0, r2),
+        _mm256_permute2f128_ps::<0x31>(r0, r2),
+    ));
+    let s13 = _mm256_castps_pd(_mm256_add_ps(
+        _mm256_permute2f128_ps::<0x20>(r1, r3),
+        _mm256_permute2f128_ps::<0x31>(r1, r3),
+    ));
+    _mm256_add_ps(
+        _mm256_castpd_ps(_mm256_unpacklo_pd(s02, s13)),
+        _mm256_castpd_ps(_mm256_unpackhi_pd(s02, s13)),
     )
+}
+
+/// Horizontally reduces one stereo-pair `__m256` accumulator into `[L, R]`
+/// in the exact `((p0+p2) + (p1+p3))` order used by `hsum_stereo4_avx2`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline(always)]
+fn hsum_stereo1_avx2(r: std::arch::x86_64::__m256) -> [f32; 2] {
+    use std::arch::x86_64::{
+        _mm_add_ps, _mm_movehl_ps, _mm256_castps256_ps128, _mm256_extractf128_ps,
+    };
+    let s = _mm_add_ps(_mm256_castps256_ps128(r), _mm256_extractf128_ps::<1>(r));
+    let out = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    let arr: [f32; 4] = unsafe { std::mem::transmute(out) };
+    [arr[0], arr[1]]
 }
 
 /// Evaluates 4 stereo sinc frames from precomputed `__m256d` positions and writes
 /// a single 32-byte (`4 × [f32; 2]`) chunk.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[inline]
+#[inline(always)]
 unsafe fn sinc_eval4_from_pos_avx2<const CHUNKS: usize>(
     win_base: *const f32,
     rows_base: *const f32,
@@ -1041,19 +1025,18 @@ unsafe fn sinc_eval4_from_pos_avx2<const CHUNKS: usize>(
     dst: &mut [f32; 8],
 ) {
     use std::arch::x86_64::{
-        __m256, _mm_max_epi32, _mm_min_epi32, _mm_movelh_ps, _mm_setzero_si128, _mm256_add_pd,
-        _mm256_castps128_ps256, _mm256_cvtepi32_pd, _mm256_cvtpd_ps, _mm256_cvttpd_epi32,
-        _mm256_floor_pd, _mm256_fmadd_ps, _mm256_insertf128_ps, _mm256_mul_pd, _mm256_set1_pd,
-        _mm256_sub_pd, _mm256_sub_ps, _mm256_unpacklo_ps,
+        _mm_max_epi32, _mm_min_epi32, _mm_setzero_si128, _mm256_add_pd, _mm256_cvtepi32_pd,
+        _mm256_cvtpd_ps, _mm256_cvttpd_epi32, _mm256_floor_pd, _mm256_max_pd, _mm256_min_pd,
+        _mm256_mul_pd, _mm256_set1_pd, _mm256_setzero_pd, _mm256_storeu_ps, _mm256_sub_pd,
     };
     let v_half = _mm256_set1_pd(0.5);
     let v_c_pd = _mm256_floor_pd(_mm256_add_pd(v_pos, v_half));
     let v_c_i = _mm256_cvttpd_epi32(v_c_pd);
     let v_frac = _mm256_sub_pd(v_pos, v_c_pd);
-    let v_t = std::arch::x86_64::_mm256_min_pd(
-        std::arch::x86_64::_mm256_max_pd(
+    let v_t = _mm256_min_pd(
+        _mm256_max_pd(
             _mm256_mul_pd(_mm256_add_pd(v_frac, v_half), v_phases),
-            std::arch::x86_64::_mm256_setzero_pd(),
+            _mm256_setzero_pd(),
         ),
         v_phases,
     );
@@ -1061,48 +1044,43 @@ unsafe fn sinc_eval4_from_pos_avx2<const CHUNKS: usize>(
     let v_p = _mm_min_epi32(_mm_max_epi32(v_p_raw, _mm_setzero_si128()), v_max_p);
     let v_a4 = _mm256_cvtpd_ps(_mm256_sub_pd(v_t, _mm256_cvtepi32_pd(v_p)));
 
-    // SAFETY: `__m128i` and `[i32; 4]` have identical 16-byte layout.
+    // SAFETY: `__m128i`/`__m128` and `[i32; 4]`/`[f32; 4]` have identical 16-byte layouts.
     let centers: [i32; 4] = unsafe { std::mem::transmute(v_c_i) };
     let phases: [i32; 4] = unsafe { std::mem::transmute(v_p) };
+    let alphas: [f32; 4] = unsafe { std::mem::transmute(v_a4) };
 
     // SAFETY: Caller proved all 4 frames' window and row ranges are in bounds.
-    let (a0, b0) = unsafe {
-        let from = (centers[0] as usize - half) * 2;
-        let row = (phases[0] as usize) * row_floats;
-        sinc_frame_pair_avx2::<CHUNKS>(win_base.add(from), rows_base.add(row), row_chunks)
+    let (r0, r1, r2, r3) = unsafe {
+        (
+            sinc_frame_blended_avx2::<CHUNKS>(
+                win_base.add((centers[0] as usize - half) * 2),
+                rows_base.add((phases[0] as usize) * row_floats),
+                row_chunks,
+                alphas[0],
+            ),
+            sinc_frame_blended_avx2::<CHUNKS>(
+                win_base.add((centers[1] as usize - half) * 2),
+                rows_base.add((phases[1] as usize) * row_floats),
+                row_chunks,
+                alphas[1],
+            ),
+            sinc_frame_blended_avx2::<CHUNKS>(
+                win_base.add((centers[2] as usize - half) * 2),
+                rows_base.add((phases[2] as usize) * row_floats),
+                row_chunks,
+                alphas[2],
+            ),
+            sinc_frame_blended_avx2::<CHUNKS>(
+                win_base.add((centers[3] as usize - half) * 2),
+                rows_base.add((phases[3] as usize) * row_floats),
+                row_chunks,
+                alphas[3],
+            ),
+        )
     };
-    let (a1, b1) = unsafe {
-        let from = (centers[1] as usize - half) * 2;
-        let row = (phases[1] as usize) * row_floats;
-        sinc_frame_pair_avx2::<CHUNKS>(win_base.add(from), rows_base.add(row), row_chunks)
-    };
-    let (a2, b2) = unsafe {
-        let from = (centers[2] as usize - half) * 2;
-        let row = (phases[2] as usize) * row_floats;
-        sinc_frame_pair_avx2::<CHUNKS>(win_base.add(from), rows_base.add(row), row_chunks)
-    };
-    let (a3, b3) = unsafe {
-        let from = (centers[3] as usize - half) * 2;
-        let row = (phases[3] as usize) * row_floats;
-        sinc_frame_pair_avx2::<CHUNKS>(win_base.add(from), rows_base.add(row), row_chunks)
-    };
-
-    // Pack 4 stereo pairs into two __m256 registers and blend all 4 frames in one FMA.
-    let lo_a = _mm_movelh_ps(a0, a1);
-    let hi_a = _mm_movelh_ps(a2, a3);
-    let all_a = _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(lo_a), hi_a);
-
-    let lo_b = _mm_movelh_ps(b0, b1);
-    let hi_b = _mm_movelh_ps(b2, b3);
-    let all_b = _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(lo_b), hi_b);
-
-    // Duplicate [a0, a1, a2, a3] -> [a0, a0, a1, a1 | a2, a2, a3, a3]
-    let a_lo = _mm256_castps128_ps256(v_a4);
-    let a_hi = _mm256_insertf128_ps::<1>(a_lo, std::arch::x86_64::_mm_movehl_ps(v_a4, v_a4));
-    let v_a_dup = _mm256_unpacklo_ps(a_hi, a_hi);
-    let res = _mm256_fmadd_ps(v_a_dup, _mm256_sub_ps(all_b, all_a), all_a);
-    // SAFETY: `[f32; 8]` and `__m256` have identical 32-byte layout.
-    *dst = unsafe { std::mem::transmute::<__m256, [f32; 8]>(res) };
+    let res = hsum_stereo4_avx2(r0, r1, r2, r3);
+    // SAFETY: `dst` is 8 contiguous `f32` values.
+    unsafe { _mm256_storeu_ps(dst.as_mut_ptr(), res) };
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1121,8 +1099,7 @@ unsafe fn sinc_const_4x_avx2<const CHUNKS: usize>(
     first_step: f64,
 ) {
     use std::arch::x86_64::{
-        _mm_add_ps, _mm_fmadd_ps, _mm_set1_epi32, _mm_set1_ps, _mm_sub_ps, _mm256_add_pd,
-        _mm256_mul_pd, _mm256_set1_pd, _mm256_setr_pd, _mm256_sub_pd,
+        _mm_set1_epi32, _mm256_add_pd, _mm256_mul_pd, _mm256_set1_pd, _mm256_setr_pd, _mm256_sub_pd,
     };
     let row_chunks = if CHUNKS > 0 { CHUNKS } else { chunks_per_row };
     let row_floats = row_chunks * 8;
@@ -1163,12 +1140,15 @@ unsafe fn sinc_const_4x_avx2<const CHUNKS: usize>(
         let from = (center_i as usize - half) * 2;
         let row = (p_i as usize) * row_floats;
         // SAFETY: Caller proved bounds for every frame in `raw`.
-        let (lr0, lr1) = unsafe {
-            sinc_frame_pair_avx2::<CHUNKS>(win_base.add(from), rows_base.add(row), row_chunks)
+        let r = unsafe {
+            sinc_frame_blended_avx2::<CHUNKS>(
+                win_base.add(from),
+                rows_base.add(row),
+                row_chunks,
+                a32,
+            )
         };
-        let out = _mm_fmadd_ps(_mm_set1_ps(a32), _mm_sub_ps(lr1, lr0), lr0);
-        let arr: [f32; 4] = unsafe { std::mem::transmute(_mm_add_ps(out, _mm_set1_ps(0.0))) };
-        *frame = [arr[0], arr[1]];
+        *frame = hsum_stereo1_avx2(r);
     }
 }
 
@@ -1189,8 +1169,8 @@ unsafe fn sinc_ramped_4x_avx2<const CHUNKS: usize>(
     start_k: u64,
 ) {
     use std::arch::x86_64::{
-        _mm_fmadd_ps, _mm_set1_epi32, _mm_set1_ps, _mm_sub_ps, _mm256_add_pd, _mm256_fmadd_pd,
-        _mm256_max_pd, _mm256_min_pd, _mm256_mul_pd, _mm256_set1_pd, _mm256_setr_pd, _mm256_sub_pd,
+        _mm_set1_epi32, _mm256_add_pd, _mm256_fmadd_pd, _mm256_max_pd, _mm256_min_pd,
+        _mm256_mul_pd, _mm256_set1_pd, _mm256_setr_pd, _mm256_sub_pd,
     };
     let row_chunks = if CHUNKS > 0 { CHUNKS } else { chunks_per_row };
     let row_floats = row_chunks * 8;
@@ -1250,28 +1230,76 @@ unsafe fn sinc_ramped_4x_avx2<const CHUNKS: usize>(
         let from = (center_i as usize - half) * 2;
         let row = (p_i as usize) * row_floats;
         // SAFETY: Caller proved bounds for every frame in `raw`.
-        let (lr0, lr1) = unsafe {
-            sinc_frame_pair_avx2::<CHUNKS>(win_base.add(from), rows_base.add(row), row_chunks)
+        let r = unsafe {
+            sinc_frame_blended_avx2::<CHUNKS>(
+                win_base.add(from),
+                rows_base.add(row),
+                row_chunks,
+                a32,
+            )
         };
-        let out = _mm_fmadd_ps(_mm_set1_ps(a32), _mm_sub_ps(lr1, lr0), lr0);
-        let arr: [f32; 4] = unsafe { std::mem::transmute(out) };
-        *frame = [arr[0], arr[1]];
+        *frame = hsum_stereo1_avx2(r);
     }
 }
 
-/// Computes `(lr0, lr1)` as two `__m128` vectors (`[L, R, _, _]`) using AVX-512
-/// 16-float (8 stereo frames per FMA) accumulation.
+/// Horizontally reduces 4 stereo-pair `__m256` accumulators into `[L0,R0, L1,R1, L2,R2, L3,R3]`
+/// under matching AVX-512 target features (zero `vzeroupper` / ABI transitions).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline]
-unsafe fn sinc_frame_pair_avx512<const CHUNKS: usize>(
+#[inline(always)]
+fn hsum_stereo4_avx512(
+    r0: std::arch::x86_64::__m256,
+    r1: std::arch::x86_64::__m256,
+    r2: std::arch::x86_64::__m256,
+    r3: std::arch::x86_64::__m256,
+) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::{
+        _mm256_add_ps, _mm256_castpd_ps, _mm256_castps_pd, _mm256_permute2f128_ps,
+        _mm256_unpackhi_pd, _mm256_unpacklo_pd,
+    };
+    let s02 = _mm256_castps_pd(_mm256_add_ps(
+        _mm256_permute2f128_ps::<0x20>(r0, r2),
+        _mm256_permute2f128_ps::<0x31>(r0, r2),
+    ));
+    let s13 = _mm256_castps_pd(_mm256_add_ps(
+        _mm256_permute2f128_ps::<0x20>(r1, r3),
+        _mm256_permute2f128_ps::<0x31>(r1, r3),
+    ));
+    _mm256_add_ps(
+        _mm256_castpd_ps(_mm256_unpacklo_pd(s02, s13)),
+        _mm256_castpd_ps(_mm256_unpackhi_pd(s02, s13)),
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
+#[inline(always)]
+fn hsum_stereo1_avx512(r: std::arch::x86_64::__m256) -> [f32; 2] {
+    use std::arch::x86_64::{
+        _mm_add_ps, _mm_movehl_ps, _mm256_castps256_ps128, _mm256_extractf128_ps,
+    };
+    let s = _mm_add_ps(_mm256_castps256_ps128(r), _mm256_extractf128_ps::<1>(r));
+    let out = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    let arr: [f32; 4] = unsafe { std::mem::transmute(out) };
+    [arr[0], arr[1]]
+}
+
+/// Computes the phase-blended unreduced 4-stereo-pair `__m256` accumulator for one sinc frame
+/// using AVX-512 16-float (8 stereo frames per FMA) accumulation, blending at 512-bit before
+/// folding `512 -> 256` once.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
+#[inline(always)]
+unsafe fn sinc_frame_blended_avx512<const CHUNKS: usize>(
     win_ptr: *const f32,
     row_ptr: *const f32,
     row_chunks: usize,
-) -> (std::arch::x86_64::__m128, std::arch::x86_64::__m128) {
+    alpha: f32,
+) -> std::arch::x86_64::__m256 {
     use std::arch::x86_64::*;
+    let va512 = _mm512_set1_ps(alpha);
     // SAFETY: Caller proved `win_ptr[0..row_chunks*8]` and `row_ptr[0..2*row_chunks*8]` are in bounds.
-    let (a0_256, a1_256) = unsafe {
+    unsafe {
         if CHUNKS == 4 {
             let u1_ptr = row_ptr.add(32);
             let x0 = _mm512_loadu_ps(win_ptr);
@@ -1286,96 +1314,94 @@ unsafe fn sinc_frame_pair_avx512<const CHUNKS: usize>(
                 _mm512_loadu_ps(u1_ptr.add(16)),
                 _mm512_mul_ps(x0, _mm512_loadu_ps(u1_ptr)),
             );
-            (
-                _mm256_add_ps(_mm512_castps512_ps256(a0), _mm512_extractf32x8_ps::<1>(a0)),
-                _mm256_add_ps(_mm512_castps512_ps256(a1), _mm512_extractf32x8_ps::<1>(a1)),
-            )
+            let b = _mm512_fmadd_ps(va512, _mm512_sub_ps(a1, a0), a0);
+            _mm256_add_ps(_mm512_castps512_ps256(b), _mm512_extractf32x8_ps::<1>(b))
         } else if CHUNKS == 3 {
             let u1_ptr = row_ptr.add(24);
             let x0 = _mm512_loadu_ps(win_ptr);
             let x1 = _mm256_loadu_ps(win_ptr.add(16));
             let a0_512 = _mm512_mul_ps(x0, _mm512_loadu_ps(row_ptr));
             let a1_512 = _mm512_mul_ps(x0, _mm512_loadu_ps(u1_ptr));
-            let a0_rem = _mm256_mul_ps(x1, _mm256_loadu_ps(row_ptr.add(16)));
-            let a1_rem = _mm256_mul_ps(x1, _mm256_loadu_ps(u1_ptr.add(16)));
-            (
+            let a0 = _mm256_fmadd_ps(
+                x1,
+                _mm256_loadu_ps(row_ptr.add(16)),
                 _mm256_add_ps(
-                    _mm256_add_ps(
-                        _mm512_castps512_ps256(a0_512),
-                        _mm512_extractf32x8_ps::<1>(a0_512),
-                    ),
-                    a0_rem,
+                    _mm512_castps512_ps256(a0_512),
+                    _mm512_extractf32x8_ps::<1>(a0_512),
                 ),
+            );
+            let a1 = _mm256_fmadd_ps(
+                x1,
+                _mm256_loadu_ps(u1_ptr.add(16)),
                 _mm256_add_ps(
-                    _mm256_add_ps(
-                        _mm512_castps512_ps256(a1_512),
-                        _mm512_extractf32x8_ps::<1>(a1_512),
-                    ),
-                    a1_rem,
+                    _mm512_castps512_ps256(a1_512),
+                    _mm512_extractf32x8_ps::<1>(a1_512),
                 ),
-            )
+            );
+            _mm256_fmadd_ps(_mm512_castps512_ps256(va512), _mm256_sub_ps(a1, a0), a0)
         } else {
             let u1_ptr = row_ptr.add(row_chunks * 8);
-            let mut a0_512 = _mm512_setzero_ps();
-            let mut a1_512 = _mm512_setzero_ps();
+            let mut a0_a = _mm512_setzero_ps();
+            let mut a0_b = _mm512_setzero_ps();
+            let mut a1_a = _mm512_setzero_ps();
+            let mut a1_b = _mm512_setzero_ps();
             let mut c = 0usize;
-            while c + 2 <= row_chunks {
+            while c + 4 <= row_chunks {
+                let off0 = c * 8;
+                let off1 = off0 + 16;
+                let vx0 = _mm512_loadu_ps(win_ptr.add(off0));
+                let vx1 = _mm512_loadu_ps(win_ptr.add(off1));
+                a0_a = _mm512_fmadd_ps(vx0, _mm512_loadu_ps(row_ptr.add(off0)), a0_a);
+                a0_b = _mm512_fmadd_ps(vx1, _mm512_loadu_ps(row_ptr.add(off1)), a0_b);
+                a1_a = _mm512_fmadd_ps(vx0, _mm512_loadu_ps(u1_ptr.add(off0)), a1_a);
+                a1_b = _mm512_fmadd_ps(vx1, _mm512_loadu_ps(u1_ptr.add(off1)), a1_b);
+                c += 4;
+            }
+            let mut a0_512 = _mm512_add_ps(a0_a, a0_b);
+            let mut a1_512 = _mm512_add_ps(a1_a, a1_b);
+            if c + 2 <= row_chunks {
                 let off = c * 8;
                 let vx = _mm512_loadu_ps(win_ptr.add(off));
                 a0_512 = _mm512_fmadd_ps(vx, _mm512_loadu_ps(row_ptr.add(off)), a0_512);
                 a1_512 = _mm512_fmadd_ps(vx, _mm512_loadu_ps(u1_ptr.add(off)), a1_512);
                 c += 2;
             }
-            let mut a0 = _mm256_add_ps(
-                _mm512_castps512_ps256(a0_512),
-                _mm512_extractf32x8_ps::<1>(a0_512),
-            );
-            let mut a1 = _mm256_add_ps(
-                _mm512_castps512_ps256(a1_512),
-                _mm512_extractf32x8_ps::<1>(a1_512),
+            let b_512 = _mm512_fmadd_ps(va512, _mm512_sub_ps(a1_512, a0_512), a0_512);
+            let mut b = _mm256_add_ps(
+                _mm512_castps512_ps256(b_512),
+                _mm512_extractf32x8_ps::<1>(b_512),
             );
             if c < row_chunks {
                 let off = c * 8;
                 let vx = _mm256_loadu_ps(win_ptr.add(off));
-                a0 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(row_ptr.add(off)), a0);
-                a1 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(u1_ptr.add(off)), a1);
+                let r0 = _mm256_mul_ps(vx, _mm256_loadu_ps(row_ptr.add(off)));
+                let r1 = _mm256_mul_ps(vx, _mm256_loadu_ps(u1_ptr.add(off)));
+                b = _mm256_add_ps(
+                    b,
+                    _mm256_fmadd_ps(_mm512_castps512_ps256(va512), _mm256_sub_ps(r1, r0), r0),
+                );
             }
-            (a0, a1)
+            b
         }
-    };
-    let s0 = _mm_add_ps(
-        _mm256_castps256_ps128(a0_256),
-        _mm256_extractf128_ps::<1>(a0_256),
-    );
-    let s1 = _mm_add_ps(
-        _mm256_castps256_ps128(a1_256),
-        _mm256_extractf128_ps::<1>(a1_256),
-    );
-    (
-        _mm_add_ps(s0, _mm_movehl_ps(s0, s0)),
-        _mm_add_ps(s1, _mm_movehl_ps(s1, s1)),
-    )
+    }
 }
 
 /// Evaluates 8 stereo sinc frames from precomputed `__m512d` positions and writes
-/// a single 64-byte (`8 × [f32; 2]`) chunk.
+/// a single 64-byte (`8 × [f32; 2]`) chunk in two 4-frame groups (zero register spills).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline]
-#[allow(clippy::too_many_arguments)]
+#[inline(always)]
 unsafe fn sinc_eval8_from_pos_avx512<const CHUNKS: usize>(
     win_base: *const f32,
     rows_base: *const f32,
-    row_floats: usize,
-    row_chunks: usize,
-    half: usize,
+    shape: (usize, usize, usize),
     v_pos: std::arch::x86_64::__m512d,
     v_phases: std::arch::x86_64::__m512d,
     v_max_p: std::arch::x86_64::__m256i,
-    v_dup_idx: std::arch::x86_64::__m512i,
     dst: &mut [f32; 16],
 ) {
     use std::arch::x86_64::*;
+    let (row_floats, row_chunks, half) = shape;
     let v_half = _mm512_set1_pd(0.5);
     let v_c_pd = _mm512_roundscale_pd::<0x09>(_mm512_add_pd(v_pos, v_half));
     let v_c_i = _mm512_cvttpd_epi32(v_c_pd);
@@ -1391,90 +1417,65 @@ unsafe fn sinc_eval8_from_pos_avx512<const CHUNKS: usize>(
     let v_p = _mm256_min_epi32(_mm256_max_epi32(v_p_raw, _mm256_setzero_si256()), v_max_p);
     let v_a8 = _mm512_cvtpd_ps(_mm512_sub_pd(v_t, _mm512_cvtepi32_pd(v_p)));
 
-    // SAFETY: `__m256i` and `[i32; 8]` have identical 32-byte layout.
+    // SAFETY: `__m256i`/`__m256` and `[i32; 8]`/`[f32; 8]` have identical 32-byte layouts.
     let centers: [i32; 8] = unsafe { std::mem::transmute(v_c_i) };
     let phases: [i32; 8] = unsafe { std::mem::transmute(v_p) };
+    let alphas: [f32; 8] = unsafe { std::mem::transmute(v_a8) };
 
-    // SAFETY: Caller proved all 8 frames' window and row ranges are in bounds.
-    let (a0, b0) = unsafe {
-        sinc_frame_pair_avx512::<CHUNKS>(
+    // SAFETY: Caller proved all 8 frames' window and row ranges are in bounds, and `dst` is 16 floats.
+    unsafe {
+        let r0 = sinc_frame_blended_avx512::<CHUNKS>(
             win_base.add((centers[0] as usize - half) * 2),
             rows_base.add((phases[0] as usize) * row_floats),
             row_chunks,
-        )
-    };
-    let (a1, b1) = unsafe {
-        sinc_frame_pair_avx512::<CHUNKS>(
+            alphas[0],
+        );
+        let r1 = sinc_frame_blended_avx512::<CHUNKS>(
             win_base.add((centers[1] as usize - half) * 2),
             rows_base.add((phases[1] as usize) * row_floats),
             row_chunks,
-        )
-    };
-    let (a2, b2) = unsafe {
-        sinc_frame_pair_avx512::<CHUNKS>(
+            alphas[1],
+        );
+        let r2 = sinc_frame_blended_avx512::<CHUNKS>(
             win_base.add((centers[2] as usize - half) * 2),
             rows_base.add((phases[2] as usize) * row_floats),
             row_chunks,
-        )
-    };
-    let (a3, b3) = unsafe {
-        sinc_frame_pair_avx512::<CHUNKS>(
+            alphas[2],
+        );
+        let r3 = sinc_frame_blended_avx512::<CHUNKS>(
             win_base.add((centers[3] as usize - half) * 2),
             rows_base.add((phases[3] as usize) * row_floats),
             row_chunks,
-        )
-    };
-    let (a4, b4) = unsafe {
-        sinc_frame_pair_avx512::<CHUNKS>(
+            alphas[3],
+        );
+        _mm256_storeu_ps(dst.as_mut_ptr(), hsum_stereo4_avx512(r0, r1, r2, r3));
+
+        let r4 = sinc_frame_blended_avx512::<CHUNKS>(
             win_base.add((centers[4] as usize - half) * 2),
             rows_base.add((phases[4] as usize) * row_floats),
             row_chunks,
-        )
-    };
-    let (a5, b5) = unsafe {
-        sinc_frame_pair_avx512::<CHUNKS>(
+            alphas[4],
+        );
+        let r5 = sinc_frame_blended_avx512::<CHUNKS>(
             win_base.add((centers[5] as usize - half) * 2),
             rows_base.add((phases[5] as usize) * row_floats),
             row_chunks,
-        )
-    };
-    let (a6, b6) = unsafe {
-        sinc_frame_pair_avx512::<CHUNKS>(
+            alphas[5],
+        );
+        let r6 = sinc_frame_blended_avx512::<CHUNKS>(
             win_base.add((centers[6] as usize - half) * 2),
             rows_base.add((phases[6] as usize) * row_floats),
             row_chunks,
-        )
-    };
-    let (a7, b7) = unsafe {
-        sinc_frame_pair_avx512::<CHUNKS>(
+            alphas[6],
+        );
+        let r7 = sinc_frame_blended_avx512::<CHUNKS>(
             win_base.add((centers[7] as usize - half) * 2),
             rows_base.add((phases[7] as usize) * row_floats),
             row_chunks,
-        )
-    };
-
-    let lo0 = _mm256_insertf128_ps::<1>(
-        _mm256_castps128_ps256(_mm_movelh_ps(a0, a1)),
-        _mm_movelh_ps(a2, a3),
-    );
-    let hi0 = _mm256_insertf128_ps::<1>(
-        _mm256_castps128_ps256(_mm_movelh_ps(a4, a5)),
-        _mm_movelh_ps(a6, a7),
-    );
-    let lo1 = _mm256_insertf128_ps::<1>(
-        _mm256_castps128_ps256(_mm_movelh_ps(b0, b1)),
-        _mm_movelh_ps(b2, b3),
-    );
-    let hi1 = _mm256_insertf128_ps::<1>(
-        _mm256_castps128_ps256(_mm_movelh_ps(b4, b5)),
-        _mm_movelh_ps(b6, b7),
-    );
-    let v_lr0 = _mm512_insertf32x8::<1>(_mm512_castps256_ps512(lo0), hi0);
-    let v_lr1 = _mm512_insertf32x8::<1>(_mm512_castps256_ps512(lo1), hi1);
-    let v_a16 = _mm512_permutexvar_ps(v_dup_idx, _mm512_castps256_ps512(v_a8));
-    let v_out = _mm512_fmadd_ps(v_a16, _mm512_sub_ps(v_lr1, v_lr0), v_lr0);
-    // SAFETY: `dst` is 16 contiguous `f32` values.
-    unsafe { _mm512_storeu_ps(dst.as_mut_ptr(), v_out) };
+            alphas[7],
+        );
+        _mm256_storeu_ps(dst.as_mut_ptr().add(8), hsum_stereo4_avx512(r4, r5, r6, r7));
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1502,7 +1503,6 @@ unsafe fn sinc_const_8x_avx512<const CHUNKS: usize>(
     let v_eight = _mm512_set1_pd(8.0);
     let v_phases = _mm512_set1_pd(bank_phases as f64);
     let v_max_p = _mm256_set1_epi32((bank_phases - 1) as i32);
-    let v_dup_idx = _mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7);
     let k0 = start_frame as f64;
     let mut v_idx = _mm512_setr_pd(
         k0,
@@ -1522,8 +1522,13 @@ unsafe fn sinc_const_8x_avx512<const CHUNKS: usize>(
         // SAFETY: Caller proved bounds for every frame in `raw`.
         unsafe {
             sinc_eval8_from_pos_avx512::<CHUNKS>(
-                win_base, rows_base, row_floats, row_chunks, half, v_pos, v_phases, v_max_p,
-                v_dup_idx, dst,
+                win_base,
+                rows_base,
+                (row_floats, row_chunks, half),
+                v_pos,
+                v_phases,
+                v_max_p,
+                dst,
             );
         }
     }
@@ -1542,12 +1547,15 @@ unsafe fn sinc_const_8x_avx512<const CHUNKS: usize>(
         let from = (center_i as usize - half) * 2;
         let row = (p_i as usize) * row_floats;
         // SAFETY: Caller proved bounds for every frame in `raw`.
-        let (lr0, lr1) = unsafe {
-            sinc_frame_pair_avx512::<CHUNKS>(win_base.add(from), rows_base.add(row), row_chunks)
+        let r = unsafe {
+            sinc_frame_blended_avx512::<CHUNKS>(
+                win_base.add(from),
+                rows_base.add(row),
+                row_chunks,
+                a32,
+            )
         };
-        let out = _mm_fmadd_ps(_mm_set1_ps(a32), _mm_sub_ps(lr1, lr0), lr0);
-        let arr: [f32; 4] = unsafe { std::mem::transmute(out) };
-        *frame = [arr[0], arr[1]];
+        *frame = hsum_stereo1_avx512(r);
     }
 }
 
@@ -1581,7 +1589,6 @@ unsafe fn sinc_ramped_8x_avx512<const CHUNKS: usize>(
     let v_eight = _mm512_set1_pd(8.0);
     let v_phases = _mm512_set1_pd(bank_phases as f64);
     let v_max_p = _mm256_set1_epi32((bank_phases - 1) as i32);
-    let v_dup_idx = _mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7);
     let k0 = start_k as f64;
     let mut v_k = _mm512_setr_pd(
         k0,
@@ -1608,8 +1615,13 @@ unsafe fn sinc_ramped_8x_avx512<const CHUNKS: usize>(
         // SAFETY: Caller proved bounds for every frame in `raw`.
         unsafe {
             sinc_eval8_from_pos_avx512::<CHUNKS>(
-                win_base, rows_base, row_floats, row_chunks, half, v_pos, v_phases, v_max_p,
-                v_dup_idx, dst,
+                win_base,
+                rows_base,
+                (row_floats, row_chunks, half),
+                v_pos,
+                v_phases,
+                v_max_p,
+                dst,
             );
         }
     }
@@ -1633,12 +1645,15 @@ unsafe fn sinc_ramped_8x_avx512<const CHUNKS: usize>(
         let from = (center_i as usize - half) * 2;
         let row = (p_i as usize) * row_floats;
         // SAFETY: Caller proved bounds for every frame in `raw`.
-        let (lr0, lr1) = unsafe {
-            sinc_frame_pair_avx512::<CHUNKS>(win_base.add(from), rows_base.add(row), row_chunks)
+        let r = unsafe {
+            sinc_frame_blended_avx512::<CHUNKS>(
+                win_base.add(from),
+                rows_base.add(row),
+                row_chunks,
+                a32,
+            )
         };
-        let out = _mm_fmadd_ps(_mm_set1_ps(a32), _mm_sub_ps(lr1, lr0), lr0);
-        let arr: [f32; 4] = unsafe { std::mem::transmute(out) };
-        *frame = [arr[0], arr[1]];
+        *frame = hsum_stereo1_avx512(r);
     }
 }
 
@@ -1862,7 +1877,7 @@ impl CubicSpan {
 /// stereo pairs into `(vy0, vy1, vy2, vy3)`, each holding `[L0,R0, L1,R1, L2,R2, L3,R3]`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[inline]
+#[inline(always)]
 unsafe fn load_hermite_stereo4_avx2(
     win_base: *const f32,
     b: [i32; 4],
@@ -1895,8 +1910,42 @@ unsafe fn load_hermite_stereo4_avx2(
 }
 
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
+#[inline(always)]
+unsafe fn load_hermite_stereo4_avx512(
+    win_base: *const f32,
+    b: [i32; 4],
+) -> (
+    std::arch::x86_64::__m256,
+    std::arch::x86_64::__m256,
+    std::arch::x86_64::__m256,
+    std::arch::x86_64::__m256,
+) {
+    use std::arch::x86_64::*;
+    // SAFETY: Caller proved `b[k] >= 1` and `b[k] + 3 <= window.len()`.
+    let (d0, d1, d2, d3) = unsafe {
+        (
+            _mm256_castps_pd(_mm256_loadu_ps(win_base.add((b[0] as usize - 1) * 2))),
+            _mm256_castps_pd(_mm256_loadu_ps(win_base.add((b[1] as usize - 1) * 2))),
+            _mm256_castps_pd(_mm256_loadu_ps(win_base.add((b[2] as usize - 1) * 2))),
+            _mm256_castps_pd(_mm256_loadu_ps(win_base.add((b[3] as usize - 1) * 2))),
+        )
+    };
+    let t0 = _mm256_unpacklo_pd(d0, d1);
+    let t1 = _mm256_unpackhi_pd(d0, d1);
+    let t2 = _mm256_unpacklo_pd(d2, d3);
+    let t3 = _mm256_unpackhi_pd(d2, d3);
+    (
+        _mm256_castpd_ps(_mm256_permute2f128_pd::<0x20>(t0, t2)),
+        _mm256_castpd_ps(_mm256_permute2f128_pd::<0x20>(t1, t3)),
+        _mm256_castpd_ps(_mm256_permute2f128_pd::<0x31>(t0, t2)),
+        _mm256_castpd_ps(_mm256_permute2f128_pd::<0x31>(t1, t3)),
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[inline]
+#[inline(always)]
 unsafe fn cubic_eval4_from_pos_avx2<const LAGRANGE: bool>(
     win_base: *const f32,
     v_pos: std::arch::x86_64::__m256d,
@@ -1954,7 +2003,7 @@ unsafe fn cubic_eval4_from_pos_avx2<const LAGRANGE: bool>(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline]
+#[inline(always)]
 unsafe fn cubic_eval8_from_pos_avx512<const LAGRANGE: bool>(
     win_base: *const f32,
     v_pos: std::arch::x86_64::__m512d,
@@ -1968,9 +2017,10 @@ unsafe fn cubic_eval8_from_pos_avx512<const LAGRANGE: bool>(
     let vt = _mm512_permutexvar_ps(v_dup_idx, _mm512_castps256_ps512(v_t8));
     // SAFETY: `__m256i` and `[i32; 8]` have identical 32-byte layout.
     let b: [i32; 8] = unsafe { std::mem::transmute(v_b_i) };
-    let (a0, a1, a2, a3) = unsafe { load_hermite_stereo4_avx2(win_base, [b[0], b[1], b[2], b[3]]) };
+    let (a0, a1, a2, a3) =
+        unsafe { load_hermite_stereo4_avx512(win_base, [b[0], b[1], b[2], b[3]]) };
     let (c0, c1_h, c2_h, c3_h) =
-        unsafe { load_hermite_stereo4_avx2(win_base, [b[4], b[5], b[6], b[7]]) };
+        unsafe { load_hermite_stereo4_avx512(win_base, [b[4], b[5], b[6], b[7]]) };
     let vy0 = _mm512_insertf32x8::<1>(_mm512_castps256_ps512(a0), c0);
     let vy1 = _mm512_insertf32x8::<1>(_mm512_castps256_ps512(a1), c1_h);
     let vy2 = _mm512_insertf32x8::<1>(_mm512_castps256_ps512(a2), c2_h);
@@ -2334,7 +2384,7 @@ pub fn wavetable_ramped_const_simd(
 /// Uses a single 64-bit load + `pmovsxwd` + `cvtdq2ps` when not wrapping the ring seam.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[inline]
+#[inline(always)]
 unsafe fn load4_taps_m128(ptr: *const i16, mask: usize, i: usize) -> std::arch::x86_64::__m128 {
     use std::arch::x86_64::{
         __m128i, _mm_cvtepi16_epi32, _mm_cvtepi32_ps, _mm_loadl_epi64, _mm_setr_ps,
@@ -2359,7 +2409,7 @@ unsafe fn load4_taps_m128(ptr: *const i16, mask: usize, i: usize) -> std::arch::
 /// and an in-register AVX2 4x4 dual-lane transpose (zero stack spills).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[inline]
+#[inline(always)]
 unsafe fn load_hermite_taps8(
     ptr: *const i16,
     mask: usize,
@@ -2408,7 +2458,7 @@ unsafe fn load_hermite_taps8(
 /// Evaluates 8 frames of 4-point cubic Hermite interpolation in AVX2+FMA.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[inline]
+#[inline(always)]
 fn hermite8_avx2(
     y0: std::arch::x86_64::__m256,
     y1: std::arch::x86_64::__m256,
@@ -2439,7 +2489,7 @@ fn hermite8_avx2(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[inline]
+#[inline(always)]
 unsafe fn eval_wt_level8<const HAS_MORPH: bool>(
     p0: *const i16,
     p1: *const i16,
@@ -2471,7 +2521,7 @@ unsafe fn eval_wt_level8<const HAS_MORPH: bool>(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline]
+#[inline(always)]
 fn hermite16_avx512(
     y0: std::arch::x86_64::__m512,
     y1: std::arch::x86_64::__m512,
@@ -2501,7 +2551,81 @@ fn hermite16_avx512(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline]
+#[inline(always)]
+unsafe fn load4_taps_m128_avx512(
+    ptr: *const i16,
+    mask: usize,
+    i: usize,
+) -> std::arch::x86_64::__m128 {
+    use std::arch::x86_64::{
+        __m128i, _mm_cvtepi16_epi32, _mm_cvtepi32_ps, _mm_loadl_epi64, _mm_setr_ps,
+    };
+    // SAFETY: Caller proved `len == mask + 1` (power of two).
+    unsafe {
+        if i >= 1 && i + 2 <= mask {
+            let v16 = _mm_loadl_epi64(ptr.add(i - 1).cast::<__m128i>());
+            _mm_cvtepi32_ps(_mm_cvtepi16_epi32(v16))
+        } else {
+            _mm_setr_ps(
+                f32::from(*ptr.add(i.wrapping_sub(1) & mask)),
+                f32::from(*ptr.add(i & mask)),
+                f32::from(*ptr.add(i.wrapping_add(1) & mask)),
+                f32::from(*ptr.add(i.wrapping_add(2) & mask)),
+            )
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
+#[inline(always)]
+unsafe fn load_hermite_taps8_avx512(
+    ptr: *const i16,
+    mask: usize,
+    ii: [i32; 8],
+) -> (
+    std::arch::x86_64::__m256,
+    std::arch::x86_64::__m256,
+    std::arch::x86_64::__m256,
+    std::arch::x86_64::__m256,
+) {
+    use std::arch::x86_64::{
+        _mm256_castps128_ps256, _mm256_insertf128_ps, _mm256_shuffle_ps, _mm256_unpackhi_ps,
+        _mm256_unpacklo_ps,
+    };
+    // SAFETY: Caller proved `len == mask + 1`.
+    unsafe {
+        let r0 = _mm256_insertf128_ps::<1>(
+            _mm256_castps128_ps256(load4_taps_m128_avx512(ptr, mask, ii[0] as usize)),
+            load4_taps_m128_avx512(ptr, mask, ii[4] as usize),
+        );
+        let r1 = _mm256_insertf128_ps::<1>(
+            _mm256_castps128_ps256(load4_taps_m128_avx512(ptr, mask, ii[1] as usize)),
+            load4_taps_m128_avx512(ptr, mask, ii[5] as usize),
+        );
+        let r2 = _mm256_insertf128_ps::<1>(
+            _mm256_castps128_ps256(load4_taps_m128_avx512(ptr, mask, ii[2] as usize)),
+            load4_taps_m128_avx512(ptr, mask, ii[6] as usize),
+        );
+        let r3 = _mm256_insertf128_ps::<1>(
+            _mm256_castps128_ps256(load4_taps_m128_avx512(ptr, mask, ii[3] as usize)),
+            load4_taps_m128_avx512(ptr, mask, ii[7] as usize),
+        );
+        let t0 = _mm256_unpacklo_ps(r0, r1);
+        let t1 = _mm256_unpackhi_ps(r0, r1);
+        let t2 = _mm256_unpacklo_ps(r2, r3);
+        let t3 = _mm256_unpackhi_ps(r2, r3);
+        let y0 = _mm256_shuffle_ps::<0x44>(t0, t2);
+        let y1 = _mm256_shuffle_ps::<0xEE>(t0, t2);
+        let y2 = _mm256_shuffle_ps::<0x44>(t1, t3);
+        let y3 = _mm256_shuffle_ps::<0xEE>(t1, t3);
+        (y0, y1, y2, y3)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
+#[inline(always)]
 unsafe fn load_hermite_taps16(
     ptr: *const i16,
     mask: usize,
@@ -2515,8 +2639,8 @@ unsafe fn load_hermite_taps16(
     use std::arch::x86_64::*;
     let lo_i: [i32; 8] = [ii[0], ii[1], ii[2], ii[3], ii[4], ii[5], ii[6], ii[7]];
     let hi_i: [i32; 8] = [ii[8], ii[9], ii[10], ii[11], ii[12], ii[13], ii[14], ii[15]];
-    let (a0, a1, a2, a3) = unsafe { load_hermite_taps8(ptr, mask, lo_i) };
-    let (b0, b1, b2, b3) = unsafe { load_hermite_taps8(ptr, mask, hi_i) };
+    let (a0, a1, a2, a3) = unsafe { load_hermite_taps8_avx512(ptr, mask, lo_i) };
+    let (b0, b1, b2, b3) = unsafe { load_hermite_taps8_avx512(ptr, mask, hi_i) };
     (
         _mm512_insertf32x8::<1>(_mm512_castps256_ps512(a0), b0),
         _mm512_insertf32x8::<1>(_mm512_castps256_ps512(a1), b1),
@@ -2527,7 +2651,7 @@ unsafe fn load_hermite_taps16(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline]
+#[inline(always)]
 unsafe fn eval_wt_level16<const HAS_MORPH: bool>(
     p0: *const i16,
     p1: *const i16,
@@ -2554,7 +2678,7 @@ unsafe fn eval_wt_level16<const HAS_MORPH: bool>(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline]
+#[inline(always)]
 unsafe fn apply_fir16_avx512(
     vs: std::arch::x86_64::__m512,
     v_fa: std::arch::x86_64::__m512,
@@ -2588,7 +2712,7 @@ unsafe fn apply_fir16_avx512(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline]
+#[inline(always)]
 unsafe fn store_stereo16_avx512(
     vy: std::arch::x86_64::__m512,
     v_lo_idx: std::arch::x86_64::__m512i,
@@ -2741,7 +2865,7 @@ const ASIN_Q7: f32 = -3.937_508_8e-4;
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[inline]
+#[inline(always)]
 fn exp2_8_avx2(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
     use std::arch::x86_64::*;
     let v_lo = _mm256_set1_ps(-126.0);
@@ -2764,7 +2888,7 @@ fn exp2_8_avx2(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[inline]
+#[inline(always)]
 fn log2_8_avx2(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
     use std::arch::x86_64::*;
     let x = _mm256_max_ps(x, _mm256_set1_ps(f32::MIN_POSITIVE));
@@ -2789,7 +2913,7 @@ fn log2_8_avx2(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[inline]
+#[inline(always)]
 fn pow_unit_8_avx2(
     x: std::arch::x86_64::__m256,
     y: std::arch::x86_64::__m256,
@@ -2802,7 +2926,7 @@ fn pow_unit_8_avx2(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[inline]
+#[inline(always)]
 fn arcsine_norm_8_avx2(p: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
     use std::arch::x86_64::*;
     let v_half = _mm256_set1_ps(0.5);
@@ -2831,7 +2955,7 @@ fn arcsine_norm_8_avx2(p: std::arch::x86_64::__m256) -> std::arch::x86_64::__m25
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline]
+#[inline(always)]
 fn exp2_16_avx512(x: std::arch::x86_64::__m512) -> std::arch::x86_64::__m512 {
     use std::arch::x86_64::*;
     let v_lo = _mm512_set1_ps(-126.0);
@@ -2854,7 +2978,7 @@ fn exp2_16_avx512(x: std::arch::x86_64::__m512) -> std::arch::x86_64::__m512 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline]
+#[inline(always)]
 fn log2_16_avx512(x: std::arch::x86_64::__m512) -> std::arch::x86_64::__m512 {
     use std::arch::x86_64::*;
     let x = _mm512_max_ps(x, _mm512_set1_ps(f32::MIN_POSITIVE));
@@ -2879,7 +3003,7 @@ fn log2_16_avx512(x: std::arch::x86_64::__m512) -> std::arch::x86_64::__m512 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline]
+#[inline(always)]
 fn pow_unit_16_avx512(
     x: std::arch::x86_64::__m512,
     y: std::arch::x86_64::__m512,
@@ -2892,7 +3016,7 @@ fn pow_unit_16_avx512(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline]
+#[inline(always)]
 fn arcsine_norm_16_avx512(p: std::arch::x86_64::__m512) -> std::arch::x86_64::__m512 {
     use std::arch::x86_64::*;
     let v_half = _mm512_set1_ps(0.5);
@@ -2924,7 +3048,7 @@ fn arcsine_norm_16_avx512(p: std::arch::x86_64::__m512) -> std::arch::x86_64::__
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline]
+#[inline(always)]
 fn sin_turns16_avx512(u: std::arch::x86_64::__m512) -> std::arch::x86_64::__m512 {
     use std::arch::x86_64::*;
     let u = _mm512_sub_ps(u, _mm512_roundscale_ps::<0x09>(u));
@@ -2941,20 +3065,26 @@ fn sin_turns16_avx512(u: std::arch::x86_64::__m512) -> std::arch::x86_64::__m512
     );
     let x = _mm512_mul_ps(t, _mm512_set1_ps(std::f32::consts::TAU));
     let x2 = _mm512_mul_ps(x, x);
-    let p = _mm512_fmadd_ps(
+    let x4 = _mm512_mul_ps(x2, x2);
+    let x8 = _mm512_mul_ps(x4, x4);
+    let p01 = _mm512_fmadd_ps(_mm512_set1_ps(-1.666_666_7e-1), x2, _mm512_set1_ps(1.0));
+    let p23 = _mm512_fmadd_ps(
+        _mm512_set1_ps(-1.984_127e-4),
+        x2,
+        _mm512_set1_ps(8.333_333e-3),
+    );
+    let p45 = _mm512_fmadd_ps(
         _mm512_set1_ps(-2.505_210_8e-8),
         x2,
         _mm512_set1_ps(2.755_731_9e-6),
     );
-    let p = _mm512_fmadd_ps(p, x2, _mm512_set1_ps(-1.984_127e-4));
-    let p = _mm512_fmadd_ps(p, x2, _mm512_set1_ps(8.333_333e-3));
-    let p = _mm512_fmadd_ps(p, x2, _mm512_set1_ps(-1.666_666_7e-1));
-    _mm512_mul_ps(x, _mm512_fmadd_ps(p, x2, _mm512_set1_ps(1.0)))
+    let p03 = _mm512_fmadd_ps(p23, x4, p01);
+    _mm512_mul_ps(x, _mm512_fmadd_ps(p45, x8, p03))
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline]
+#[inline(always)]
 unsafe fn eval_mod_wave16_avx512(
     wave_table: Option<&[i16]>,
     vp_mod: std::arch::x86_64::__m512,
@@ -2985,7 +3115,7 @@ unsafe fn eval_mod_wave16_avx512(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[inline]
+#[inline(always)]
 unsafe fn apply_fir8_avx2(
     vs: std::arch::x86_64::__m256,
     v_fa: std::arch::x86_64::__m256,
@@ -3020,7 +3150,7 @@ unsafe fn apply_fir8_avx2(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[inline]
+#[inline(always)]
 unsafe fn store_stereo8_avx2(vy: std::arch::x86_64::__m256, dst8: &mut [[f32; 2]; 8]) {
     use std::arch::x86_64::*;
     let (lo, hi) = (_mm256_unpacklo_ps(vy, vy), _mm256_unpackhi_ps(vy, vy));
@@ -3037,7 +3167,7 @@ unsafe fn store_stereo8_avx2(vy: std::arch::x86_64::__m256, dst8: &mut [[f32; 2]
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[inline]
+#[inline(always)]
 fn sin_turns8_avx2(u: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
     use std::arch::x86_64::*;
     let u = _mm256_sub_ps(u, _mm256_floor_ps(u));
@@ -3054,20 +3184,26 @@ fn sin_turns8_avx2(u: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
     );
     let x = _mm256_mul_ps(t, _mm256_set1_ps(std::f32::consts::TAU));
     let x2 = _mm256_mul_ps(x, x);
-    let p = _mm256_fmadd_ps(
+    let x4 = _mm256_mul_ps(x2, x2);
+    let x8 = _mm256_mul_ps(x4, x4);
+    let p01 = _mm256_fmadd_ps(_mm256_set1_ps(-1.666_666_7e-1), x2, _mm256_set1_ps(1.0));
+    let p23 = _mm256_fmadd_ps(
+        _mm256_set1_ps(-1.984_127e-4),
+        x2,
+        _mm256_set1_ps(8.333_333e-3),
+    );
+    let p45 = _mm256_fmadd_ps(
         _mm256_set1_ps(-2.505_210_8e-8),
         x2,
         _mm256_set1_ps(2.755_731_9e-6),
     );
-    let p = _mm256_fmadd_ps(p, x2, _mm256_set1_ps(-1.984_127e-4));
-    let p = _mm256_fmadd_ps(p, x2, _mm256_set1_ps(8.333_333e-3));
-    let p = _mm256_fmadd_ps(p, x2, _mm256_set1_ps(-1.666_666_7e-1));
-    _mm256_mul_ps(x, _mm256_fmadd_ps(p, x2, _mm256_set1_ps(1.0)))
+    let p03 = _mm256_fmadd_ps(p23, x4, p01);
+    _mm256_mul_ps(x, _mm256_fmadd_ps(p45, x8, p03))
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[inline]
+#[inline(always)]
 unsafe fn eval_mod_wave8_avx2(
     wave_table: Option<&[i16]>,
     vp_mod: std::arch::x86_64::__m256,
@@ -3098,7 +3234,7 @@ unsafe fn eval_mod_wave8_avx2(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[inline]
+#[inline(always)]
 fn warp8_avx2(
     shape: u8,
     reach: f32,
@@ -3270,7 +3406,7 @@ fn warp8_avx2(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[inline]
+#[inline(always)]
 fn shape8_avx2(
     shaper: u8,
     param: u8,
@@ -3359,7 +3495,7 @@ fn shape8_avx2(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline]
+#[inline(always)]
 fn warp16_avx512(
     shape: u8,
     reach: f32,
@@ -3537,7 +3673,7 @@ fn warp16_avx512(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline]
+#[inline(always)]
 fn shape16_avx512(
     shaper: u8,
     param: u8,

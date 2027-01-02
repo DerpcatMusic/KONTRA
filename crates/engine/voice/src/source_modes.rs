@@ -11,7 +11,16 @@
 use std::f32::consts::{PI, TAU};
 use std::sync::LazyLock;
 
-use kontra_dsp_core::{flush_f32 as flush32, math::fast_tanh_f32};
+use kontra_dsp_core::{
+    flush_f32 as flush32,
+    math::{fast_exp2_f32, fast_log2_f32, fast_quarter_sine_f32, fast_tanh_f32},
+};
+
+#[inline(always)]
+fn fast_hann_f32(p: f32) -> f32 {
+    let s = fast_quarter_sine_f32(1.0 - (2.0 * p.clamp(0.0, 1.0) - 1.0).abs());
+    s * s
+}
 use kontra_stream::{Decoded, Mix, StreamClient};
 use moose_dsp::fft::{Complex, RealFft};
 
@@ -1141,7 +1150,7 @@ impl TimeMachine2State {
                 }
                 self.bg_energy = self.bg_energy * bg_decay + inst_e * bg_rise;
             }
-            let w0 = 0.5 - 0.5 * (TAU * (self.ola.grain_phase / grain_len) as f32).cos();
+            let w0 = fast_hann_f32((self.ola.grain_phase / grain_len) as f32);
             let w1 = 1.0 - w0;
             *frame = [s0[0] * w0 + s1[0] * w1, s0[1] * w0 + s1[1] * w1];
             let rate = self.spec.out_rate;
@@ -1180,9 +1189,10 @@ impl TimeMachine1State {
             let step = (ctx.step + ctx.step_inc * i as f64).max(0.05);
             let (m, s0, s1) = self.ola.read_pair(ctx, step, end);
             miss += m;
-            let p0 = (self.ola.grain_phase / grain_len) as f32;
+            let p0 = ((self.ola.grain_phase / grain_len) as f32).clamp(0.0, 1.0);
             let tri = 1.0 - (2.0 * p0 - 1.0).abs();
-            let w0 = tri + (0.5 - 0.5 * (TAU * p0).cos() - tri) * smooth;
+            let s = fast_quarter_sine_f32(tri);
+            let w0 = tri + (s * s - tri) * smooth;
             let w1 = 1.0 - w0;
             *frame = [s0[0] * w0 + s1[0] * w1, s0[1] * w0 + s1[1] * w1];
             self.ola.step_grains(
@@ -1233,18 +1243,23 @@ impl ToneMachineState {
             ((PI * fc / self.spec.out_rate as f32).tan(), 1.0 / q, a)
         });
         let dc_r = (1.0 - TAU * 22.0 / self.spec.out_rate as f32).clamp(0.95, 0.9995);
+        let inv_rr = 1.0 / ctx.rate_ratio.max(0.05);
+        let calc_stride = |step: f64| {
+            let ratio = (step.max(0.05) * inv_rr) as f32;
+            (grain_stride * f64::from(fast_exp2_f32(0.15 * fast_log2_f32(ratio)))).clamp(0.05, 8.0)
+        };
+        let const_stride = (ctx.step_inc == 0.0).then(|| calc_stride(ctx.step));
         let (end, mut miss, mut written) = (ctx.region.end as f64, 0u32, 0usize);
         for (i, frame) in out.iter_mut().enumerate() {
             if self.ola.cursor >= end {
                 self.ola.done = true;
                 break;
             }
-            let step = (ctx.step + ctx.step_inc * i as f64).max(0.05);
             let stride =
-                (grain_stride * (step / ctx.rate_ratio.max(0.05)).powf(0.15)).clamp(0.05, 8.0);
+                const_stride.unwrap_or_else(|| calc_stride(ctx.step + ctx.step_inc * i as f64));
             let (m, s0, s1) = self.ola.read_pair(ctx, stride, end);
             miss += m;
-            let w0 = 0.5 - 0.5 * (TAU * (self.ola.grain_phase / grain_len) as f32).cos();
+            let w0 = fast_hann_f32((self.ola.grain_phase / grain_len) as f32);
             let w1 = 1.0 - w0;
             let mut y = [s0[0] * w0 + s1[0] * w1, s0[1] * w0 + s1[1] * w1];
             for ((((y_ch, ic1), ic2), dc_x), dc_y) in y
@@ -1379,7 +1394,6 @@ pub struct SourceModeEngine {
     fft: RealFft<f32>,
 }
 impl SourceModeEngine {
-    /// Allocates an inactive reusable engine slot once at voice allocation time.
     #[must_use]
     pub fn allocate() -> Box<Self> {
         init_tables();
@@ -1388,65 +1402,49 @@ impl SourceModeEngine {
             fft: RealFft::new(STFT_N),
         })
     }
-    /// Constructs a standalone engine for tests or offline use.
     #[must_use]
     pub fn new(spec: SourceModeSpec) -> Self {
         let mut eng = *Self::allocate();
         eng.configure(Some(&spec));
         eng
     }
-    /// Returns `true` if a specialized source mode is active on this voice.
     #[must_use]
     pub const fn is_active(&self) -> bool {
         !matches!(self.inner, ModeInner::None)
     }
-    /// Deactivates any active mode in place with zero deallocation.
     pub fn deactivate(&mut self) {
         self.inner = ModeInner::None;
     }
-    /// Reconfigures this pre-allocated engine in place with zero audio-thread allocation.
     pub fn configure(&mut self, spec: Option<&SourceModeSpec>) {
         use ModeInner as M;
         use SourceModeSpec as S;
-        match spec {
-            None => self.inner = M::None,
-            Some(S::BeatMachine(s)) => self.configure_beat_machine(s),
-            Some(S::TimeMachine1(s)) => {
-                self.inner = M::TimeMachine1(TimeMachine1State {
-                    spec: *s,
-                    ola: OlaCursor::default(),
-                });
-            }
-            Some(S::TimeMachine2(s)) => {
-                self.inner = M::TimeMachine2(TimeMachine2State {
-                    spec: *s,
-                    bg_energy: 0.05,
-                    ..Default::default()
-                });
-            }
-            Some(S::TimeMachinePro(s)) => {
-                self.inner = M::TimeMachinePro(TimeMachineProState::new(*s));
-            }
-            Some(S::ToneMachine(s)) => {
-                self.inner = M::ToneMachine(ToneMachineState {
-                    spec: *s,
-                    ..Default::default()
-                });
-            }
-            Some(S::Vintage(s)) => {
-                self.inner = M::Vintage(VintageSamplerState {
-                    spec: *s,
-                    dac_phase: 1.0,
-                    ..Default::default()
-                });
-            }
-        }
+        self.inner = match spec {
+            None => M::None,
+            Some(S::BeatMachine(s)) => M::BeatMachine(BeatMachineState::new(**s)),
+            Some(S::TimeMachine1(s)) => M::TimeMachine1(TimeMachine1State {
+                spec: *s,
+                ola: OlaCursor::default(),
+            }),
+            Some(S::TimeMachine2(s)) => M::TimeMachine2(TimeMachine2State {
+                spec: *s,
+                bg_energy: 0.05,
+                ..Default::default()
+            }),
+            Some(S::TimeMachinePro(s)) => M::TimeMachinePro(TimeMachineProState::new(*s)),
+            Some(S::ToneMachine(s)) => M::ToneMachine(ToneMachineState {
+                spec: *s,
+                ..Default::default()
+            }),
+            Some(S::Vintage(s)) => M::Vintage(VintageSamplerState {
+                spec: *s,
+                dac_phase: 1.0,
+                ..Default::default()
+            }),
+        };
     }
-    /// Configures Beat Machine in place from a borrowed [`BeatMachineSpec`] with zero allocation.
     pub fn configure_beat_machine(&mut self, spec: &BeatMachineSpec) {
         self.inner = ModeInner::BeatMachine(BeatMachineState::new(*spec));
     }
-    /// Updates live Beat Machine parameters in place without resetting playback cursor/phase.
     pub fn update_beat_machine(&mut self, spec: &BeatMachineSpec) {
         if let ModeInner::BeatMachine(st) = &mut self.inner {
             st.spec.tempo_bpm = spec.tempo_bpm.clamp(10.0, 960.0);
@@ -1455,8 +1453,6 @@ impl SourceModeEngine {
             self.configure_beat_machine(spec);
         }
     }
-    /// Updates live parameters in place without resetting playback cursor/phase
-    /// if the engine is already running the same mode; otherwise reconfigures.
     pub fn update_params(&mut self, spec: Option<&SourceModeSpec>) {
         use ModeInner as M;
         use SourceModeSpec as S;
@@ -1482,7 +1478,6 @@ impl SourceModeEngine {
             _ => 1.0,
         }
     }
-    /// Normalized grain/window phase (`0.0..1.0`) for legato handoff across voices.
     #[must_use]
     pub fn grain_phase(&self) -> f64 {
         let len = self.ola_grain_len();
@@ -1494,7 +1489,6 @@ impl SourceModeEngine {
             _ => 0.0,
         }
     }
-    /// Seeds normalized grain/window phase (`0.0..1.0`) for legato handoff.
     pub fn set_grain_phase(&mut self, phase: f64) {
         let scaled = phase.rem_euclid(1.0) * self.ola_grain_len();
         match &mut self.inner {
@@ -1504,24 +1498,20 @@ impl SourceModeEngine {
             _ => {}
         }
     }
-    /// Updates host tempo (BPM) live for Beat Machine slice grid spacing.
     pub fn set_tempo_bpm(&mut self, bpm: f64) {
         if let ModeInner::BeatMachine(st) = &mut self.inner {
             st.spec.tempo_bpm = bpm.clamp(10.0, 960.0);
         }
     }
-    /// Toggles Time Machine Pro high-quality phase-locking and cepstral resolution.
     pub fn set_tmpro_hq(&mut self, hq: bool) {
         if let ModeInner::TimeMachinePro(st) = &mut self.inner {
             st.hq = hq;
         }
     }
-    /// Returns whether Time Machine Pro high-quality mode is enabled.
     #[must_use]
     pub const fn tmpro_hq(&self) -> bool {
         matches!(&self.inner, ModeInner::TimeMachinePro(st) if st.hq)
     }
-    /// Returns a cloned snapshot of the active [`SourceModeSpec`], if any.
     #[must_use]
     pub fn active_spec(&self) -> Option<SourceModeSpec> {
         use SourceModeSpec as S;
@@ -1535,7 +1525,6 @@ impl SourceModeEngine {
             ModeInner::Vintage(s) => Some(S::Vintage(s.spec)),
         }
     }
-    /// Updates playback speed ratio live for Time Machine / Tone Machine modes.
     pub fn set_speed(&mut self, speed: f64) {
         let s = speed.clamp(0.05, 8.0);
         match &mut self.inner {
@@ -1546,7 +1535,6 @@ impl SourceModeEngine {
             ModeInner::None | ModeInner::BeatMachine(_) | ModeInner::Vintage(_) => {}
         }
     }
-    /// Advances a silent-culled mode cursor without decoding audio; returns `true` when finished.
     pub(crate) fn advance_silent(
         &mut self,
         region: &Region,
@@ -1598,8 +1586,6 @@ impl SourceModeEngine {
             }
         }
     }
-
-    /// Renders `out.len()` stereo frames using the configured sampler source mode.
     pub fn render(
         &mut self,
         ctx: &mut ModeRenderCtx<'_>,
