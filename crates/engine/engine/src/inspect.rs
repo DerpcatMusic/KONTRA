@@ -53,6 +53,13 @@ impl Engine {
         self.groups.iter().map(|g| g.cycling)
     }
 
+    /// The MIDI channels (one bit each, 16 per port) whose notes an All Sound
+    /// Off or All Notes Off ended since the last call. One the instrument or
+    /// its script refused is not among them.
+    pub fn take_notes_ended(&mut self) -> u64 {
+        std::mem::take(&mut self.notes_ended)
+    }
+
     /// Puts back levels read by [`Engine::group_levels`]; levels for another
     /// number of groups are ignored.
     pub fn restore_group_levels(&mut self, levels: &[crate::Level]) {

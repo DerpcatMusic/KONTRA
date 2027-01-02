@@ -145,7 +145,12 @@ pub struct Interface {
     pub native_ui: Option<NativeUi>,
     pub keybed: Vec<(u8, Rgba)>,
     pub key_names: Vec<(u8, String)>,
+    /// The keys the instrument's scripts show as pressed, instead of the ones
+    /// played (`set_key_pressed_support`).
     pub key_pressed: Option<Vec<u8>>,
+    /// The notes held over MIDI, for a face that draws them itself.
+    #[serde(default)]
+    pub held_notes: Vec<u8>,
     pub message: String,
     pub unsupported: Vec<Unsupported>,
 }

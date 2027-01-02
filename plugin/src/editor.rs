@@ -580,6 +580,8 @@ pub struct Snapshot {
     new_parts: (bool, bool),
     level: f32,
     master_level: [f32; 2],
+    /// Keys held on any part, one bit per MIDI note.
+    held_keys: u128,
     channel_levels: [[f32; 2]; kontra_protocol::MIXER_CHANNELS],
     console: (u64, Arc<kontra_protocol::mixer::ConsoleMixer>),
     pub(crate) stats: Stats,
@@ -611,6 +613,8 @@ pub(crate) struct RackExtract {
     pick: Option<(usize, bool, Vec<String>)>,
     level: f32,
     master_level: [f32; 2],
+    /// Keys held on any part, one bit per MIDI note.
+    held_keys: u128,
     channel_levels: [[f32; 2]; kontra_protocol::MIXER_CHANNELS],
     console: Option<(u64, Arc<kontra_protocol::mixer::ConsoleMixer>)>,
     pub(crate) stats: Option<Stats>,
@@ -1030,6 +1034,10 @@ impl Snapshot {
             pick,
             level: meters.master[0].max(meters.master[1]),
             master_level: meters.master,
+            // A removed part's meter keeps its last notes until audio runs again.
+            held_keys: (rack.parts().iter().zip(&meters.active_notes))
+                .filter(|(part, _)| part.is_some())
+                .fold(0, |all, (_, n)| all | n),
             channel_levels: meters.channels,
             console,
             stats: rack.stats(),
@@ -1103,6 +1111,7 @@ impl Snapshot {
         };
         if playback != self.playback
             || stats.voices != self.stats.voices
+            || extract.held_keys != self.held_keys
             || (extract.perf_profiling && stats.perf.blocks != self.stats.perf.blocks)
         {
             return true;
@@ -1175,6 +1184,7 @@ impl Snapshot {
         });
         self.level = extract.level;
         self.master_level = extract.master_level;
+        self.held_keys = extract.held_keys;
         self.channel_levels = extract.channel_levels;
         if let Some(console) = extract.console {
             self.console = console;
@@ -1342,6 +1352,7 @@ impl Snapshot {
             meter_bin(self.level),
             meter_bin(self.master_level[0]),
             meter_bin(self.master_level[1]),
+            self.held_keys,
             self.console.0,
             self.readout.shown(),
             self.stats.voices,
@@ -1753,6 +1764,7 @@ impl Snapshot {
                 .collect();
         }
         app.level = f64::from(self.level);
+        app.held_keys = self.held_keys;
         app.master_level = [
             f64::from(self.master_level[0]),
             f64::from(self.master_level[1]),
@@ -7079,6 +7091,25 @@ mod tests {
             "idle tick must not report spurious snapshot changes"
         );
         assert!(!snap.fill_with(&mut app, &mut shown, &mine, &[], None));
+
+        // A key pressed or let go counts, though no level or voice moved.
+        let mut key_meters = rack.meters();
+        key_meters.active_notes[0] = 1 << 60;
+        key_meters.active_notes[1] = 1 << 62;
+        let ext_key = Snapshot::extract(
+            &snap,
+            &rack,
+            key_meters,
+            browser.generation,
+            &empty_vel,
+            &empty_art,
+        );
+        assert!(snap.has_extract_changes(&ext_key, &be_idle, &snap.readout));
+        assert_eq!(
+            ext_key.held_keys,
+            1 << 60,
+            "a slot without a part has no keys"
+        );
 
         // 2. Active audio playback (meters move only): `Arc<PartView>` is still reused
         //    with zero allocations, while `fill_with` updates `app.parts[0].level` in place.
