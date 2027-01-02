@@ -14,3 +14,7 @@ kontra-ir = { path = "../../model/ir" }
 kontra-stream = { path = "../stream" }
 kontra-voice = { path = "../voice" }
 moose-dsp = { workspace = true, features = ["fft"] }
+
+[[bench]]
+name = "prepare_bench"
+harness = false

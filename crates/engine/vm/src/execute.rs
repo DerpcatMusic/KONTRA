@@ -3,18 +3,21 @@
 use std::hash::{Hash, Hasher};
 use std::hint::cold_path;
 
+use crate::fast::{FastCode, FastOp, KIND_CELL, KIND_POLY};
 use crate::{
-    Action, Cmp, Coroutine, Faults, HostApi, HostCall, HostValue, LOOP_LIMIT, LOOP_PROBE, Op,
-    Program, Returns, Src, Step, Text, pure,
+    Action, Cmp, Coroutine, Faults, HostApi, HostCall, HostValue, LOOP_LIMIT, LOOP_PROBE, Program,
+    Returns, Step, Text, pure,
 };
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute(
     program: &Program,
+    fast: &FastCode,
     cells: &mut [i64],
     texts: &mut [Text],
     poly: &mut [i64],
     poly_defaults: &mut [i64],
+    text_out: &mut Text,
     c: &mut Coroutine,
     faults: &mut Faults,
     exposed_controls: &mut bool,
@@ -26,17 +29,12 @@ pub(crate) fn execute(
     // stale until `flush!` writes it back.
     let (mut pc, mut sp) = (c.pc, c.sp);
     let (mut loop_count, mut fuel) = (c.loop_count, c.fuel);
-    let code: &[Op] = &program.code;
+    let mut turns: u32 = 0;
+    let code: &[FastOp] = &fast.ops;
     let groups = host.groups();
     let stack = &mut c.stack[..];
     let room = stack.len().saturating_sub(1);
     let mut tos = stack.get(sp).copied().unwrap_or(0);
-    // Reused across `Op::Host` calls so non-text host actions avoid zeroing
-    // 322 bytes on every iteration (`text_out.clear()` is a 2-byte store).
-    let mut text_out = Text::EMPTY;
-    let loop_probe_at = LOOP_PROBE
-        .max(u32::try_from(cells.len() + poly.len()).unwrap_or(u32::MAX))
-        .min(LOOP_LIMIT);
 
     macro_rules! flush {
         () => {
@@ -48,6 +46,7 @@ pub(crate) fn execute(
     macro_rules! leave {
         ($step:expr) => {{
             flush!();
+            c.turns = turns;
             (c.pc, c.sp, c.loop_count, c.fuel) = (pc, sp, loop_count, fuel);
             return $step;
         }};
@@ -90,7 +89,6 @@ pub(crate) fn execute(
             sp += 1;
         }};
     }
-    // Updates TOS in place without a redundant stack memory load/store pair.
     macro_rules! replace_tos {
         ($v:expr) => {{
             if sp == 0 {
@@ -125,104 +123,92 @@ pub(crate) fn execute(
             c.texts.push($v);
         }};
     }
-    // A fused op's operand: the slot value its plain op would have pushed.
-    macro_rules! slot {
-        ($s:expr) => {
-            match $s {
-                Src::Cell(n) => cells.get(n as usize).copied().unwrap_or(0),
-                Src::Poly(n) => poly.get(usize::from(n)).copied().unwrap_or(0),
-                Src::Int(v) => i64::from(v),
+    macro_rules! slot_k {
+        ($kind:expr, $val:expr) => {
+            match $kind & 3 {
+                KIND_CELL => cells.get($val as usize).copied().unwrap_or(0),
+                KIND_POLY => poly.get($val as usize).copied().unwrap_or(0),
+                _ => i64::from($val as i32),
             }
         };
     }
-    macro_rules! src {
-        ($s:expr) => {
-            slot!($s) as i32
+    macro_rules! src_k {
+        ($kind:expr, $val:expr) => {
+            slot_k!($kind, $val) as i32
         };
     }
-    macro_rules! write_src {
-        ($to:expr, $val:expr) => {{
-            let v: i64 = $val;
-            let cell = match $to {
-                Src::Cell(n) => cells.get_mut(n as usize),
-                Src::Poly(n) => poly.get_mut(usize::from(n)),
-                Src::Int(_) => None,
+    macro_rules! write_k {
+        ($kind:expr, $val:expr, $v:expr) => {{
+            let v: i64 = $v;
+            let cell = match $kind & 3 {
+                KIND_CELL => cells.get_mut($val as usize),
+                KIND_POLY => poly.get_mut($val as usize),
+                _ => None,
             };
             if let Some(cell) = cell {
                 *cell = v;
             }
         }};
     }
-    macro_rules! load_at {
-        ($base:expr, $len:expr, $idx:expr, $fault_pc:expr) => {{
-            let i: i32 = $idx;
-            match element($base, $len, i) {
-                Some(at) => push!(cells.get(at).copied().unwrap_or(0)),
-                None => {
-                    record_oob(faults, c.entry, $fault_pc, $base, false, i);
-                    push!(0);
-                }
+    macro_rules! branch {
+        ($cond:expr, $skip:expr, $to:expr) => {
+            if $cond {
+                pc += $skip;
+            } else {
+                pc = $to;
             }
+        };
+    }
+    macro_rules! load_at {
+        ($base:expr, $len:expr, $i:expr, $at:expr) => {{
+            let i = $i;
+            let v = match element($base, $len, i) {
+                Some(at) => cells.get(at).copied().unwrap_or(0),
+                None => {
+                    record_oob(faults, c.entry, $at, $base, false, i);
+                    0
+                }
+            };
+            push!(v);
         }};
     }
     macro_rules! store_at {
-        ($base:expr, $len:expr, $idx:expr, $val:expr, $fault_pc:expr) => {{
-            let (i, v): (i32, i64) = ($idx, $val);
+        ($base:expr, $len:expr, $i:expr, $v:expr, $at:expr) => {{
+            let (i, v) = ($i, $v);
             match element($base, $len, i).and_then(|at| cells.get_mut(at)) {
                 Some(cell) => *cell = v,
-                None => record_oob(faults, c.entry, $fault_pc, $base, false, i),
+                None => record_oob(faults, c.entry, $at, $base, false, i),
             }
         }};
     }
-    macro_rules! branch {
-        ($cond:expr, $skip:expr, $to:expr) => {
-            pc = if $cond { pc + $skip } else { $to }
-        };
-    }
-    // `loop_check(exit)`: counts a turn, leaving at the limit or when stuck.
     macro_rules! loop_check {
-        ($exit:expr) => {{
-            let exit: u32 = $exit;
+        ($exit_expr:expr) => {{
             loop_count += 1;
-            c.turns = c.turns.wrapping_add(1);
-            if loop_count >= loop_probe_at {
+            turns = turns.wrapping_add(1);
+            if (loop_count >= LOOP_PROBE
+                && (loop_count.is_power_of_two() || loop_count >= LOOP_LIMIT))
+                || fuel != 0
+            {
                 cold_path();
-                let mut stuck = false;
-                if loop_count.is_power_of_two() {
-                    c.loop_hash = if std::mem::take(&mut c.hosted) {
-                        0
-                    } else {
-                        flush!();
-                        let hash = state_hash(
-                            cells,
-                            texts,
-                            poly,
-                            stack.get(1..=sp).unwrap_or_default(),
-                            &c.texts,
-                        );
-                        stuck = hash == c.loop_hash;
-                        hash
-                    };
+                flush!();
+                if let Some(step) = loop_check_slow(
+                    $exit_expr,
+                    &mut pc,
+                    &mut loop_count,
+                    &mut fuel,
+                    cells,
+                    texts,
+                    poly,
+                    stack.get(1..=sp).unwrap_or_default(),
+                    &c.texts,
+                    c.entry,
+                    &mut c.hosted,
+                    &mut c.loop_hash,
+                    &mut c.waits,
+                    faults,
+                ) {
+                    leave!(step);
                 }
-                if loop_count >= LOOP_LIMIT {
-                    faults.first_callback_entry.get_or_insert(c.entry);
-                    faults.loop_limits += 1;
-                    pc = exit;
-                } else if stuck {
-                    faults.first_callback_entry.get_or_insert(c.entry);
-                    faults.loop_limits += 1;
-                    loop_count = 0;
-                    pc = exit;
-                }
-            }
-            if fuel != 0 {
-                cold_path();
-                if fuel == 1 {
-                    fuel = 0;
-                    c.waits = c.waits.wrapping_add(1);
-                    leave!(Step::Yield);
-                }
-                fuel -= 1;
             }
         }};
     }
@@ -234,32 +220,35 @@ pub(crate) fn execute(
         };
         pc += 1;
         match *op {
-            Op::Int(v) => push!(i64::from(v)),
-            Op::Real(v) => push!(from_real(v)),
-            Op::Text(n) => push_text!(
+            FastOp::Int(v) => push!(i64::from(v)),
+            FastOp::Real(idx) => {
+                let v = fast.reals.get(idx as usize).copied().unwrap_or(0.0);
+                push!(from_real(v));
+            }
+            FastOp::Text(n) => push_text!(
                 program
                     .texts
                     .get(n as usize)
                     .copied()
                     .unwrap_or(Text::EMPTY)
             ),
-            Op::Pop => {
+            FastOp::Pop => {
                 pop!();
             }
-            Op::Dup => {
+            FastOp::Dup => {
                 if sp == 0 {
                     trap_bad_code!();
                 }
                 push!(tos);
             }
-            Op::Load(n) => push!(cells.get(n as usize).copied().unwrap_or(0)),
-            Op::Store(n) => {
+            FastOp::Load(n) => push!(cells.get(n as usize).copied().unwrap_or(0)),
+            FastOp::Store(n) => {
                 let v = pop!();
                 if let Some(cell) = cells.get_mut(n as usize) {
                     *cell = v;
                 }
             }
-            Op::LoadAt { base, len } => {
+            FastOp::LoadAt { base, len } => {
                 if sp == 0 {
                     trap_bad_code!();
                 }
@@ -272,18 +261,18 @@ pub(crate) fn execute(
                     }
                 };
             }
-            Op::StoreAt { base, len } => {
+            FastOp::StoreAt { base, len } => {
                 let v = pop!();
                 store_at!(base, len, pop_int!(), v, pc - 1);
             }
-            Op::LoadPoly(n) => push!(poly.get(usize::from(n)).copied().unwrap_or(0)),
-            Op::StorePoly(n) => {
+            FastOp::LoadPoly(n) => push!(poly.get(usize::from(n)).copied().unwrap_or(0)),
+            FastOp::StorePoly(n) => {
                 let v = pop!();
                 if let Some(cell) = poly.get_mut(usize::from(n)) {
                     *cell = v;
                 }
             }
-            Op::StorePolyDefault(n) => {
+            FastOp::StorePolyDefault(n) => {
                 let v = pop!();
                 if let Some(default) = poly_defaults.get_mut(usize::from(n)) {
                     *default = v;
@@ -292,14 +281,14 @@ pub(crate) fn execute(
                     *cell = v;
                 }
             }
-            Op::TLoad(n) => push_text!(texts.get(n as usize).copied().unwrap_or(Text::EMPTY)),
-            Op::TStore(n) => {
+            FastOp::TLoad(n) => push_text!(texts.get(n as usize).copied().unwrap_or(Text::EMPTY)),
+            FastOp::TStore(n) => {
                 let t = pop_text!();
                 if let Some(cell) = texts.get_mut(n as usize) {
                     *cell = t;
                 }
             }
-            Op::TLoadAt { base, len } => {
+            FastOp::TLoadAt { base, len } => {
                 let i = pop_int!();
                 match element(base, len, i) {
                     Some(at) => push_text!(texts.get(at).copied().unwrap_or(Text::EMPTY)),
@@ -309,7 +298,7 @@ pub(crate) fn execute(
                     }
                 }
             }
-            Op::TStoreAt { base, len } => {
+            FastOp::TStoreAt { base, len } => {
                 let t = pop_text!();
                 let i = pop_int!();
                 match element(base, len, i).and_then(|at| texts.get_mut(at)) {
@@ -317,17 +306,17 @@ pub(crate) fn execute(
                     None => record_oob(faults, c.entry, pc - 1, base, true, i),
                 }
             }
-            Op::TFromInt => {
+            FastOp::TFromInt => {
                 let mut t = Text::EMPTY;
                 t.push_fmt(format_args!("{}", pop_int!()));
                 push_text!(t);
             }
-            Op::TFromReal => {
+            FastOp::TFromReal => {
                 let mut t = Text::EMPTY;
                 t.push_real(pop_real!());
                 push_text!(t);
             }
-            Op::TConcat => {
+            FastOp::TConcat => {
                 let b = pop_text!();
                 let mut a = pop_text!();
                 if !a.push(b.as_str()) {
@@ -337,65 +326,71 @@ pub(crate) fn execute(
                 }
                 push_text!(a);
             }
-            Op::IAdd => {
+            FastOp::IAdd => {
                 let b = pop_int!();
                 replace_tos!(i64::from((tos as i32).wrapping_add(b)));
             }
-            Op::ISub => {
+            FastOp::ISub => {
                 let b = pop_int!();
                 replace_tos!(i64::from((tos as i32).wrapping_sub(b)));
             }
-            Op::IMul => {
+            FastOp::IMul => {
                 let b = pop_int!();
                 replace_tos!(i64::from((tos as i32).wrapping_mul(b)));
             }
-            Op::IDiv | Op::IMod | Op::IAnd | Op::IOr | Op::IXor | Op::IShl | Op::IShr => {
+            FastOp::IDiv
+            | FastOp::IMod
+            | FastOp::IAnd
+            | FastOp::IOr
+            | FastOp::IXor
+            | FastOp::IShl
+            | FastOp::IShr => {
                 let b = pop_int!();
                 if sp == 0 {
                     trap_bad_code!();
                 }
                 let a = tos as i32;
                 let v = match op {
-                    Op::IDiv | Op::IMod if b == 0 => {
+                    FastOp::IDiv | FastOp::IMod if b == 0 => {
                         record_div_zero(faults, c.entry, pc - 1);
                         0
                     }
-                    Op::IDiv => a.wrapping_div(b),
-                    Op::IMod => a.wrapping_rem(b),
-                    Op::IAnd => a & b,
-                    Op::IOr => a | b,
-                    Op::IXor => a ^ b,
-                    Op::IShl => a.wrapping_shl(b as u32),
+                    FastOp::IDiv => a.wrapping_div(b),
+                    FastOp::IMod => a.wrapping_rem(b),
+                    FastOp::IAnd => a & b,
+                    FastOp::IOr => a | b,
+                    FastOp::IXor => a ^ b,
+                    FastOp::IShl => a.wrapping_shl(b as u32),
                     _ => a.wrapping_shr(b as u32),
                 };
                 tos = i64::from(v);
             }
-            Op::INeg => replace_tos!(i64::from((tos as i32).wrapping_neg())),
-            Op::IBitNot => replace_tos!(i64::from(!(tos as i32))),
-            Op::FAdd | Op::FSub | Op::FMul | Op::FDiv | Op::FMod => {
+            FastOp::INeg => replace_tos!(i64::from((tos as i32).wrapping_neg())),
+            FastOp::IBitNot => replace_tos!(i64::from(!(tos as i32))),
+            FastOp::FAdd | FastOp::FSub | FastOp::FMul | FastOp::FDiv | FastOp::FMod => {
                 let b = pop_real!();
                 if sp == 0 {
                     trap_bad_code!();
                 }
                 let a = f64::from_bits(tos as u64);
                 let v = match op {
-                    Op::FAdd => a + b,
-                    Op::FSub => a - b,
-                    Op::FMul => a * b,
-                    Op::FDiv => a / b,
+                    FastOp::FAdd => a + b,
+                    FastOp::FSub => a - b,
+                    FastOp::FMul => a * b,
+                    FastOp::FDiv => a / b,
                     _ => a % b,
                 };
                 tos = from_real(v);
             }
-            Op::FNeg => replace_tos!(from_real(-f64::from_bits(tos as u64))),
-            Op::ICmp(cmp) => {
+            FastOp::FNeg => replace_tos!(from_real(-f64::from_bits(tos as u64))),
+            FastOp::ICmp(cmp) => {
                 let b = pop_int!();
                 if sp == 0 {
                     trap_bad_code!();
                 }
                 tos = i64::from(compare(cmp, (tos as i32).cmp(&b)));
             }
-            Op::FCmp(cmp) => {
+            FastOp::FCmp(cmp) => {
                 let b = pop_real!();
                 if sp == 0 {
                     trap_bad_code!();
@@ -406,67 +401,313 @@ pub(crate) fn execute(
                         || (cmp == Cmp::Ne && ordering.is_none()),
                 );
             }
-            Op::Not => replace_tos!(i64::from(tos == 0)),
-            Op::IntToReal => replace_tos!(from_real(f64::from(tos as i32))),
-            Op::RealToInt(nan) => {
+            FastOp::Not => replace_tos!(i64::from(tos == 0)),
+            FastOp::IntToReal => replace_tos!(from_real(f64::from(tos as i32))),
+            FastOp::RealToInt(nan) => {
                 if sp == 0 {
                     trap_bad_code!();
                 }
                 let a = f64::from_bits(tos as u64);
                 tos = i64::from(if a.is_nan() { nan } else { a as i32 });
             }
-            Op::Jump(to) => pc = to,
-            Op::JumpIfZero(to) => branch!(pop!() != 0, 0, to),
-            Op::LoopCheck { exit } => loop_check!(exit),
-            Op::LoopExit => c.loop_hash = 0,
-            Op::Call(to) => {
+            FastOp::Jump(to) => pc = to,
+            FastOp::JumpIfZero(to) => branch!(pop!() != 0, 0, to),
+            FastOp::LoopCheck { exit } => loop_check!(exit),
+            FastOp::LoopExit => c.loop_hash = 0,
+            FastOp::Call(to) => {
                 if c.frames.len() == c.frames.capacity() {
                     trap_overflow!();
                 }
                 c.frames.push(pc);
                 pc = to;
             }
-            Op::Ret => match c.frames.pop() {
+            FastOp::Ret => match c.frames.pop() {
                 Some(back) => {
                     c.loop_hash = 0;
                     pc = back;
                 }
                 None => leave!(Step::Done),
             },
-            Op::Exit => leave!(Step::Done),
-            Op::BinTo { bin, a, b, to } => {
-                write_src!(to, i64::from(bin.apply(src!(a), src!(b))));
-                pc += 3;
-            }
-            Op::Branch { cmp, a, b, to } => branch!(compare(cmp, src!(a).cmp(&src!(b))), 3, to),
-            Op::Bin { bin, a, b } => {
-                push!(i64::from(bin.apply(src!(a), src!(b))));
-                pc += 2;
-            }
-            Op::BranchTop { cmp, b, to } => branch!(compare(cmp, pop_int!().cmp(&src!(b))), 2, to),
-            Op::BinTop { bin, b } => {
-                replace_tos!(i64::from(bin.apply(tos as i32, src!(b))));
-                pc += 1;
-            }
-            Op::LoadAtCell { base, len, i } => {
-                load_at!(base, len, src!(Src::Cell(i)), pc);
-                pc += 1;
-            }
-            Op::LoadAtBin {
-                base,
-                len,
-                bin,
-                a,
-                b,
+            FastOp::Exit => leave!(Step::Done),
+
+            // ---- Superinstructions ----
+            FastOp::Move {
+                kinds,
+                from_val,
+                to_val,
             } => {
-                load_at!(base, len, bin.apply(src!(a), src!(b)), pc + 2);
-                pc += 3;
+                let v = slot_k!(kinds, from_val);
+                write_k!(kinds >> 2, to_val, v);
+                pc += 1;
             }
-            Op::LoadAtTop { base, len, bin, b } => {
+            FastOp::DupBranchEq { val, to } => {
                 if sp == 0 {
                     trap_bad_code!();
                 }
-                let idx = bin.apply(tos as i32, src!(b));
+                branch!((tos as i32) == val, 3, to);
+            }
+            FastOp::HostStore0 {
+                action,
+                to_kind,
+                to_val,
+            } => {
+                if groups >= 0 && action == Action::NumGroups {
+                    c.hosted = true;
+                    write_k!(to_kind, to_val, groups);
+                    pc += 1;
+                    continue;
+                }
+                c.hosted |= action != Action::Message;
+                if let Some(v) = host.query(action, &[]) {
+                    write_k!(to_kind, to_val, i64::from(v));
+                    pc += 1;
+                    continue;
+                }
+                match host_call_slow(
+                    action,
+                    c.context,
+                    c.no_wait,
+                    &mut c.host_waiting,
+                    &mut c.skip_host_wait,
+                    &mut c.waits,
+                    &[],
+                    &[],
+                    cells,
+                    texts,
+                    text_out,
+                    host,
+                ) {
+                    HostCallOutcome::Wait(micros) => {
+                        pc -= 1;
+                        loop_count = 0;
+                        leave!(Step::Wait(micros));
+                    }
+                    HostCallOutcome::Value(value) => {
+                        let v = match value {
+                            HostValue::Int(i) => i64::from(i),
+                            _ => 0,
+                        };
+                        write_k!(to_kind, to_val, v);
+                        pc += 1;
+                    }
+                }
+            }
+            FastOp::HostStore1 {
+                action,
+                kinds,
+                arg_val,
+                to_val,
+            } => {
+                c.hosted |= action != Action::Message;
+                let arg = [slot_k!(kinds, arg_val)];
+                if let Some(v) = host.query(action, &arg) {
+                    write_k!(kinds >> 2, to_val, i64::from(v));
+                    pc += 2;
+                    continue;
+                }
+                match host_call_slow(
+                    action,
+                    c.context,
+                    c.no_wait,
+                    &mut c.host_waiting,
+                    &mut c.skip_host_wait,
+                    &mut c.waits,
+                    &arg,
+                    &[],
+                    cells,
+                    texts,
+                    text_out,
+                    host,
+                ) {
+                    HostCallOutcome::Wait(micros) => {
+                        pc -= 1;
+                        loop_count = 0;
+                        leave!(Step::Wait(micros));
+                    }
+                    HostCallOutcome::Value(value) => {
+                        let v = match value {
+                            HostValue::Int(i) => i64::from(i),
+                            _ => 0,
+                        };
+                        write_k!(kinds >> 2, to_val, v);
+                        pc += 2;
+                    }
+                }
+            }
+            FastOp::HostCall1 {
+                action,
+                arg_kind,
+                arg_val,
+            } => {
+                c.hosted |= action != Action::Message;
+                let arg = [slot_k!(arg_kind, arg_val)];
+                if host.query(action, &arg).is_some() {
+                    pc += 1;
+                    continue;
+                }
+                if let HostCallOutcome::Wait(micros) = host_call_slow(
+                    action,
+                    c.context,
+                    c.no_wait,
+                    &mut c.host_waiting,
+                    &mut c.skip_host_wait,
+                    &mut c.waits,
+                    &arg,
+                    &[],
+                    cells,
+                    texts,
+                    text_out,
+                    host,
+                ) {
+                    pc -= 1;
+                    loop_count = 0;
+                    leave!(Step::Wait(micros));
+                }
+                pc += 1;
+            }
+            FastOp::HostPop {
+                action,
+                ints,
+                texts: text_args,
+            } => {
+                let (ints, text_args) = (usize::from(ints), usize::from(text_args));
+                if sp < ints || c.texts.len() < text_args {
+                    trap_bad_code!();
+                }
+                let int_from = sp - ints;
+                let text_from = c.texts.len() - text_args;
+                flush!();
+                let args = stack.get(int_from + 1..=sp).unwrap_or_default();
+                c.hosted |= action != Action::Message;
+                if host.query(action, args).is_none() {
+                    let targs = c.texts.get(text_from..).unwrap_or_default();
+                    if let HostCallOutcome::Wait(micros) = host_call_slow(
+                        action,
+                        c.context,
+                        c.no_wait,
+                        &mut c.host_waiting,
+                        &mut c.skip_host_wait,
+                        &mut c.waits,
+                        args,
+                        targs,
+                        cells,
+                        texts,
+                        text_out,
+                        host,
+                    ) {
+                        pc -= 1;
+                        loop_count = 0;
+                        leave!(Step::Wait(micros));
+                    }
+                }
+                sp = int_from;
+                tos = stack.get(sp).copied().unwrap_or(0);
+                if text_args != 0 {
+                    c.texts.truncate(text_from);
+                }
+                pc += 1;
+            }
+            FastOp::LoadAtTo {
+                base,
+                len,
+                kinds,
+                idx_val,
+                to_val,
+            } => {
+                let i = src_k!(kinds, idx_val);
+                let v = match element(u32::from(base), u32::from(len), i) {
+                    Some(at) => cells.get(at).copied().unwrap_or(0),
+                    None => {
+                        record_oob(faults, c.entry, pc, u32::from(base), false, i);
+                        0
+                    }
+                };
+                write_k!(kinds >> 2, to_val, v);
+                pc += 2;
+            }
+            FastOp::StoreAtCell {
+                base,
+                len,
+                kinds,
+                idx_val,
+                v_val,
+            } => {
+                let i = src_k!(kinds, idx_val);
+                let v = slot_k!(kinds >> 2, v_val);
+                store_at!(u32::from(base), u32::from(len), i, v, pc + 1);
+                pc += 2;
+            }
+            FastOp::BinTo {
+                bin,
+                kinds,
+                a_val,
+                b_val,
+                to_val,
+            } => {
+                let res = bin.apply(src_k!(kinds, a_val), src_k!(kinds >> 2, b_val));
+                write_k!(kinds >> 4, to_val, i64::from(res));
+                pc += 3;
+            }
+            FastOp::Branch {
+                cmp,
+                kinds,
+                a_val,
+                b_val,
+                to,
+            } => branch!(
+                compare(cmp, src_k!(kinds, a_val).cmp(&src_k!(kinds >> 2, b_val))),
+                3,
+                to
+            ),
+            FastOp::Bin {
+                bin,
+                kinds,
+                a_val,
+                b_val,
+            } => {
+                push!(i64::from(
+                    bin.apply(src_k!(kinds, a_val), src_k!(kinds >> 2, b_val))
+                ));
+                pc += 2;
+            }
+            FastOp::BranchTop {
+                cmp,
+                b_kind,
+                b_val,
+                to,
+            } => branch!(compare(cmp, pop_int!().cmp(&src_k!(b_kind, b_val))), 2, to),
+            FastOp::BinTop { bin, b_kind, b_val } => {
+                replace_tos!(i64::from(bin.apply(tos as i32, src_k!(b_kind, b_val))));
+                pc += 1;
+            }
+            FastOp::LoadAtCell { base, len, i } => {
+                let idx = cells.get(i as usize).copied().unwrap_or(0) as i32;
+                load_at!(base, len, idx, pc);
+                pc += 1;
+            }
+            FastOp::LoadAtBin {
+                base,
+                len,
+                bin,
+                kinds,
+                a_val,
+                b_val,
+            } => {
+                let idx = bin.apply(src_k!(kinds, a_val), src_k!(kinds >> 2, b_val));
+                load_at!(u32::from(base), u32::from(len), idx, pc + 2);
+                pc += 3;
+            }
+            FastOp::LoadAtTop {
+                base,
+                len,
+                bin,
+                b_kind,
+                b_val,
+            } => {
+                if sp == 0 {
+                    trap_bad_code!();
+                }
+                let idx = bin.apply(tos as i32, src_k!(b_kind, b_val));
                 tos = match element(base, len, idx) {
                     Some(at) => cells.get(at).copied().unwrap_or(0),
                     None => {
@@ -476,61 +717,89 @@ pub(crate) fn execute(
                 };
                 pc += 2;
             }
-            Op::CmpTop { cmp, b } => {
-                replace_tos!(i64::from(compare(cmp, (tos as i32).cmp(&src!(b)))));
+            FastOp::CmpTop { cmp, b_kind, b_val } => {
+                replace_tos!(i64::from(compare(
+                    cmp,
+                    (tos as i32).cmp(&src_k!(b_kind, b_val))
+                )));
                 pc += 1;
             }
-            Op::CmpAnd { cmp } => {
+            FastOp::CmpAnd { cmp } => {
                 let (b, a) = (pop_int!(), pop_int!());
                 replace_tos!(i64::from((tos as i32) & i32::from(compare(cmp, a.cmp(&b)))));
                 pc += 1;
             }
-            Op::CmpTopAnd { cmp, b } => {
+            FastOp::CmpTopAnd { cmp, b_kind, b_val } => {
                 let a = pop_int!();
                 replace_tos!(i64::from(
-                    (tos as i32) & i32::from(compare(cmp, a.cmp(&src!(b))))
+                    (tos as i32) & i32::from(compare(cmp, a.cmp(&src_k!(b_kind, b_val))))
                 ));
                 pc += 2;
             }
-            Op::AndJump { to } => {
+            FastOp::AndJump { to } => {
                 let (b, a) = (pop_int!(), pop_int!());
                 branch!(a & b != 0, 1, to);
             }
-            Op::AndTopJump { b, to } => branch!(pop_int!() & src!(b) != 0, 2, to),
-            Op::CmpJump { cmp, to } => {
+            FastOp::AndTopJump { b_kind, b_val, to } => {
+                branch!(pop_int!() & src_k!(b_kind, b_val) != 0, 2, to);
+            }
+            FastOp::CmpJump { cmp, to } => {
                 let (b, a) = (pop_int!(), pop_int!());
                 branch!(compare(cmp, a.cmp(&b)), 1, to);
             }
-            Op::BinStore { bin, to } => {
+            FastOp::BinStore {
+                bin,
+                to_kind,
+                to_val,
+            } => {
                 let (b, a) = (pop_int!(), pop_int!());
-                write_src!(to, i64::from(bin.apply(a, b)));
+                write_k!(to_kind, to_val, i64::from(bin.apply(a, b)));
                 pc += 1;
             }
-            Op::BinBin { inner, outer } => {
+            FastOp::BinBin { inner, outer } => {
                 let (z, y) = (pop_int!(), pop_int!());
                 replace_tos!(i64::from(outer.apply(tos as i32, inner.apply(y, z))));
                 pc += 1;
             }
-            Op::LoopJump { top, exit } => {
+            FastOp::LoopJump { top, exit } => {
                 pc = top + 1;
                 loop_check!(exit);
             }
-            Op::NextTurn { x, by, top, check } => {
-                write_src!(x, i64::from(src!(x).wrapping_add(by)));
-                match check {
-                    Some(exit) => {
-                        pc = top + 1;
-                        loop_check!(exit);
-                    }
-                    None => pc = top,
+            FastOp::NextTurn {
+                flags,
+                x_val,
+                by,
+                top,
+            } => {
+                let cell = match flags & 3 {
+                    KIND_CELL => cells.get_mut(x_val as usize),
+                    KIND_POLY => poly.get_mut(x_val as usize),
+                    _ => None,
+                };
+                if let Some(cell) = cell {
+                    *cell = i64::from((*cell as i32).wrapping_add(by));
+                }
+                if flags & 4 != 0 {
+                    pc = top + 1;
+                    loop_check!(match code.get(top as usize) {
+                        Some(&FastOp::LoopCheck { exit }) => exit,
+                        _ => top,
+                    });
+                } else {
+                    pc = top;
                 }
             }
-            Op::StoreAtSrc { base, len, v } => {
-                let v = slot!(v);
+            FastOp::StoreAtSrc {
+                base,
+                len,
+                v_kind,
+                v_val,
+            } => {
+                let v = slot_k!(v_kind, v_val);
                 store_at!(base, len, pop_int!(), v, pc);
                 pc += 1;
             }
-            Op::Wait => {
+            FastOp::Wait => {
                 let micros = pop!();
                 loop_count = 0;
                 c.host_waiting = false;
@@ -539,7 +808,7 @@ pub(crate) fn execute(
                     leave!(Step::Wait(micros as u64));
                 }
             }
-            Op::Host {
+            FastOp::Host {
                 action,
                 ints,
                 texts: text_args,
@@ -549,6 +818,22 @@ pub(crate) fn execute(
                     c.hosted = true;
                     push!(groups);
                     continue;
+                }
+                // Zero-flush fast path for 0-arg and 1-arg non-pure host queries.
+                if text_args == 0 && !action.is_pure() && action != Action::ExposeControls {
+                    if ints == 0 && returns == Returns::Int {
+                        c.hosted |= action != Action::Message;
+                        if let Some(v) = host.query(action, &[]) {
+                            push!(i64::from(v));
+                            continue;
+                        }
+                    } else if ints == 1 && returns == Returns::Int && sp >= 1 {
+                        c.hosted |= action != Action::Message;
+                        if let Some(v) = host.query(action, &[tos]) {
+                            tos = i64::from(v);
+                            continue;
+                        }
+                    }
                 }
                 let (ints, text_args) = (usize::from(ints), usize::from(text_args));
                 if sp < ints || c.texts.len() < text_args {
@@ -561,12 +846,8 @@ pub(crate) fn execute(
                 let text_from = c.texts.len() - text_args;
                 flush!();
                 let args = stack.get(int_from + 1..=sp).unwrap_or_default();
-                // Fast path: pure builtins and zero-side-effect host queries skip
-                // constructing the 324-byte `Text::EMPTY` output slot on the stack.
-                if let Some(value) = action
-                    .is_pure()
-                    .then(|| pure::eval(action, args, cells))
-                    .flatten()
+                if action.is_pure()
+                    && let Some(value) = pure::eval(action, args, cells)
                 {
                     sp = int_from;
                     tos = stack.get(sp).copied().unwrap_or(0);
@@ -583,7 +864,6 @@ pub(crate) fn execute(
                     }
                     continue;
                 }
-                // A message changes nothing the loop can read.
                 c.hosted |= action != Action::Message;
                 if let Some(v) = host.query(action, args) {
                     sp = int_from;
@@ -599,30 +879,28 @@ pub(crate) fn execute(
                     }
                     continue;
                 }
-                text_out.clear();
-                let value = host.call(HostCall {
+                let targs = c.texts.get(text_from..).unwrap_or_default();
+                let value = match host_call_slow(
                     action,
-                    context: c.context,
-                    ints: args,
-                    texts: c.texts.get(text_from..).unwrap_or_default(),
+                    c.context,
+                    c.no_wait,
+                    &mut c.host_waiting,
+                    &mut c.skip_host_wait,
+                    &mut c.waits,
+                    args,
+                    targs,
                     cells,
-                    text_cells: texts,
-                    text_out: &mut text_out,
-                });
-                if let HostValue::Wait(micros) = value {
-                    if !c.no_wait && !std::mem::take(&mut c.skip_host_wait) {
-                        cold_path();
-                        c.host_waiting = true;
+                    texts,
+                    text_out,
+                    host,
+                ) {
+                    HostCallOutcome::Wait(micros) => {
                         pc -= 1;
                         loop_count = 0;
-                        c.waits = c.waits.wrapping_add(1);
                         leave!(Step::Wait(micros));
                     }
-                    c.host_waiting = false;
-                } else {
-                    c.host_waiting = false;
-                    c.skip_host_wait = false;
-                }
+                    HostCallOutcome::Value(v) => v,
+                };
                 sp = int_from;
                 tos = stack.get(sp).copied().unwrap_or(0);
                 if text_args != 0 {
@@ -632,7 +910,7 @@ pub(crate) fn execute(
                     (Returns::Nothing, _) => {}
                     (Returns::Int, HostValue::Int(v)) => push!(i64::from(v)),
                     (Returns::Real, HostValue::Real(v)) => push!(from_real(v)),
-                    (Returns::Text, HostValue::Text) => push_text!(text_out),
+                    (Returns::Text, HostValue::Text) => push_text!(*text_out),
                     (Returns::Int, _) => push!(0),
                     (Returns::Real, _) => push!(from_real(0.0)),
                     (Returns::Text, _) => push_text!(Text::EMPTY),
@@ -640,6 +918,107 @@ pub(crate) fn execute(
             }
         }
     }
+}
+
+enum HostCallOutcome {
+    Value(HostValue),
+    Wait(u64),
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn host_call_slow(
+    action: Action,
+    context: u64,
+    no_wait: bool,
+    host_waiting: &mut bool,
+    skip_host_wait: &mut bool,
+    waits: &mut u32,
+    ints: &[i64],
+    text_args: &[Text],
+    cells: &mut [i64],
+    texts: &mut [Text],
+    text_out: &mut Text,
+    host: &mut dyn HostApi,
+) -> HostCallOutcome {
+    text_out.clear();
+    let value = host.call(HostCall {
+        action,
+        context,
+        ints,
+        texts: text_args,
+        cells,
+        text_cells: texts,
+        text_out,
+    });
+    if let HostValue::Wait(micros) = value {
+        if !no_wait && !std::mem::take(skip_host_wait) {
+            cold_path();
+            *host_waiting = true;
+            *waits = waits.wrapping_add(1);
+            return HostCallOutcome::Wait(micros);
+        }
+        *host_waiting = false;
+    } else {
+        *host_waiting = false;
+        *skip_host_wait = false;
+    }
+    HostCallOutcome::Value(value)
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn loop_check_slow(
+    exit: u32,
+    pc: &mut u32,
+    loop_count: &mut u32,
+    fuel: &mut u32,
+    cells: &[i64],
+    texts: &[Text],
+    poly: &[i64],
+    stack: &[i64],
+    text_stack: &[Text],
+    entry: u32,
+    hosted: &mut bool,
+    loop_hash: &mut u64,
+    waits: &mut u32,
+    faults: &mut Faults,
+) -> Option<Step> {
+    let loop_probe_at = LOOP_PROBE
+        .max(u32::try_from(cells.len() + poly.len()).unwrap_or(u32::MAX))
+        .min(LOOP_LIMIT);
+    if *loop_count >= loop_probe_at {
+        let mut stuck = false;
+        if loop_count.is_power_of_two() {
+            *loop_hash = if std::mem::take(hosted) {
+                0
+            } else {
+                let hash = state_hash(cells, texts, poly, stack, text_stack);
+                stuck = hash == *loop_hash;
+                hash
+            };
+        }
+        if *loop_count >= LOOP_LIMIT {
+            faults.first_callback_entry.get_or_insert(entry);
+            faults.loop_limits += 1;
+            *pc = exit;
+        } else if stuck {
+            faults.first_callback_entry.get_or_insert(entry);
+            faults.loop_limits += 1;
+            *loop_count = 0;
+            *pc = exit;
+        }
+    }
+    if *fuel != 0 {
+        if *fuel == 1 {
+            *fuel = 0;
+            *waits = waits.wrapping_add(1);
+            return Some(Step::Yield);
+        }
+        *fuel -= 1;
+    }
+    None
 }
 
 #[inline(always)]
@@ -678,8 +1057,6 @@ fn record_div_zero(faults: &mut Faults, entry: u32, pc: u32) {
     faults.first_divide_by_zero.get_or_insert(pc);
 }
 
-/// State a loop iteration can change: if equal at two checkpoints, the loop
-/// can never exit and the limit applies now instead of after ten million turns.
 #[cold]
 #[inline(never)]
 fn state_hash(

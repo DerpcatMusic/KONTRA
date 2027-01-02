@@ -33,7 +33,7 @@ pub type Mix = [[f32; 2]; MAX_CHANNELS];
 const INV_I16: f32 = 1.0 / 32_768.0;
 const INV_I24: f32 = 1.0 / 8_388_608.0;
 
-/// Cached runtime x86_64 SIMD tier: 1 = scalar, 2 = AVX2, 3 = AVX-512F/VL/DQ/BW/VBMI + AVX2 + FMA.
+/// Cached runtime x86_64 SIMD tier: 1 = scalar, 2 = AVX2 + FMA, 3 = AVX-512F/VL/DQ/BW/VBMI + AVX2 + FMA.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub(crate) fn simd_tier() -> u8 {
@@ -176,14 +176,14 @@ mod simd {
 
     /// Byte permutation table for AVX-512 VBMI (`vpermb`) unpacking 16 packed
     /// 24-bit LE samples (48 bytes) into 16 left-aligned `i32` lanes (`[0, a, b, c]`).
-    const PERM_I24_512: [i8; 64] = [
+    pub(crate) const PERM_I24_512: [i8; 64] = [
         0, 0, 1, 2, 0, 3, 4, 5, 0, 6, 7, 8, 0, 9, 10, 11, 0, 12, 13, 14, 0, 15, 16, 17, 0, 18, 19,
         20, 0, 21, 22, 23, 0, 24, 25, 26, 0, 27, 28, 29, 0, 30, 31, 32, 0, 33, 34, 35, 0, 36, 37,
         38, 0, 39, 40, 41, 0, 42, 43, 44, 0, 45, 46, 47,
     ];
-    const MASK_I24_512: u64 = 0xeeee_eeee_eeee_eeee;
+    pub(crate) const MASK_I24_512: u64 = 0xeeee_eeee_eeee_eeee;
 
-    /// Cached runtime SIMD tier: 0 = uninit, 1 = scalar, 2 = AVX2, 3 = AVX-512 (Zen 4 / Ice Lake+).
+    /// Cached runtime SIMD tier: 0 = uninit, 1 = scalar, 2 = AVX2 + FMA, 3 = AVX-512 (Zen 4 / Ice Lake+).
     static TIER: AtomicU8 = AtomicU8::new(0);
 
     #[inline(always)]
@@ -206,7 +206,7 @@ mod simd {
             && is_x86_feature_detected!("fma")
         {
             3
-        } else if is_x86_feature_detected!("avx2") {
+        } else if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
             2
         } else {
             1

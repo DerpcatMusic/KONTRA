@@ -182,10 +182,10 @@ fn read_buffered(
     out: &mut [[f32; 2]],
     mix: Option<&Mix>,
 ) {
-    // 256 words (2 KiB) covers up to 341 frames of 24-bit stereo in a single
-    // pass (256-frame audio callbacks plus interpolator margin) with zero
-    // chunking overhead and well below the 4 KiB stack-probe threshold.
-    const FAST_WORDS: usize = 256;
+    // 392 words (3,136 bytes) covers up to 512 frames of 24-bit stereo (3,072 bytes
+    // plus unaligned slack) in a single pass with zero chunking overhead while
+    // staying below the 4 KiB stack-probe page.
+    const FAST_WORDS: usize = 392;
     let frame = fmt.bytes_per_frame().max(1);
     let total_bytes = out.len().saturating_mul(frame);
     let start0 = first.saturating_mul(frame);
@@ -237,18 +237,17 @@ fn copy_words_and_decode<const N: usize>(
 ) {
     let src = words.get(w0..w1.min(words.len())).unwrap_or_default();
     let len = src.len().min(N);
-    let mut buf = [MaybeUninit::<[u8; 8]>::uninit(); N];
-    let mut init = 0usize;
+    let mut buf = [MaybeUninit::<u64>::uninit(); N];
     if let (Some(dst_slice), Some(src_slice)) = (buf.get_mut(..len), src.get(..len)) {
         for (dst, word) in dst_slice.iter_mut().zip(src_slice) {
-            dst.write(word.load(Ordering::Relaxed).to_le_bytes());
-            init += 1;
+            dst.write(word.load(Ordering::Relaxed).to_le());
         }
     }
-    // SAFETY: `init` counts the exact contiguous prefix `buf[..init]` written
-    // via `dst.write` above, and `dst_slice.len() <= N` guarantees `init <= N`.
-    let init_words = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<[u8; 8]>(), init) };
-    let bytes = init_words.as_flattened().get(skip..).unwrap_or_default();
+    // SAFETY: `buf[..len]` was fully initialized in the loop above (`len <= N`),
+    // and each `u64::to_le()` holds the exact little-endian byte representation.
+    let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), len * 8) }
+        .get(skip..)
+        .unwrap_or_default();
     fmt.decode(bytes, 0, out, mix);
 }
 

@@ -14,7 +14,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use kontra_vm::{Action, CoId, Faults, Foreign, HostApi, HostCall, HostValue, Machine, Step, Text};
+use kontra_vm::{Action, CoId, Faults, Foreign, HostApi, HostCall, Machine, Step, Text};
 use mlua::thread::ThreadStatus;
 use mlua::{Function, Lua, LuaOptions, StdLib, Table, Thread, Value};
 
@@ -430,27 +430,27 @@ impl Compiled {
                 }
             }
         }
-        let lend = bridge::Lend::default();
         // `__host`'s key exists from the start ([`set_run_globals`]); `__begin_run`
         // and `__end_run` are pre-allocated once so `run()` allocates no Rust
         // closures when assigning a child coroutine's `CoId` / `CallbackId`
         // before its initial `coroutine.resume`.
+        let mut host = None;
         if let Some(g) = &entries.globals {
             let _ = g.raw_set("__host", false);
             let _ = g.raw_set("__editing", false);
+            host = bridge::register_native_fns(&lua, g);
             // One bridge crossing per run. Keep individual host calls for
             // tracing, statistics and hosts with custom group semantics.
-            let groups = lend.clone();
             if let Ok(batch) =
                 lua.create_function(move |_, (id, allow, first, count): (i32, bool, i32, u8)| {
-                    let mut out = Text::EMPTY;
-                    groups.with(|lent| {
+                    bridge::with(|lent| {
                         let count = count.min(128);
                         if first >= 0 && lent.host.group_run(id, first as u32, count, allow) {
                             return;
                         }
                         for offset in 0..count {
                             let group = i64::from(first) + i64::from(offset);
+                            lent.text_out.clear();
                             let _ = lent.host.call(HostCall {
                                 action: Action::SetEventParArr,
                                 context: lent.context,
@@ -458,7 +458,7 @@ impl Compiled {
                                 texts: &[],
                                 cells: &mut [],
                                 text_cells: &mut [],
-                                text_out: &mut out,
+                                text_out: lent.text_out,
                             });
                         }
                     });
@@ -486,7 +486,6 @@ impl Compiled {
                 let _ = g.raw_set("__target_lists", Value::Nil);
             }
             let target_lists = Arc::new(target_lists);
-            let lfo_lend = lend.clone();
             let lfo_targets = Arc::clone(&target_lists);
             if let Ok(lfo_batch) = lua.create_function(
                 move |_,
@@ -505,9 +504,9 @@ impl Compiled {
                     let Some(pairs) = tid.checked_sub(1).and_then(|i| lfo_targets.get(i)) else {
                         return Ok(());
                     };
-                    let mut out = Text::EMPTY;
-                    lfo_lend.with(|lent| {
+                    bridge::with(|lent| {
                         for &(group, idx) in pairs.iter() {
+                            lent.text_out.clear();
                             let _ = lent.host.call(HostCall {
                                 action: Action::LfoSet,
                                 context: lent.context,
@@ -515,7 +514,7 @@ impl Compiled {
                                 texts: &[],
                                 cells: &mut [],
                                 text_cells: &mut [],
-                                text_out: &mut out,
+                                text_out: lent.text_out,
                             });
                         }
                     });
@@ -524,7 +523,6 @@ impl Compiled {
             ) {
                 let _ = g.raw_set("__lfo_set_batch", lfo_batch);
             }
-            let env_lend = lend.clone();
             let env_targets = target_lists;
             if let Ok(env_batch) = lua.create_function(
                 move |_,
@@ -558,10 +556,10 @@ impl Compiled {
                     let Some(pairs) = tid.checked_sub(1).and_then(|i| env_targets.get(i)) else {
                         return Ok(());
                     };
-                    let mut out = Text::EMPTY;
-                    env_lend.with(|lent| {
+                    bridge::with(|lent| {
                         for &(group, idx) in pairs.iter() {
                             if idx < 0 {
+                                lent.text_out.clear();
                                 let _ = lent.host.call(HostCall {
                                     action: Action::AmpEnvelope,
                                     context: lent.context,
@@ -571,7 +569,7 @@ impl Compiled {
                                     texts: &[],
                                     cells: &mut [],
                                     text_cells: &mut [],
-                                    text_out: &mut out,
+                                    text_out: lent.text_out,
                                 });
                             } else if is_ahd {
                                 for (k, ms, lvl, crv) in [
@@ -579,6 +577,7 @@ impl Compiled {
                                     (1, hold, 1_000_000, 0),
                                     (2, decay, 0, dc),
                                 ] {
+                                    lent.text_out.clear();
                                     let _ = lent.host.call(HostCall {
                                         action: Action::EnvelopePoint,
                                         context: lent.context,
@@ -586,7 +585,7 @@ impl Compiled {
                                         texts: &[],
                                         cells: &mut [],
                                         text_cells: &mut [],
-                                        text_out: &mut out,
+                                        text_out: lent.text_out,
                                     });
                                 }
                             } else {
@@ -597,6 +596,7 @@ impl Compiled {
                                     (3, decay, sust, dc),
                                     (4, release, 0, rc),
                                 ] {
+                                    lent.text_out.clear();
                                     let _ = lent.host.call(HostCall {
                                         action: Action::EnvelopePoint,
                                         context: lent.context,
@@ -604,7 +604,7 @@ impl Compiled {
                                         texts: &[],
                                         cells: &mut [],
                                         text_cells: &mut [],
-                                        text_out: &mut out,
+                                        text_out: lent.text_out,
                                     });
                                 }
                             }
@@ -615,16 +615,11 @@ impl Compiled {
             ) {
                 let _ = g.raw_set("__env_set_batch", env_batch);
             }
-            let lend_begin = lend.clone();
             let checkpoints_begin = Arc::clone(&checkpoints);
             if let Ok(begin_run) = lua.create_function(move |_, thread: Thread| {
-                let out = lend_begin.with(|lent| {
+                let out = bridge::with(|lent| {
                     let residents = COROUTINES.min(lent.slots.len());
-                    let free = (residents..lent.slots.len()).find(|&i| {
-                        lent.slots
-                            .get(i)
-                            .is_some_and(|s| matches!(s.running, Running::Idle))
-                    });
+                    let free = busy_find_free(lent.busy, residents, lent.slots.len());
                     let Some((i, slot)) = free.and_then(|i| Some((i, lent.slots.get_mut(i)?)))
                     else {
                         lent.faults.no_coroutine += 1;
@@ -636,6 +631,7 @@ impl Compiled {
                     };
                     let child_cb = next_task_cb_id(lent.next_cb_id);
                     let child_ctx = replace_callback_id(lent.base_context, child_cb);
+                    busy_set(lent.busy, i);
                     slot.generation = slot.generation.wrapping_add(1);
                     slot.waits = 0;
                     slot.waiting = false;
@@ -649,7 +645,11 @@ impl Compiled {
                     lent.active_cb_id = child_cb;
                     lent.context = child_ctx;
                     RUN_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
-                    let cp_before = checkpoints_begin.load(Ordering::Relaxed);
+                    let cp_before = if lent.ui {
+                        checkpoints_begin.load(Ordering::Relaxed)
+                    } else {
+                        interrupt::audio_used()
+                    };
                     (
                         Value::Number(f64::from(index)),
                         Value::Number(f64::from(slot.generation)),
@@ -661,7 +661,6 @@ impl Compiled {
             }) {
                 let _ = g.raw_set("__begin_run", begin_run);
             }
-            let lend_end = lend.clone();
             let scopes_end = entries.route_scopes.clone();
             let checkpoints_end = Arc::clone(&checkpoints);
             if let Ok(end_run) = lua.create_function(
@@ -678,14 +677,15 @@ impl Compiled {
                     let raw_sliced = SLICED.with(std::cell::Cell::take);
                     let timed_out = interrupt::is_audio_timed_out();
                     let child_sliced = suspended && raw_sliced && !timed_out;
-                    let _ = lend_end.with(|lent| {
+                    let _ = bridge::with(|lent| {
                         lent.active_cb_id = prev_cb;
                         lent.context = if prev_cb == 0 {
                             lent.base_context
                         } else {
                             replace_callback_id(lent.base_context, prev_cb)
                         };
-                        if let Some(slot) = lent.slots.get_mut(usize::from(slot_idx)).filter(|s| {
+                        let idx = usize::from(slot_idx);
+                        if let Some(slot) = lent.slots.get_mut(idx).filter(|s| {
                             s.generation == slot_gen && !matches!(s.running, Running::Idle)
                         }) {
                             if suspended && !timed_out {
@@ -708,6 +708,7 @@ impl Compiled {
                                 slot.running = Running::Idle;
                                 slot.cb_id = 0;
                                 slot.waiting = false;
+                                busy_clear(lent.busy, idx);
                             }
                         }
                     });
@@ -717,28 +718,17 @@ impl Compiled {
                 let _ = g.raw_set("__end_run", end_run);
             }
         }
-        let host = {
-            let lend = lend.clone();
-            // Fixed arity, so a call allocates nothing: an action and up
-            // to twelve arguments, the trailing nils dropped.
-            lua.create_function(move |lua, (a, b, c, d, e, f, g, h, i, j, k, l, m): Args| {
-                let args = [a, b, c, d, e, f, g, h, i, j, k, l, m];
-                let n = args.iter().rposition(|v| !v.is_nil()).map_or(0, |n| n + 1);
-                let args = args.get(..n).unwrap_or_default();
-                Ok(lend
-                    .with(|lent| host_call(lua, lent.host, lent.context, lent.active_cb_id, args))
-                    .unwrap_or(Value::Nil))
-            })
-            .ok()
-        };
+        let busy = vec![0u64; slots.len().div_ceil(64)];
         let mut machine = LuaMachine {
             reads: ui::Reads::new(&lua),
             lua: Some(lua),
             checkpoints,
             slots,
+            busy,
             entries,
             host,
-            lend,
+            host_installed: false,
+            text_out: Text::EMPTY,
             runtime: self.runtime.clone(),
             midi_flags: self.midi_flags,
             spawned: VecDeque::with_capacity(kontra_vm::TASKS),
@@ -1029,6 +1019,9 @@ fn sandbox() -> mlua::Result<(Lua, Arc<AtomicU32>, Arc<AtomicU32>)> {
     let current_limit = Arc::clone(&limit);
     let audio_timeout = mlua::Error::ExternalError(Arc::new(AudioScriptTimeout));
     lua.set_interrupt(move |lua| {
+        if interrupt::is_audio_timed_out() {
+            return Err(audio_timeout.clone());
+        }
         let used = count.fetch_add(interrupt::stride(), Ordering::Relaxed);
         if used > current_limit.load(Ordering::Relaxed) {
             if alloc::is_audio_mode() {
@@ -1385,10 +1378,17 @@ pub struct LuaMachine {
     /// The interrupt's count for the current run.
     checkpoints: Arc<AtomicU32>,
     slots: Vec<Slot>,
+    /// Bitset of non-idle slots (`slots.len().div_ceil(64)` words) for O(1)
+    /// allocation and sparse active-slot iteration in `is_running` / `stop_wait`.
+    busy: Vec<u64>,
     entries: Entries,
-    /// `__host`, made once, and where it finds the host during a resume.
+    /// `__host`, made once as a raw C function.
     host: Option<Function>,
-    lend: bridge::Lend,
+    /// Whether global `__host` currently holds [`Self::host`] (lazily retained
+    /// across audio-thread `run()` calls and cleared before `save`/`sync`/`reset`).
+    host_installed: bool,
+    /// Reusable text scratch for host calls (avoids zeroing 322 bytes per call).
+    text_out: Text,
     /// Optional lock-free runtime channel for async swaps and live MIDI flags.
     runtime: Option<Arc<RuntimeChannel>>,
     /// Latest synced UVI MIDI routing flags (`enable_*_as_cc`).
@@ -1414,6 +1414,43 @@ pub struct LuaMachine {
     arena: alloc::Claim,
 }
 
+#[inline]
+fn busy_set(busy: &mut [u64], i: usize) {
+    if let Some(word) = busy.get_mut(i >> 6) {
+        *word |= 1u64 << (i & 63);
+    }
+}
+
+#[inline]
+fn busy_clear(busy: &mut [u64], i: usize) {
+    if let Some(word) = busy.get_mut(i >> 6) {
+        *word &= !(1u64 << (i & 63));
+    }
+}
+
+#[inline]
+fn busy_find_free(busy: &[u64], start: usize, end: usize) -> Option<usize> {
+    if start >= end {
+        return None;
+    }
+    let first_word = start >> 6;
+    let last_word = (end - 1) >> 6;
+    for w in first_word..=last_word {
+        let mut mask = !*busy.get(w)?;
+        if w == first_word {
+            mask &= u64::MAX << (start & 63);
+        }
+        if w == last_word {
+            let valid = (end - 1) & 63;
+            mask &= u64::MAX >> (63 - valid);
+        }
+        if mask != 0 {
+            return Some((w << 6) + mask.trailing_zeros() as usize);
+        }
+    }
+    None
+}
+
 impl LuaMachine {
     fn empty(arena: alloc::Claim) -> Self {
         Self {
@@ -1421,9 +1458,11 @@ impl LuaMachine {
             reads: None,
             checkpoints: Arc::default(),
             slots: Vec::new(),
+            busy: Vec::new(),
             entries: Entries::default(),
             host: None,
-            lend: bridge::Lend::default(),
+            host_installed: false,
+            text_out: Text::EMPTY,
             runtime: None,
             midi_flags: MidiFlags::default(),
             spawned: VecDeque::new(),
@@ -1437,6 +1476,26 @@ impl LuaMachine {
             block_left: SLICE,
             arena,
         }
+    }
+
+    /// Resets global `__host = false` before any non-callback Lua entry
+    /// (`save_state`, `take_file`, `sync_external`, `reset_state`).
+    fn clear_host_global(&mut self) {
+        if !self.host_installed {
+            return;
+        }
+        if let (Some(lua), Some(globals)) = (&self.lua, &self.entries.globals) {
+            let _ = set_run_globals(
+                lua,
+                globals,
+                self.entries.key_host.as_ref(),
+                false,
+                self.entries.key_editing.as_ref(),
+                false,
+                false,
+            );
+        }
+        self.host_installed = false;
     }
 
     /// Latest UVI MIDI controller routing flags synced from Lua's `__midi_flags`.
@@ -1483,16 +1542,12 @@ impl LuaMachine {
         context: u64,
     ) -> Option<CoId> {
         let residents = COROUTINES.min(self.slots.len());
-        let mut range = if start.is_some() {
-            0..residents
+        let (lo, hi) = if start.is_some() {
+            (0, residents)
         } else {
-            residents..self.slots.len()
+            (residents, self.slots.len())
         };
-        let free = range.find(|&i| {
-            self.slots
-                .get(i)
-                .is_some_and(|s| matches!(s.running, Running::Idle))
-        });
+        let free = busy_find_free(&self.busy, lo, hi);
         let Some((i, slot)) = free.and_then(|i| Some((i, self.slots.get_mut(i)?))) else {
             self.faults.no_coroutine += 1;
             return None;
@@ -1502,6 +1557,7 @@ impl LuaMachine {
             slot.first = first;
         }
         let index = u16::try_from(i).ok()?;
+        busy_set(&mut self.busy, i);
         slot.generation = slot.generation.wrapping_add(1);
         slot.waits = 0;
         slot.waiting = false;
@@ -1563,6 +1619,7 @@ impl LuaMachine {
     ) -> Option<usize> {
         let _run = probe::Run::start();
         let _arena = self.arena.audio();
+        self.clear_host_global();
         self.gc_steps_left = 4;
         self.checkpoints.store(0, Ordering::Relaxed);
         f(self.lua.as_ref()?, out)
@@ -1693,35 +1750,43 @@ impl Machine for LuaMachine {
     fn run(&mut self, co: CoId, host: &mut dyn HostApi) -> Step {
         let _run = probe::Run::start();
         let _arena = self.arena.audio();
-        let Some(lua) = self.lua.clone() else {
-            return Step::Done;
-        };
-        let Some(slot) = self.slot(co) else {
-            return Step::Done;
-        };
-        let (context, ui, used, slot_cb_id) = (slot.context, slot.ui, slot.used, slot.cb_id);
-        if ui && used > 0 && self.block_left.is_zero() {
-            return Step::Yield;
-        }
-        if self.host.is_none() || self.entries.globals.is_none() {
-            return Step::Done;
-        }
-        let Some(slot) = self.slot(co) else {
-            return Step::Done;
-        };
-        slot.waiting = false;
-        let first = std::mem::take(&mut slot.first);
-        let resident = matches!(slot.running, Running::Resident);
-        let thread = match &slot.running {
-            Running::Spawned(thread) => Some(thread.clone()),
-            Running::Resident => slot.resident.take(),
-            Running::Idle => None,
-        };
-        let Some(thread) = thread else {
-            return Step::Done;
-        };
+        let idx = usize::from(co.index());
+        let (context, ui, used, slot_cb_id, first, resident, thread) =
+            {
+                if self.lua.is_none() || self.host.is_none() || self.entries.globals.is_none() {
+                    return Step::Done;
+                }
+                let Some(slot) = self.slots.get_mut(idx).filter(|s| {
+                    s.generation == co.generation() && !matches!(s.running, Running::Idle)
+                }) else {
+                    return Step::Done;
+                };
+                if slot.ui && slot.used > 0 && self.block_left.is_zero() {
+                    return Step::Yield;
+                }
+                slot.waiting = false;
+                let first = std::mem::take(&mut slot.first);
+                let resident = matches!(slot.running, Running::Resident);
+                let thread = match &slot.running {
+                    Running::Spawned(thread) => Some(thread.clone()),
+                    Running::Resident => slot.resident.take(),
+                    Running::Idle => None,
+                };
+                let Some(thread) = thread else {
+                    return Step::Done;
+                };
+                (
+                    slot.context,
+                    slot.ui,
+                    slot.used,
+                    slot.cb_id,
+                    first,
+                    resident,
+                    thread,
+                )
+            };
         self.runs = self.runs.wrapping_add(1);
-        let mem_before = lua.used_memory();
+        let mem_before = self.lua.as_ref().map_or(0, Lua::used_memory);
         let from = if ui && used > 1 {
             used
         } else if ui {
@@ -1729,49 +1794,80 @@ impl Machine for LuaMachine {
         } else {
             UI_CHECKPOINTS - CHECKPOINTS
         };
-        self.checkpoints.store(from, Ordering::Relaxed);
+        if ui {
+            self.checkpoints.store(from, Ordering::Relaxed);
+        }
         SLICED.with(|s| s.set(false));
         RUN_DEPTH.with(|d| d.set(0));
-        let began = std::time::Instant::now();
-        DEADLINE.with(|d| d.set(ui.then(|| began + self.block_left.max(MIN_SLICE))));
+        let began = ui.then(std::time::Instant::now);
+        DEADLINE.with(|d| d.set(began.map(|t| t + self.block_left.max(MIN_SLICE))));
         let _mode = RunMode;
-        interrupt::begin_audio_budget(from, UI_CHECKPOINTS);
+        interrupt::begin_audio_budget(from, UI_CHECKPOINTS, ui);
         interrupt::set_past(false);
         interrupt::set_stride(if ui { SLICE_STRIDE } else { interrupt::STRIDE });
-        let (Some(call), Some(globals)) = (&self.host, &self.entries.globals) else {
-            return Step::Done;
-        };
-        let mut lent = bridge::Lent {
-            host,
-            slots: &mut self.slots,
-            faults: &mut self.faults,
-            next_cb_id: &mut self.next_cb_id,
-            base_context: context,
-            context,
-            ui,
-            active_cb_id: slot_cb_id,
-        };
-        let key_host = self.entries.key_host.as_ref();
-        let key_editing = self.entries.key_editing.as_ref();
-        let resumed = self.lend.lend(&mut lent, || {
-            set_run_globals(&lua, globals, key_host, call, key_editing, ui, ui)?;
-            let result = match first {
-                First::Nothing => thread.resume::<Value>(()),
-                First::Control(id, value) => thread.resume::<Value>((id, value)),
-                First::ControlMod(id, scale, m) => thread.resume::<Value>((id, scale, m)),
+
+        let need_host_install = !self.host_installed;
+        let (resumed, midi_dirty, has_spawned, installed_now) = {
+            let (Some(lua), Some(call), Some(globals)) = (
+                self.lua.as_ref(),
+                self.host.as_ref(),
+                self.entries.globals.as_ref(),
+            ) else {
+                return Step::Done;
             };
-            set_run_globals(&lua, globals, key_host, false, key_editing, false, ui)?;
-            result
-        });
-        if ui {
+            let mut lent = bridge::Lent {
+                host,
+                slots: &mut self.slots,
+                busy: &mut self.busy,
+                faults: &mut self.faults,
+                next_cb_id: &mut self.next_cb_id,
+                text_out: &mut self.text_out,
+                midi_flags: &mut self.midi_flags,
+                midi_dirty: false,
+                has_spawned: false,
+                base_context: context,
+                context,
+                ui,
+                active_cb_id: slot_cb_id,
+            };
+            let key_host = self.entries.key_host.as_ref();
+            let key_editing = self.entries.key_editing.as_ref();
+            let mut installed_now = false;
+            let resumed = bridge::lend(&mut lent, || {
+                if need_host_install {
+                    set_run_globals(lua, globals, key_host, call, key_editing, ui, ui)?;
+                    installed_now = true;
+                } else if ui {
+                    set_editing_global(lua, globals, key_editing, true)?;
+                }
+                let result = match first {
+                    First::Nothing => thread.resume::<Value>(()),
+                    First::Control(id, value) => thread.resume::<Value>((id, value)),
+                    First::ControlMod(id, scale, m) => thread.resume::<Value>((id, scale, m)),
+                };
+                if ui {
+                    set_editing_global(lua, globals, key_editing, false)?;
+                }
+                result
+            });
+            (resumed, lent.midi_dirty, lent.has_spawned, installed_now)
+        };
+        if installed_now {
+            self.host_installed = true;
+        }
+        if let Some(began) = began {
             self.block_left = self.block_left.saturating_sub(began.elapsed());
         }
         DEADLINE.with(|d| d.set(None));
         RUN_DEPTH.with(|d| d.set(0));
         let sliced = SLICED.with(std::cell::Cell::take);
         let audio_timed_out = interrupt::take_audio_timeout();
-        self.sync_midi_flags();
-        self.collect_spawned(context, ui);
+        if midi_dirty && let Some(rt) = &self.runtime {
+            rt.set_midi_flags(self.midi_flags);
+        }
+        if has_spawned {
+            self.collect_spawned(context, ui);
+        }
         let step = if audio_timed_out {
             if let Some(scopes) = &self.entries.route_scopes {
                 Self::clear_route_scope(scopes, &thread);
@@ -1782,22 +1878,24 @@ impl Machine for LuaMachine {
             let _ = self.faults.last_error.write_str("script ran too long");
             Step::Done
         } else {
-            match (resumed, thread.status()) {
-                (Ok(Value::Nil), ThreadStatus::Resumable) if sliced => {
-                    let spent = self.checkpoints.load(Ordering::Relaxed);
-                    if let Some(slot) = self.slot(co) {
-                        slot.used = spent;
+            match resumed {
+                Ok(val) => match (val, thread.status()) {
+                    (Value::Nil, ThreadStatus::Resumable) if sliced => {
+                        let spent = self.checkpoints.load(Ordering::Relaxed);
+                        if let Some(slot) = self.slot(co) {
+                            slot.used = spent;
+                        }
+                        Step::Yield
                     }
-                    Step::Yield
-                }
-                (Ok(waited), ThreadStatus::Resumable) => {
-                    if let Some(slot) = self.slot(co).filter(|_| ui) {
-                        slot.used = 1;
+                    (waited, ThreadStatus::Resumable) => {
+                        if let Some(slot) = self.slot(co).filter(|_| ui) {
+                            slot.used = 1;
+                        }
+                        Step::Wait(number(&waited).unwrap_or(0.0).max(0.0) as u64)
                     }
-                    Step::Wait(number(&waited).unwrap_or(0.0).max(0.0) as u64)
-                }
-                (Ok(_), _) => Step::Done,
-                (Err(e), _) => {
+                    (_, _) => Step::Done,
+                },
+                Err(e) => {
                     if let Some(scopes) = &self.entries.route_scopes {
                         Self::clear_route_scope(scopes, &thread);
                     }
@@ -1809,7 +1907,7 @@ impl Machine for LuaMachine {
                 }
             }
         };
-        if let Some(slot) = self.slots.get_mut(usize::from(co.index())) {
+        if let Some(slot) = self.slots.get_mut(idx) {
             if resident {
                 slot.resident = Some(thread);
             }
@@ -1822,26 +1920,30 @@ impl Machine for LuaMachine {
                         slot.running = Running::Idle;
                         slot.cb_id = 0;
                         slot.waiting = false;
+                        busy_clear(&mut self.busy, idx);
                     }
                     Step::Yield => {}
                 }
             }
         }
-        if step == Step::Done && self.init_co == Some(co) {
-            self.init_co = None;
-            let _ = lua.gc_collect();
-            self.gc_steps_left = 0;
-        } else if lua.used_memory() > mem_before {
-            self.gc_steps_left = 4;
+        if let Some(lua) = &self.lua {
+            if step == Step::Done && self.init_co == Some(co) {
+                self.init_co = None;
+                let _ = lua.gc_collect();
+                self.gc_steps_left = 0;
+            } else if lua.used_memory() > mem_before {
+                self.gc_steps_left = 4;
+            }
         }
         step
     }
 
     fn cancel(&mut self, co: CoId) {
         let _arena = self.arena.audio();
+        let idx = usize::from(co.index());
         if let Some(slot) = self
             .slots
-            .get_mut(usize::from(co.index()))
+            .get_mut(idx)
             .filter(|s| s.generation == co.generation() && !matches!(s.running, Running::Idle))
         {
             let thread = match &slot.running {
@@ -1855,6 +1957,7 @@ impl Machine for LuaMachine {
             slot.running = Running::Idle;
             slot.cb_id = 0;
             slot.waiting = false;
+            busy_clear(&mut self.busy, idx);
         }
     }
 
@@ -1866,9 +1969,21 @@ impl Machine for LuaMachine {
     }
 
     fn is_running(&self, matches: &dyn Fn(u64) -> bool) -> bool {
-        self.slots
-            .iter()
-            .any(|s| !matches!(s.running, Running::Idle) && matches(s.context))
+        for (w, &bits) in self.busy.iter().enumerate() {
+            let mut m = bits;
+            while m != 0 {
+                let b = m.trailing_zeros() as usize;
+                let idx = (w << 6) + b;
+                if let Some(s) = self.slots.get(idx)
+                    && !matches!(s.running, Running::Idle)
+                    && matches(s.context)
+                {
+                    return true;
+                }
+                m &= m - 1;
+            }
+        }
+        false
     }
 
     fn wait_epoch(&self, co: CoId) -> Option<u32> {
@@ -1879,13 +1994,25 @@ impl Machine for LuaMachine {
     }
 
     fn stop_wait(&mut self, matches: &dyn Fn(u64) -> bool, _rest: bool) -> Option<(CoId, u32)> {
-        let (i, slot) = self.slots.iter_mut().enumerate().find(|(_, s)| {
-            !matches!(s.running, Running::Idle) && s.waiting && matches(s.context)
-        })?;
-        let index = u16::try_from(i).ok()?;
-        slot.waiting = false;
-        slot.waits = slot.waits.wrapping_add(1);
-        Some((CoId::new(index, slot.generation), slot.waits))
+        for (w, &bits) in self.busy.iter().enumerate() {
+            let mut m = bits;
+            while m != 0 {
+                let b = m.trailing_zeros() as usize;
+                let i = (w << 6) + b;
+                if let Some(slot) = self.slots.get_mut(i)
+                    && !matches!(slot.running, Running::Idle)
+                    && slot.waiting
+                    && matches(slot.context)
+                {
+                    let index = u16::try_from(i).ok()?;
+                    slot.waiting = false;
+                    slot.waits = slot.waits.wrapping_add(1);
+                    return Some((CoId::new(index, slot.generation), slot.waits));
+                }
+                m &= m - 1;
+            }
+        }
+        None
     }
 
     fn spawned(&mut self) -> Option<(CoId, Option<u64>)> {
@@ -2028,6 +2155,7 @@ impl Machine for LuaMachine {
 
     fn sync_external(&mut self, sync: kontra_vm::ExternalSync) {
         let _arena = self.arena.audio();
+        self.clear_host_global();
         let Some(f) = &self.entries.sync_external else {
             return;
         };
@@ -2098,6 +2226,7 @@ impl Machine for LuaMachine {
 
     fn reset_state(&mut self) {
         let _arena = self.arena.audio();
+        self.clear_host_global();
         self.block_left = std::time::Duration::ZERO;
         self.widget_run = false;
         self.load_into_slot_run = false;
@@ -2141,6 +2270,22 @@ fn set_run_globals(
     set.and(set_edit)
 }
 
+/// Updates only `__editing` while `__host` stays lazily installed across runs.
+fn set_editing_global(
+    lua: &Lua,
+    globals: &Table,
+    key_editing: Option<&mlua::LuaString>,
+    editing_value: bool,
+) -> mlua::Result<()> {
+    let limit = lua.set_memory_limit(0)?;
+    let set_edit = match key_editing {
+        Some(k) => globals.raw_set(k, editing_value),
+        None => globals.raw_set("__editing", editing_value),
+    };
+    lua.set_memory_limit(limit)?;
+    set_edit
+}
+
 /// A Lua number, whichever way the state holds it.
 fn number(v: &Value) -> Option<f64> {
     match v {
@@ -2150,91 +2295,10 @@ fn number(v: &Value) -> Option<f64> {
     }
 }
 
-/// A host call's Lua arguments: the action and up to twelve more.
-type Args = (
-    Value,
-    Value,
-    Value,
-    Value,
-    Value,
-    Value,
-    Value,
-    Value,
-    Value,
-    Value,
-    Value,
-    Value,
-    Value,
-);
-
-/// `__host(action, ...)`: numbers become int arguments, strings text ones.
-fn host_call(
-    lua: &Lua,
-    host: &mut dyn HostApi,
-    context: u64,
-    active_cb_id: u32,
-    args: &[Value],
-) -> Value {
-    let Some(action) = args
-        .first()
-        .and_then(number)
-        .and_then(|id| Action::from_id(id as u16))
-    else {
-        return Value::Nil;
-    };
-    if action == Action::CallbackId && active_cb_id != 0 {
-        return Value::Number(f64::from(active_cb_id));
-    }
-    let mut ints = [0i64; 12];
-    let mut texts = [Text::EMPTY; 4];
-    let (mut n_int, mut n_text) = (0, 0);
-    for value in args.iter().skip(1) {
-        match value {
-            Value::String(s) => {
-                if let Some(t) = texts.get_mut(n_text) {
-                    *t = Text::from_str_cut(&s.to_string_lossy()).0;
-                    n_text += 1;
-                }
-            }
-            other => {
-                if let Some(i) = ints.get_mut(n_int) {
-                    let as_f64 = match other {
-                        Value::Boolean(b) => f64::from(u8::from(*b)),
-                        _ => number(other).unwrap_or(0.0),
-                    };
-                    *i = if action == Action::EffectKnob && n_int == 4 {
-                        i64::from((as_f64 as f32).to_bits())
-                    } else {
-                        as_f64 as i64
-                    };
-                    n_int += 1;
-                }
-            }
-        }
-    }
-    let mut text_out = Text::EMPTY;
-    let value = host.call(HostCall {
-        action,
-        context,
-        ints: ints.get(..n_int).unwrap_or_default(),
-        texts: texts.get(..n_text).unwrap_or_default(),
-        cells: &mut [],
-        text_cells: &mut [],
-        text_out: &mut text_out,
-    });
-    match value {
-        HostValue::Nothing | HostValue::Wait(_) => Value::Nil,
-        HostValue::Int(i) => Value::Number(f64::from(i)),
-        HostValue::Real(r) => Value::Number(r),
-        HostValue::Text => lua
-            .create_string(text_out.as_str())
-            .map_or(Value::Nil, Value::String),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kontra_vm::HostValue;
 
     /// Runs `co` to its end. A script run has a wall-clock slice: on a busy
     /// machine it may yield and go on in the next block, as the host resumes it.

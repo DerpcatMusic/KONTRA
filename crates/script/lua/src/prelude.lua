@@ -145,6 +145,12 @@ loadstring = loadstring or load
 
 -- Calls made while the script loads, before any callback, wait for init.
 local ACT = Action
+local ACT_IGNORE_EVENT = ACT.IgnoreEvent
+local ACT_STOP_WAIT = ACT.StopWait
+local ACT_MIDI_CHANNEL = ACT.MidiChannel
+local ACT_PLAY_NOTE = ACT.PlayNote
+local ACT_NOTE_OFF = ACT.NoteOff
+local ACT_IGNORE_CONTROLLER = ACT.IgnoreController
 local _rt = {
 	arrived = {},
 	posted = {},
@@ -3384,8 +3390,8 @@ function playNote(note, velocity, duration, layer, channel, input, vol, pan, tun
 			offset_us = z_us
 		end
 	end
-	local raw_ch = math.max(0, host_call_id(ACT.MidiChannel) or 0)
-	local id = host_call_id(ACT.PlayNote, note, velocity or 100, offset_us, micros)
+	local raw_ch = math.max(0, host_call_id(ACT_MIDI_CHANNEL) or 0)
+	local id = host_call_id(ACT_PLAY_NOTE, note, velocity or 100, offset_us, micros)
 	if id and id > 0 then
 		local cur_ch, cur_inp = (raw_ch % 16) + 1, math.floor(raw_ch / 16) + 1
 		local vch = cur_ch
@@ -3588,7 +3594,7 @@ function releaseVoice(id)
 	_rt.cancel_voice_fade(id)
 	_rt.set_voice_gain(id, nil)
 	cancel_sustain_deferred(id)
-	host_call_id(ACT.NoteOff, id)
+	host_call_id(ACT_NOTE_OFF, id)
 end
 
 -- A controller-type event's value, sent to the instrument `delta` ms on.
@@ -3675,17 +3681,17 @@ decide = function()
 	local out, delta = posted, posted_delta
 	hearing, posted = nil, nil
 	if out == nil then
-		host_call_id(ACT.IgnoreController)
+		host_call_id(ACT_IGNORE_CONTROLLER)
 		return
 	end
 	-- Posted later, or changed: the posted one stands in for it.
 	if delta > 0 then
-		host_call_id(ACT.IgnoreController)
+		host_call_id(ACT_IGNORE_CONTROLLER)
 		return send(out, delta)
 	end
 	for k, v in pairs(out) do
 		if arrived[k] ~= v then
-			host_call_id(ACT.IgnoreController)
+			host_call_id(ACT_IGNORE_CONTROLLER)
 			return send(out)
 		end
 	end
@@ -3721,7 +3727,7 @@ local function post_note_event(e)
 		end
 		_rt.cancel_voice_fade(id)
 		_rt.set_voice_gain(id, nil)
-		host_call_id(ACT.NoteOff, id)
+		host_call_id(ACT_NOTE_OFF, id)
 	end
 end
 
@@ -3862,6 +3868,7 @@ function spawn(f, ...)
 	table.insert(__spawned, coroutine.create(function()
 		return f(table.unpack(args, 1, args.n))
 	end))
+	if __mark_spawned then __mark_spawned() end
 end
 
 -- loadSample(oscillator, path, done): records at load time (`__record`); at
@@ -3955,6 +3962,18 @@ function __record()
 end
 
 local function event(kind)
+	if __note_info and __host == __native_host then
+		local id, ch, inp, note, vel = __note_info(kind == Event.NoteOff)
+		return {
+			type = kind,
+			id = id,
+			note = note,
+			velocity = vel,
+			channel = ch,
+			input = inp,
+			layer = _rt.scoped_layer() or 0,
+		}
+	end
 	local id = host_call("EventId")
 	local ch, inp = host_midi_ch_inp()
 	return {
@@ -4020,7 +4039,7 @@ __entries = {
 		_rt.note_cb_epoch = _rt.note_cb_epoch + 1
 		local e = event(Event.NoteOn)
 		if e.layer == 0 then
-			host_call("IgnoreEvent", e.id)
+			host_call_id(ACT_IGNORE_EVENT, e.id)
 		else
 			-- Leave the original event alive for the other layers.
 			if not set_layer_groups(e.id, e.layer, 0, true) then return end
@@ -4044,12 +4063,12 @@ __entries = {
 				return
 			end
 		elseif handler then
-			host_call("IgnoreEvent", e.id)
+			host_call_id(ACT_IGNORE_EVENT, e.id)
 		end
 		if waiters then
 			waiting_release[e.id] = nil
 			for _, cb in ipairs(waiters) do
-				host_call("StopWait", cb, 0)
+				host_call_id(ACT_STOP_WAIT, cb, 0)
 			end
 		end
 		voice_layer[e.id] = nil
@@ -4127,6 +4146,41 @@ __entries = {
 		onTransport(host_call("SignalType") == 1)
 	end,
 	[3] = function()
+		if __cc_info and __host == __native_host then
+			local h_cc = onController or onEvent
+			local h_pb = onPitchBend or onEvent
+			local h_at = onAfterTouch or onEvent
+			local h_pc = onProgramChange or onEvent
+			local cc, ch, inp, val, filtered = __cc_info(h_cc ~= nil, h_pb ~= nil, h_at ~= nil, h_pc ~= nil)
+			if filtered then
+				return
+			end
+			if cc == 128 then
+				if h_pb then
+					hear(h_pb, { type = Event.PitchBend, bend = val / 8192, channel = ch, input = inp })
+				end
+			elseif cc == 129 then
+				if h_at then
+					hear(h_at, { type = Event.AfterTouch, value = val, channel = ch, input = inp })
+				end
+			elseif cc == 130 then
+				if h_pc then
+					local prog = val or 0
+					hear(h_pc, { type = Event.ProgramChange, program = prog, value = prog, channel = ch, input = inp })
+				end
+			elseif not h_cc then
+				if cc == 64 then
+					set_sustain(ch, (val or 0) >= 64)
+				elseif cc == 121 then
+					set_sustain(ch, false)
+				elseif cc == 120 or cc == 123 then
+					flush_sustain_deferred(ch)
+				end
+			else
+				hear(h_cc, { type = Event.ControlChange, controller = cc, value = val, channel = ch, input = inp })
+			end
+			return
+		end
 		local cc = host_call("CcNum")
 		local ch, inp = host_midi_ch_inp()
 		-- Pitch bend, channel pressure, and virtual program change come as controllers 128..130.
@@ -4264,13 +4318,19 @@ end
 
 __midi_flags = { data_entry_as_cc = false, nrpn_as_cc = false, rpn_as_cc = false }
 function enable_data_entry_as_cc(enable)
-	__midi_flags.data_entry_as_cc = enable ~= false
+	local v = enable ~= false
+	__midi_flags.data_entry_as_cc = v
+	if __set_midi_flag then __set_midi_flag(0, v) end
 end
 function enable_nrpn_as_cc(enable)
-	__midi_flags.nrpn_as_cc = enable ~= false
+	local v = enable ~= false
+	__midi_flags.nrpn_as_cc = v
+	if __set_midi_flag then __set_midi_flag(1, v) end
 end
 function enable_rpn_as_cc(enable)
-	__midi_flags.rpn_as_cc = enable ~= false
+	local v = enable ~= false
+	__midi_flags.rpn_as_cc = v
+	if __set_midi_flag then __set_midi_flag(2, v) end
 end
 
 -- MidiEvent & MidiSequence (UVI Falcon MIDI file API).
@@ -4684,6 +4744,7 @@ function run(f, ...)
 		else
 			table.insert(__spawned, { co, waited or 0 })
 		end
+		if __mark_spawned then __mark_spawned() end
 	end
 end
 

@@ -10,3 +10,7 @@ workspace = true
 
 [dependencies]
 kontra-vm = { path = "../../engine/vm" }
+
+[[bench]]
+name = "script_bench"
+harness = false

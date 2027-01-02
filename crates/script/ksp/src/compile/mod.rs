@@ -19,6 +19,22 @@ const MAX_ARRAY: u32 = 1_000_000;
 /// Array fills longer than this run as a loop instead of unrolled stores.
 const UNROLL: u32 = 16;
 
+/// Zero-allocation ASCII-lowercase lookup in a lowercase-keyed map.
+pub(super) fn get_ci<'a, V>(map: &'a HashMap<String, V>, name: &str) -> Option<&'a V> {
+    if name.len() <= 128 && name.is_ascii() {
+        let mut buf = [0u8; 128];
+        if let Some(dst) = buf.get_mut(..name.len()) {
+            for (d, &b) in dst.iter_mut().zip(name.as_bytes()) {
+                *d = b.to_ascii_lowercase();
+            }
+            if let Ok(key) = std::str::from_utf8(dst) {
+                return map.get(key);
+            }
+        }
+    }
+    map.get(&name.to_ascii_lowercase())
+}
+
 const CALLBACK_KINDS: &[(&str, CallbackKind)] = &[
     ("init", CallbackKind::Init),
     ("note", CallbackKind::Note),
@@ -292,7 +308,7 @@ pub fn compile<'a>(
                 }
             }
             Item::Function { name, body, .. } => {
-                let f = c.function_names.get(&name.to_ascii_lowercase()).copied();
+                let f = get_ci(&c.function_names, name).copied();
                 c.current = f;
                 c.block(body)?;
                 c.current = None;
@@ -577,9 +593,7 @@ impl<'a> Compiler<'a> {
     // ---- Names ----
 
     fn lookup(&self, name: &str, span: Span) -> Result<usize, Error> {
-        let v = self
-            .names
-            .get(&name.to_ascii_lowercase())
+        let v = get_ci(&self.names, name)
             .copied()
             .ok_or_else(|| Error::new(span, format!("{name} is not declared")))?;
         if self.vars.get(v).is_some_and(|var| var.at > span.start) {
@@ -619,11 +633,11 @@ impl<'a> Compiler<'a> {
         let mut read = Vec::new();
         reads(value, &mut read);
         let mut controls = read.iter().filter_map(|n| {
-            let v = *self.names.get(&n.to_ascii_lowercase())?;
+            let v = *get_ci(&self.names, n)?;
             self.vars.get(v)?.control.map(|_| v)
         });
         let control = controls.next()?;
-        let picture = *self.names.get(&picture.to_ascii_lowercase())?;
+        let picture = *get_ci(&self.names, picture)?;
         (controls.all(|c| c == control) && control != picture)
             .then_some((picture as u32, control as u32))
     }
@@ -730,9 +744,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn call(&mut self, name: &str, span: Span) -> Result<(), Error> {
-        let f = self
-            .function_names
-            .get(&name.to_ascii_lowercase())
+        let f = get_ci(&self.function_names, name)
             .copied()
             .ok_or_else(|| Error::new(span, format!("unknown function {name}")))?;
         // "The function has to be declared before it is called" (KSP manual).

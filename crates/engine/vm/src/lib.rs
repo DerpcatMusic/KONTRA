@@ -10,6 +10,7 @@
 mod action;
 pub mod diagnostics;
 mod execute;
+mod fast;
 mod fuse;
 mod host;
 mod machine;
@@ -18,7 +19,6 @@ mod poly;
 mod program;
 mod pure;
 mod text;
-pub mod universal;
 
 pub use action::{Action, control, event};
 pub use fuse::fuse;
@@ -409,9 +409,14 @@ pub struct Instance {
     cells: Box<[i64]>,
     texts: Box<[Text]>,
     coroutines: Vec<Coroutine>,
+    /// Bitset of busy coroutine slots (bit `i` == `coroutines[i].busy`).
+    busy_mask: Box<[u64]>,
     polys: PolyTable,
     poly_defaults: Box<[i64]>,
-    starts: u64,
+    /// Reused host text return buffer so callbacks avoid zeroing 322 bytes on stack.
+    text_out: Text,
+    /// Compact 16-byte execution bytecode bound to the active [`Program`].
+    fast: fast::FastCode,
     faults: Faults,
     exposed_controls: bool,
     /// Counts what may have written a cell (a run, a host's write),
@@ -426,7 +431,13 @@ impl Instance {
     #[must_use]
     pub fn new(program: &Program, coroutines: usize) -> Self {
         let stack = program.max_stack.max(16);
-        let coroutines = (0..coroutines.max(1))
+        let text_cap = if fast::uses_text_stack(&program.code) {
+            stack
+        } else {
+            0
+        };
+        let count = coroutines.max(1);
+        let coroutines = (0..count)
             .map(|_| Coroutine {
                 busy: false,
                 generation: 0,
@@ -435,7 +446,7 @@ impl Instance {
                 context: 0,
                 stack: vec![0; stack + 1].into(),
                 sp: 0,
-                texts: Vec::with_capacity(stack),
+                texts: Vec::with_capacity(text_cap),
                 frames: Vec::with_capacity(program.max_depth.max(1)),
                 poly: usize::MAX,
                 loop_count: 0,
@@ -454,9 +465,11 @@ impl Instance {
             cells: vec![0; program.cells].into(),
             texts: vec![Text::EMPTY; program.text_cells].into(),
             coroutines,
+            busy_mask: vec![0u64; count.div_ceil(64)].into(),
             polys,
             poly_defaults: vec![0; program.poly_cells].into(),
-            starts: 0,
+            text_out: Text::EMPTY,
+            fast: fast::FastCode::compile(&program.code),
             faults: Faults::default(),
             exposed_controls: false,
             changes: 0,
@@ -512,26 +525,46 @@ impl Instance {
     /// Callbacks currently running or suspended.
     #[must_use]
     pub fn busy(&self) -> usize {
-        self.coroutines.iter().filter(|c| c.busy).count()
+        self.busy_mask.iter().map(|w| w.count_ones() as usize).sum()
+    }
+
+    #[inline]
+    fn set_busy_bit(mask: &mut [u64], idx: usize) {
+        if let Some(w) = mask.get_mut(idx >> 6) {
+            *w |= 1u64 << (idx & 63);
+        }
+    }
+
+    #[inline]
+    fn clear_busy_bit(mask: &mut [u64], idx: usize) {
+        if let Some(w) = mask.get_mut(idx >> 6) {
+            *w &= !(1u64 << (idx & 63));
+        }
     }
 
     /// Takes a free coroutine for a callback at `entry`. Run it with [`Instance::run`].
     pub fn start(&mut self, entry: u32, context: u64) -> Option<CoId> {
-        let Some((i, co)) = self
-            .coroutines
-            .iter_mut()
-            .enumerate()
-            .find(|(_, c)| !c.busy)
-        else {
+        let len = self.coroutines.len();
+        let mut free_idx = None;
+        for (wi, &word) in self.busy_mask.iter().enumerate() {
+            if word != u64::MAX {
+                let candidate = (wi << 6) + (!word).trailing_zeros() as usize;
+                if candidate < len {
+                    free_idx = Some(candidate);
+                    break;
+                }
+            }
+        }
+        let Some(i) = free_idx else {
             self.faults.first_callback_entry.get_or_insert(entry);
             self.faults.no_coroutine += 1;
             return None;
         };
         let index = u16::try_from(i).ok()?;
-        co.poly = self
-            .polys
-            .take(context as u32, &mut self.starts, &self.poly_defaults);
+        let co = self.coroutines.get_mut(i)?;
+        co.poly = self.polys.take(context as u32, &self.poly_defaults);
         co.busy = true;
+        Self::set_busy_bit(&mut self.busy_mask, i);
         co.generation = co.generation.wrapping_add(1);
         co.pc = entry;
         co.entry = entry;
@@ -551,15 +584,17 @@ impl Instance {
         })
     }
 
-    /// Ends a suspended callback without running it further (KSP `stop_wait` with kill).
+    /// Ends a suspended callback without running it further (`stop_wait` with kill).
     pub fn cancel(&mut self, co: CoId) {
+        let idx = usize::from(co.index);
         if let Some(c) = self
             .coroutines
-            .get_mut(usize::from(co.index))
+            .get_mut(idx)
             .filter(|c| c.generation == co.generation)
         {
             if c.busy {
                 self.polys.free(c.poly);
+                Self::clear_busy_bit(&mut self.busy_mask, idx);
             }
             c.busy = false;
         }
@@ -585,15 +620,24 @@ impl Instance {
     /// The busy callback whose context `matches`.
     #[must_use]
     pub fn find(&self, matches: impl Fn(u64) -> bool) -> Option<CoId> {
-        let (i, c) = self
-            .coroutines
-            .iter()
-            .enumerate()
-            .find(|(_, c)| c.busy && matches(c.context))?;
-        Some(CoId {
-            index: u16::try_from(i).ok()?,
-            generation: c.generation,
-        })
+        for (wi, &word) in self.busy_mask.iter().enumerate() {
+            let mut bits = word;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let i = (wi << 6) + bit;
+                if let Some(c) = self.coroutines.get(i)
+                    && c.busy
+                    && matches(c.context)
+                {
+                    return Some(CoId {
+                        index: u16::try_from(i).ok()?,
+                        generation: c.generation,
+                    });
+                }
+            }
+        }
+        None
     }
 
     /// Ends `co`'s current wait (KSP `stop_wait`); with `rest` its later
@@ -630,20 +674,28 @@ impl Instance {
 
     /// Runs a callback until it ends or waits.
     pub fn run(&mut self, program: &Program, co: CoId, host: &mut dyn HostApi) -> Step {
+        if !self.fast.matches(&program.code) {
+            std::hint::cold_path();
+            self.fast = fast::FastCode::compile(&program.code);
+        }
         let Self {
             cells,
             texts,
             coroutines,
+            busy_mask,
             polys,
             poly_defaults,
+            text_out,
+            fast,
             faults,
+            exposed_controls,
             changes,
             last_turns,
             fuel,
-            ..
         } = self;
+        let idx = usize::from(co.index);
         let Some(c) = coroutines
-            .get_mut(usize::from(co.index))
+            .get_mut(idx)
             .filter(|c| c.busy && c.generation == co.generation)
         else {
             return Step::Done;
@@ -654,18 +706,21 @@ impl Instance {
         c.fuel = std::mem::take(fuel);
         let step = execute::execute(
             program,
+            fast,
             cells,
             texts,
             poly,
             poly_defaults,
+            text_out,
             c,
             faults,
-            &mut self.exposed_controls,
+            exposed_controls,
             host,
         );
         *last_turns = c.turns;
         if step == Step::Done {
             c.busy = false;
+            Self::clear_busy_bit(busy_mask, idx);
             polys.free(c.poly);
         }
         step

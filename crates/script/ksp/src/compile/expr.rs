@@ -61,7 +61,7 @@ impl<'a> Compiler<'a> {
                 .and_then(|b| self.value_builtin(b, &[], e.span)),
             ExprKind::Call(name, args) => match Builtin::from_name(name) {
                 Some(b) => self.value_builtin(b, args, e.span),
-                None if self.function_names.contains_key(&name.to_ascii_lowercase()) => {
+                None if super::get_ci(&self.function_names, name).is_some() => {
                     Err(Error::new(e.span, "functions return no value"))
                 }
                 None => Err(Error::new(e.span, format!("unknown function {name}"))),

@@ -6,6 +6,8 @@ use std::sync::{Arc, OnceLock};
 
 use crate::cache::tag;
 use crate::fmt::{Encoding, Mix, SampleFmt, emit, mixed};
+#[cfg(target_arch = "x86_64")]
+use crate::sample_simd as simd_block;
 use crate::source::{BLOCK_FRAMES, BlockScale, Packing, Source};
 use crate::store::{Request, StreamClient};
 
@@ -121,6 +123,17 @@ impl Decoded {
         b.index = [usize::MAX; 2];
         b.mru = 1;
         b
+    }
+
+    #[inline]
+    fn get_cached(&self, sample: u32, index: usize) -> Option<&[[i32; BLOCK_FRAMES]; 2]> {
+        if self.sample[0] == sample && self.index[0] == index {
+            return Some(&self.values[0]);
+        }
+        if self.sample[1] == sample && self.index[1] == index {
+            return Some(&self.values[1]);
+        }
+        None
     }
 
     #[inline]
@@ -290,516 +303,141 @@ fn emit_block_scalar(
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[allow(unsafe_code)]
-mod simd_block {
-    use std::arch::x86_64::*;
-    use std::sync::atomic::{AtomicU8, Ordering};
-
-    use crate::fmt::simd_tier;
-    use crate::source::BlockScale;
-
-    const INV_I16: f32 = 1.0 / 32_768.0;
-    const MODE_SCALED: u8 = 0;
-    const MODE_I16: u8 = 1;
-    const MODE_F32_BITS: u8 = 2;
-
-    static AVX2_FMA: AtomicU8 = AtomicU8::new(0);
-
-    #[inline(always)]
-    fn has_avx2_fma() -> bool {
-        let v = AVX2_FMA.load(Ordering::Relaxed);
-        if v != 0 {
-            return v == 2;
+/// Decodes and accumulates interleaved mono/stereo PCM frames directly into
+/// `chunk` (`chunk[i] += [l * gl, r * gr]`), dispatching to SIMD when available.
+#[inline]
+fn mix_pcm_slice(fmt: SampleFmt, src: &[u8], chunk: &mut [[f32; 2]], gl: f32, gr: f32) -> bool {
+    match (fmt.encoding, fmt.channels) {
+        (Encoding::I16, 2) => {
+            #[cfg(target_arch = "x86_64")]
+            if simd_block::mix_pcm_i16_stereo(src, chunk, gl, gr) {
+                return true;
+            }
+            let (c, _) = src.as_chunks::<4>();
+            for (dst, &[a, b, c0, d]) in chunk.iter_mut().zip(c) {
+                let l = f32::from(i16::from_le_bytes([a, b])) * (1.0 / 32_768.0);
+                let r = f32::from(i16::from_le_bytes([c0, d])) * (1.0 / 32_768.0);
+                dst[0] += l * gl;
+                dst[1] += r * gr;
+            }
         }
-        detect_slow()
-    }
-
-    #[cold]
-    fn detect_slow() -> bool {
-        let ok = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
-        AVX2_FMA.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
-        ok
-    }
-
-    #[inline]
-    pub(super) fn emit_block(
-        scale: BlockScale,
-        channels: usize,
-        left: &[i32],
-        right: &[i32],
-        out: &mut [[f32; 2]],
-    ) -> bool {
-        let tier = simd_tier();
-        if tier < 2 {
-            return false;
+        (Encoding::I16, 1) => {
+            #[cfg(target_arch = "x86_64")]
+            if simd_block::mix_pcm_i16_mono(src, chunk, gl, gr) {
+                return true;
+            }
+            let (c, _) = src.as_chunks::<2>();
+            for (dst, &b) in chunk.iter_mut().zip(c) {
+                let v = f32::from(i16::from_le_bytes(b)) * (1.0 / 32_768.0);
+                dst[0] += v * gl;
+                dst[1] += v * gr;
+            }
         }
-        // SAFETY: `tier` verified AVX2 (tier >= 2) or AVX-512 (tier >= 3).
-        unsafe { dispatch_emit_block(tier >= 3, scale, channels, left, right, out) };
-        true
+        (Encoding::I24, 2) => {
+            #[cfg(target_arch = "x86_64")]
+            if simd_block::mix_pcm_i24_stereo(src, chunk, gl, gr) {
+                return true;
+            }
+            let (c, _) = src.as_chunks::<6>();
+            for (dst, &[a0, b0, c0, a1, b1, c1]) in chunk.iter_mut().zip(c) {
+                let l = (i32::from_le_bytes([0, a0, b0, c0]) >> 8) as f32 * (1.0 / 8_388_608.0);
+                let r = (i32::from_le_bytes([0, a1, b1, c1]) >> 8) as f32 * (1.0 / 8_388_608.0);
+                dst[0] += l * gl;
+                dst[1] += r * gr;
+            }
+        }
+        (Encoding::I24, 1) => {
+            #[cfg(target_arch = "x86_64")]
+            if simd_block::mix_pcm_i24_mono(src, chunk, gl, gr) {
+                return true;
+            }
+            let (c, _) = src.as_chunks::<3>();
+            for (dst, &[a, b, c0]) in chunk.iter_mut().zip(c) {
+                let v = (i32::from_le_bytes([0, a, b, c0]) >> 8) as f32 * (1.0 / 8_388_608.0);
+                dst[0] += v * gl;
+                dst[1] += v * gr;
+            }
+        }
+        (Encoding::F32, 2) => {
+            #[cfg(target_arch = "x86_64")]
+            if simd_block::mix_pcm_f32_stereo(src, chunk, gl, gr) {
+                return true;
+            }
+            let (c, _) = src.as_chunks::<8>();
+            for (dst, &[a0, b0, c0, d0, a1, b1, c1, d1]) in chunk.iter_mut().zip(c) {
+                let l = f32::from_le_bytes([a0, b0, c0, d0]);
+                let r = f32::from_le_bytes([a1, b1, c1, d1]);
+                dst[0] += l * gl;
+                dst[1] += r * gr;
+            }
+        }
+        (Encoding::F32, 1) => {
+            #[cfg(target_arch = "x86_64")]
+            if simd_block::mix_pcm_f32_mono(src, chunk, gl, gr) {
+                return true;
+            }
+            let (c, _) = src.as_chunks::<4>();
+            for (dst, &b) in chunk.iter_mut().zip(c) {
+                let v = f32::from_le_bytes(b);
+                dst[0] += v * gl;
+                dst[1] += v * gr;
+            }
+        }
+        _ => return false,
     }
+    true
+}
 
-    /// # Safety
-    /// Caller must verify AVX2 (and AVX-512F/VL/DQ/BW/VBMI+FMA when `avx512` is true).
-    #[inline]
-    unsafe fn dispatch_emit_block(
-        avx512: bool,
-        scale: BlockScale,
-        channels: usize,
-        left: &[i32],
-        right: &[i32],
-        out: &mut [[f32; 2]],
-    ) {
-        macro_rules! run {
-            ($mode:expr, $inv:expr) => {
-                // SAFETY: guaranteed by caller's target-feature contract and clamped `n`.
-                unsafe {
-                    if channels == 1 {
-                        let n = out.len().min(left.len());
-                        if avx512 {
-                            emit_block_mono_avx512::<$mode>(left, out, n, $inv);
-                        } else {
-                            emit_block_mono_avx2::<$mode>(left, out, n, $inv);
-                        }
-                    } else {
-                        let n = out.len().min(left.len()).min(right.len());
-                        if avx512 {
-                            emit_block_stereo_avx512::<$mode>(left, right, out, n, $inv);
-                        } else {
-                            emit_block_stereo_avx2::<$mode>(left, right, out, n, $inv);
-                        }
-                    }
+/// Accumulates planar decoded block samples into stereo `out` with diagonal gains `(gl, gr)`.
+#[inline]
+fn mix_block_slice(
+    scale: BlockScale,
+    channels: usize,
+    left: &[i32],
+    right: &[i32],
+    out: &mut [[f32; 2]],
+    gl: f32,
+    gr: f32,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if simd_block::mix_block(scale, channels, left, right, out, gl, gr) {
+        return;
+    }
+    mix_block_scalar(scale, channels, left, right, out, gl, gr);
+}
+
+#[cfg_attr(target_arch = "x86_64", inline(never))]
+fn mix_block_scalar(
+    scale: BlockScale,
+    channels: usize,
+    left: &[i32],
+    right: &[i32],
+    out: &mut [[f32; 2]],
+    gl: f32,
+    gr: f32,
+) {
+    macro_rules! mix_loop {
+        ($conv:expr) => {{
+            let conv = $conv;
+            if channels == 1 {
+                for (dst, &v) in out.iter_mut().zip(left) {
+                    let f = conv(v);
+                    dst[0] += f * gl;
+                    dst[1] += f * gr;
                 }
-            };
-        }
-        match scale {
-            BlockScale::I24 => run!(MODE_SCALED, 1.0 / 8_388_608.0),
-            BlockScale::Scaled(inv) => run!(MODE_SCALED, inv),
-            BlockScale::I16 => run!(MODE_I16, INV_I16),
-            BlockScale::F32Bits => run!(MODE_F32_BITS, 1.0),
-        }
+            } else {
+                for (dst, (&l, &r)) in out.iter_mut().zip(left.iter().zip(right)) {
+                    dst[0] += conv(l) * gl;
+                    dst[1] += conv(r) * gr;
+                }
+            }
+        }};
     }
-
-    #[inline(always)]
-    fn scalar_convert<const MODE: u8>(v: i32, inv: f32) -> f32 {
-        match MODE {
-            MODE_I16 => f32::from(v as i16) * INV_I16,
-            MODE_F32_BITS => f32::from_bits(v as u32),
-            _ => (v as f32) * inv,
-        }
-    }
-
-    #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-    #[inline]
-    unsafe fn cvt_512<const MODE: u8>(mut raw: __m512i, v_scale: __m512) -> __m512 {
-        if MODE == MODE_F32_BITS {
-            return _mm512_castsi512_ps(raw);
-        }
-        if MODE == MODE_I16 {
-            raw = _mm512_srai_epi32::<16>(_mm512_slli_epi32::<16>(raw));
-        }
-        _mm512_mul_ps(_mm512_cvtepi32_ps(raw), v_scale)
-    }
-
-    #[target_feature(enable = "avx2")]
-    #[inline]
-    unsafe fn cvt_256<const MODE: u8>(mut raw: __m256i, v_scale: __m256) -> __m256 {
-        if MODE == MODE_F32_BITS {
-            return _mm256_castsi256_ps(raw);
-        }
-        if MODE == MODE_I16 {
-            raw = _mm256_srai_epi32::<16>(_mm256_slli_epi32::<16>(raw));
-        }
-        _mm256_mul_ps(_mm256_cvtepi32_ps(raw), v_scale)
-    }
-
-    #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-    unsafe fn emit_block_stereo_avx512<const MODE: u8>(
-        left: &[i32],
-        right: &[i32],
-        out: &mut [[f32; 2]],
-        n: usize,
-        inv: f32,
-    ) {
-        let v_scale512 = _mm512_set1_ps(inv);
-        let idx_lo = _mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
-        let idx_hi =
-            _mm512_setr_epi32(8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
-        let l_ptr = left.as_ptr();
-        let r_ptr = right.as_ptr();
-        let o_ptr = out.as_mut_ptr().cast::<f32>();
-        let mut i = 0usize;
-        while i + 16 <= n {
-            // SAFETY: `i + 16 <= n`.
-            unsafe {
-                let fl = cvt_512::<MODE>(_mm512_loadu_si512(l_ptr.add(i).cast()), v_scale512);
-                let fr = cvt_512::<MODE>(_mm512_loadu_si512(r_ptr.add(i).cast()), v_scale512);
-                _mm512_storeu_ps(o_ptr.add(i * 2), _mm512_permutex2var_ps(fl, idx_lo, fr));
-                _mm512_storeu_ps(
-                    o_ptr.add(i * 2 + 16),
-                    _mm512_permutex2var_ps(fl, idx_hi, fr),
-                );
-            }
-            i += 16;
-        }
-        if i + 8 <= n {
-            let v_scale256 = _mm256_set1_ps(inv);
-            // SAFETY: `i + 8 <= n`.
-            unsafe {
-                let fl = cvt_256::<MODE>(_mm256_loadu_si256(l_ptr.add(i).cast()), v_scale256);
-                let fr = cvt_256::<MODE>(_mm256_loadu_si256(r_ptr.add(i).cast()), v_scale256);
-                let lo = _mm256_unpacklo_ps(fl, fr);
-                let hi = _mm256_unpackhi_ps(fl, fr);
-                _mm256_storeu_ps(o_ptr.add(i * 2), _mm256_permute2f128_ps::<0x20>(lo, hi));
-                _mm256_storeu_ps(o_ptr.add(i * 2 + 8), _mm256_permute2f128_ps::<0x31>(lo, hi));
-            }
-            i += 8;
-        }
-        if let (Some(dst), Some(ls), Some(rs)) =
-            (out.get_mut(i..n), left.get(i..n), right.get(i..n))
-        {
-            for (o, (&l, &r)) in dst.iter_mut().zip(ls.iter().zip(rs)) {
-                *o = [
-                    scalar_convert::<MODE>(l, inv),
-                    scalar_convert::<MODE>(r, inv),
-                ];
-            }
-        }
-    }
-
-    #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-    unsafe fn emit_block_mono_avx512<const MODE: u8>(
-        left: &[i32],
-        out: &mut [[f32; 2]],
-        n: usize,
-        inv: f32,
-    ) {
-        let v_scale512 = _mm512_set1_ps(inv);
-        let mono_lo = _mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7);
-        let mono_hi = _mm512_setr_epi32(8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15);
-        let l_ptr = left.as_ptr();
-        let o_ptr = out.as_mut_ptr().cast::<f32>();
-        let mut i = 0usize;
-        while i + 16 <= n {
-            // SAFETY: `i + 16 <= n`.
-            unsafe {
-                let vf = cvt_512::<MODE>(_mm512_loadu_si512(l_ptr.add(i).cast()), v_scale512);
-                _mm512_storeu_ps(o_ptr.add(i * 2), _mm512_permutexvar_ps(mono_lo, vf));
-                _mm512_storeu_ps(o_ptr.add(i * 2 + 16), _mm512_permutexvar_ps(mono_hi, vf));
-            }
-            i += 16;
-        }
-        if i + 8 <= n {
-            let v_scale256 = _mm256_set1_ps(inv);
-            // SAFETY: `i + 8 <= n`.
-            unsafe {
-                let vf = cvt_256::<MODE>(_mm256_loadu_si256(l_ptr.add(i).cast()), v_scale256);
-                let lo = _mm256_unpacklo_ps(vf, vf);
-                let hi = _mm256_unpackhi_ps(vf, vf);
-                _mm256_storeu_ps(o_ptr.add(i * 2), _mm256_permute2f128_ps::<0x20>(lo, hi));
-                _mm256_storeu_ps(o_ptr.add(i * 2 + 8), _mm256_permute2f128_ps::<0x31>(lo, hi));
-            }
-            i += 8;
-        }
-        if let (Some(dst), Some(src)) = (out.get_mut(i..n), left.get(i..n)) {
-            for (o, &v) in dst.iter_mut().zip(src) {
-                let f = scalar_convert::<MODE>(v, inv);
-                *o = [f, f];
-            }
-        }
-    }
-
-    #[target_feature(enable = "avx2")]
-    unsafe fn emit_block_mono_avx2<const MODE: u8>(
-        left: &[i32],
-        out: &mut [[f32; 2]],
-        n: usize,
-        inv: f32,
-    ) {
-        let scale = _mm256_set1_ps(inv);
-        let l_ptr = left.as_ptr();
-        let o_ptr = out.as_mut_ptr().cast::<f32>();
-        let mut i = 0usize;
-        while i + 8 <= n {
-            // SAFETY: `i + 8 <= n`.
-            unsafe {
-                let vf = cvt_256::<MODE>(_mm256_loadu_si256(l_ptr.add(i).cast()), scale);
-                let lo = _mm256_unpacklo_ps(vf, vf);
-                let hi = _mm256_unpackhi_ps(vf, vf);
-                _mm256_storeu_ps(o_ptr.add(i * 2), _mm256_permute2f128_ps::<0x20>(lo, hi));
-                _mm256_storeu_ps(o_ptr.add(i * 2 + 8), _mm256_permute2f128_ps::<0x31>(lo, hi));
-            }
-            i += 8;
-        }
-        if let (Some(dst), Some(src)) = (out.get_mut(i..n), left.get(i..n)) {
-            for (o, &v) in dst.iter_mut().zip(src) {
-                let f = scalar_convert::<MODE>(v, inv);
-                *o = [f, f];
-            }
-        }
-    }
-
-    #[target_feature(enable = "avx2")]
-    unsafe fn emit_block_stereo_avx2<const MODE: u8>(
-        left: &[i32],
-        right: &[i32],
-        out: &mut [[f32; 2]],
-        n: usize,
-        inv: f32,
-    ) {
-        let scale = _mm256_set1_ps(inv);
-        let l_ptr = left.as_ptr();
-        let r_ptr = right.as_ptr();
-        let o_ptr = out.as_mut_ptr().cast::<f32>();
-        let mut i = 0usize;
-        while i + 8 <= n {
-            // SAFETY: `i + 8 <= n`.
-            unsafe {
-                let fl = cvt_256::<MODE>(_mm256_loadu_si256(l_ptr.add(i).cast()), scale);
-                let fr = cvt_256::<MODE>(_mm256_loadu_si256(r_ptr.add(i).cast()), scale);
-                let lo = _mm256_unpacklo_ps(fl, fr);
-                let hi = _mm256_unpackhi_ps(fl, fr);
-                _mm256_storeu_ps(o_ptr.add(i * 2), _mm256_permute2f128_ps::<0x20>(lo, hi));
-                _mm256_storeu_ps(o_ptr.add(i * 2 + 8), _mm256_permute2f128_ps::<0x31>(lo, hi));
-            }
-            i += 8;
-        }
-        if let (Some(dst), Some(ls), Some(rs)) =
-            (out.get_mut(i..n), left.get(i..n), right.get(i..n))
-        {
-            for (o, (&l, &r)) in dst.iter_mut().zip(ls.iter().zip(rs)) {
-                *o = [
-                    scalar_convert::<MODE>(l, inv),
-                    scalar_convert::<MODE>(r, inv),
-                ];
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn test_all_tiers_emit_block(
-        scale: BlockScale,
-        channels: usize,
-        left: &[i32],
-        right: &[i32],
-    ) -> (Vec<[f32; 2]>, Vec<[f32; 2]>) {
-        let n = if channels == 1 {
-            left.len()
-        } else {
-            left.len().min(right.len())
-        };
-        let mut out_avx2 = vec![[0.0f32; 2]; n];
-        let mut out_avx512 = vec![[0.0f32; 2]; n];
-        let tier = simd_tier();
-        if tier >= 2 {
-            // SAFETY: `tier >= 2` verified AVX2.
-            unsafe { dispatch_emit_block(false, scale, channels, left, right, &mut out_avx2) };
-        }
-        if tier >= 3 {
-            // SAFETY: `tier >= 3` verified AVX-512F/VL/DQ/BW/VBMI + AVX2 + FMA.
-            unsafe { dispatch_emit_block(true, scale, channels, left, right, &mut out_avx512) };
-        } else {
-            out_avx512.clone_from(&out_avx2);
-        }
-        (out_avx2, out_avx512)
-    }
-
-    /// Vectorized interleaved `I16` stereo PCM decode-and-accumulate:
-    /// `dst[i] += [l_i * INV_I16 * gl, r_i * INV_I16 * gr]`.
-    #[inline]
-    pub(super) fn mix_pcm_i16_stereo(src: &[u8], dst: &mut [[f32; 2]], gl: f32, gr: f32) -> bool {
-        if !has_avx2_fma() {
-            return false;
-        }
-        let n = dst.len().min(src.len() / 4);
-        // SAFETY: `has_avx2_fma()` verified AVX2+FMA, `src.len() >= n * 4`, `dst.len() >= n`.
-        unsafe { mix_pcm_i16_stereo_avx2(src, dst, n, gl, gr) };
-        true
-    }
-
-    #[target_feature(enable = "avx2,fma")]
-    unsafe fn mix_pcm_i16_stereo_avx2(
-        src: &[u8],
-        dst: &mut [[f32; 2]],
-        n: usize,
-        gl: f32,
-        gr: f32,
-    ) {
-        let inv = _mm256_set1_ps(INV_I16);
-        let vg = _mm256_setr_ps(gl, gr, gl, gr, gl, gr, gl, gr);
-        let s_ptr = src.as_ptr();
-        let d_ptr = dst.as_mut_ptr().cast::<f32>();
-        let mut i = 0usize;
-        while i + 8 <= n {
-            // SAFETY: `i + 8 <= n` => 32 bytes in `src`, 16 floats in `dst`.
-            unsafe {
-                let b0 = _mm_loadu_si128(s_ptr.add(i * 4).cast::<__m128i>());
-                let b1 = _mm_loadu_si128(s_ptr.add(i * 4 + 16).cast::<__m128i>());
-                let f0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(b0)), inv);
-                let f1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(b1)), inv);
-                let d0 = _mm256_loadu_ps(d_ptr.add(i * 2));
-                let d1 = _mm256_loadu_ps(d_ptr.add(i * 2 + 8));
-                _mm256_storeu_ps(d_ptr.add(i * 2), _mm256_fmadd_ps(f0, vg, d0));
-                _mm256_storeu_ps(d_ptr.add(i * 2 + 8), _mm256_fmadd_ps(f1, vg, d1));
-            }
-            i += 8;
-        }
-        if i + 4 <= n {
-            // SAFETY: `i + 4 <= n` => 16 bytes in `src`, 8 floats in `dst`.
-            unsafe {
-                let b0 = _mm_loadu_si128(s_ptr.add(i * 4).cast::<__m128i>());
-                let f0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(b0)), inv);
-                let d0 = _mm256_loadu_ps(d_ptr.add(i * 2));
-                _mm256_storeu_ps(d_ptr.add(i * 2), _mm256_fmadd_ps(f0, vg, d0));
-            }
-            i += 4;
-        }
-        if let (Some(rem_d), Some(rem_s)) = (dst.get_mut(i..n), src.get(i * 4..n * 4)) {
-            let (c, _) = rem_s.as_chunks::<4>();
-            for (d, &[a, b, c0, d0]) in rem_d.iter_mut().zip(c) {
-                let l = f32::from(i16::from_le_bytes([a, b])) * INV_I16;
-                let r = f32::from(i16::from_le_bytes([c0, d0])) * INV_I16;
-                d[0] = l.mul_add(gl, d[0]);
-                d[1] = r.mul_add(gr, d[1]);
-            }
-        }
-    }
-
-    /// Vectorized mono `I16` PCM decode-and-accumulate:
-    /// `dst[i] += [v_i * INV_I16 * gl, v_i * INV_I16 * gr]`.
-    #[inline]
-    pub(super) fn mix_pcm_i16_mono(src: &[u8], dst: &mut [[f32; 2]], gl: f32, gr: f32) -> bool {
-        if !has_avx2_fma() {
-            return false;
-        }
-        let n = dst.len().min(src.len() / 2);
-        // SAFETY: `has_avx2_fma()` verified AVX2+FMA, `src.len() >= n * 2`, `dst.len() >= n`.
-        unsafe { mix_pcm_i16_mono_avx2(src, dst, n, gl, gr) };
-        true
-    }
-
-    #[target_feature(enable = "avx2,fma")]
-    unsafe fn mix_pcm_i16_mono_avx2(src: &[u8], dst: &mut [[f32; 2]], n: usize, gl: f32, gr: f32) {
-        let inv = _mm256_set1_ps(INV_I16);
-        let vg = _mm256_setr_ps(gl, gr, gl, gr, gl, gr, gl, gr);
-        let s_ptr = src.as_ptr();
-        let d_ptr = dst.as_mut_ptr().cast::<f32>();
-        let mut i = 0usize;
-        while i + 8 <= n {
-            // SAFETY: `i + 8 <= n` => 16 bytes in `src`, 16 floats in `dst`.
-            unsafe {
-                let b = _mm_loadu_si128(s_ptr.add(i * 2).cast::<__m128i>());
-                let vf = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(b)), inv);
-                let lo = _mm256_unpacklo_ps(vf, vf);
-                let hi = _mm256_unpackhi_ps(vf, vf);
-                let s0 = _mm256_permute2f128_ps::<0x20>(lo, hi);
-                let s1 = _mm256_permute2f128_ps::<0x31>(lo, hi);
-                let d0 = _mm256_loadu_ps(d_ptr.add(i * 2));
-                let d1 = _mm256_loadu_ps(d_ptr.add(i * 2 + 8));
-                _mm256_storeu_ps(d_ptr.add(i * 2), _mm256_fmadd_ps(s0, vg, d0));
-                _mm256_storeu_ps(d_ptr.add(i * 2 + 8), _mm256_fmadd_ps(s1, vg, d1));
-            }
-            i += 8;
-        }
-        if let (Some(rem_d), Some(rem_s)) = (dst.get_mut(i..n), src.get(i * 2..n * 2)) {
-            let (c, _) = rem_s.as_chunks::<2>();
-            for (d, &b) in rem_d.iter_mut().zip(c) {
-                let v = f32::from(i16::from_le_bytes(b)) * INV_I16;
-                d[0] = v.mul_add(gl, d[0]);
-                d[1] = v.mul_add(gr, d[1]);
-            }
-        }
-    }
-
-    #[inline]
-    pub(super) fn resample_linear_const_stereo(
-        window: &[[f32; 2]],
-        raw: &mut [[f32; 2]],
-        base: f64,
-        lo: i64,
-        start_frame: u64,
-        first_step: f64,
-    ) -> bool {
-        if !has_avx2_fma() {
-            return false;
-        }
-        // SAFETY: `has_avx2_fma()` verified AVX2+FMA and caller verified window bounds.
-        unsafe {
-            resample_linear_const_stereo_avx2(window, raw, base, lo, start_frame, first_step)
-        };
-        true
-    }
-
-    #[target_feature(enable = "avx2,fma")]
-    unsafe fn resample_linear_const_stereo_avx2(
-        window: &[[f32; 2]],
-        raw: &mut [[f32; 2]],
-        base: f64,
-        lo: i64,
-        start_frame: u64,
-        first_step: f64,
-    ) {
-        let (n, w_ptr, o_ptr) = (
-            raw.len(),
-            window.as_ptr().cast::<f32>(),
-            raw.as_mut_ptr().cast::<f32>(),
-        );
-        let (v_base, v_lo, v_step) = (
-            _mm256_set1_pd(base),
-            _mm256_set1_pd(lo as f64),
-            _mm256_set1_pd(first_step),
-        );
-        let v_zero = _mm256_setzero_pd();
-        let v_max_idx = _mm256_set1_pd((window.len().saturating_sub(2)) as f64);
-        let v_lanes = _mm256_setr_pd(0.0, 1.0, 2.0, 3.0);
-        let mut i = 0usize;
-        while i + 4 <= n {
-            let k = _mm256_add_pd(_mm256_set1_pd((start_frame + i as u64) as f64), v_lanes);
-            let x = _mm256_sub_pd(_mm256_fmadd_pd(v_step, k, v_base), v_lo);
-            let fl = _mm256_min_pd(_mm256_max_pd(_mm256_floor_pd(x), v_zero), v_max_idx);
-            let frac = _mm256_cvtpd_ps(_mm256_sub_pd(x, fl));
-            let vt = _mm256_insertf128_ps::<1>(
-                _mm256_castps128_ps256(_mm_unpacklo_ps(frac, frac)),
-                _mm_unpackhi_ps(frac, frac),
-            );
-            let mut idxs = [0i32; 4];
-            // SAFETY: stack array + caller-verified `window.len() >= 2` and `fl` clamped to
-            // `[0, window.len() - 2]`, so `i0..i3` and `i+1` are strictly within `window`.
-            unsafe {
-                _mm_storeu_si128(idxs.as_mut_ptr().cast::<__m128i>(), _mm256_cvttpd_epi32(fl));
-                let [i0, i1, i2, i3] = idxs;
-                let p0 = _mm_castps_pd(_mm_loadu_ps(w_ptr.add((i0 as usize) * 2)));
-                let p1 = _mm_castps_pd(_mm_loadu_ps(w_ptr.add((i1 as usize) * 2)));
-                let p2 = _mm_castps_pd(_mm_loadu_ps(w_ptr.add((i2 as usize) * 2)));
-                let p3 = _mm_castps_pd(_mm_loadu_ps(w_ptr.add((i3 as usize) * 2)));
-                let va = _mm256_insertf128_ps::<1>(
-                    _mm256_castps128_ps256(_mm_castpd_ps(_mm_unpacklo_pd(p0, p1))),
-                    _mm_castpd_ps(_mm_unpacklo_pd(p2, p3)),
-                );
-                let vb = _mm256_insertf128_ps::<1>(
-                    _mm256_castps128_ps256(_mm_castpd_ps(_mm_unpackhi_pd(p0, p1))),
-                    _mm_castpd_ps(_mm_unpackhi_pd(p2, p3)),
-                );
-                _mm256_storeu_ps(
-                    o_ptr.add(i * 2),
-                    _mm256_fmadd_ps(_mm256_sub_ps(vb, va), vt, va),
-                );
-            }
-            i += 4;
-        }
-        if let Some(tail) = raw.get_mut(i..) {
-            for (j, frame) in tail.iter_mut().enumerate() {
-                let x = first_step.mul_add((start_frame + (i + j) as u64) as f64, base) - lo as f64;
-                let b = (x.floor().max(0.0) as usize).min(window.len().saturating_sub(2));
-                let a = window.get(b).copied().unwrap_or([0.0; 2]);
-                let b1 = window.get(b + 1).copied().unwrap_or(a);
-                let t = (x - b as f64) as f32;
-                *frame = [
-                    (b1[0] - a[0]).mul_add(t, a[0]),
-                    (b1[1] - a[1]).mul_add(t, a[1]),
-                ];
-            }
-        }
+    match scale {
+        BlockScale::I16 => mix_loop!(|v: i32| f32::from(v as i16) * (1.0 / 32_768.0)),
+        BlockScale::I24 => mix_loop!(|v: i32| (v as f32) * (1.0 / 8_388_608.0)),
+        BlockScale::F32Bits => mix_loop!(|v: i32| f32::from_bits(v as u32)),
+        BlockScale::Scaled(inv) => mix_loop!(|v: i32| (v as f32) * inv),
     }
 }
 
@@ -935,13 +573,12 @@ impl Sample {
         self.read_cached(client, first, out, mix, None)
     }
 
-    /// [`Self::read_mixed`] reusing `decoded`, the last codec block this
-    /// reader decoded: the same samples, less decoding.
     /// Audio thread: fuses pinned-page decode + diagonal stereo gain `(gl, gr)`
     /// directly into `out` (`out[i] += [l * gl, r * gr]`) without an intermediate
-    /// scratch buffer. Handles multi-page pinned PCM seamlessly so output is
-    /// bit-identical across all host block sizes (`1..=1024`). Returns `Some(Read)`
-    /// when handled on the fast path, or `None` to fall back to [`Self::read_cached`].
+    /// scratch buffer. Handles multi-page pinned PCM and single/two-block pinned
+    /// block streams (including cross-512-frame and cross-page boundaries and
+    /// `BlockScale::F32Bits`). Returns `Some(Read)` when handled on the fast
+    /// path, or `None` to fall back to [`Self::read_cached`].
     #[inline]
     pub fn mix_scaled_cached(
         &self,
@@ -960,17 +597,22 @@ impl Sample {
         }
         let size = self.page_frames();
         let mask = size - 1;
-        // Pre-verify every touched page is pinned (and same kind) before mutating `out`.
         let p0 = page_of(first, self.shift);
         let p1 = page_of(first + total - 1, self.shift);
         let first_page = self.pinned.get(p0)?.get()?;
         match first_page {
-            Page::Pcm(_) => {
+            Page::Pcm(first_bytes) => {
                 if !matches!(
                     (self.fmt.encoding, self.fmt.channels),
                     (Encoding::I16 | Encoding::I24 | Encoding::F32, 1 | 2)
                 ) {
                     return None;
+                }
+                let fb = self.fmt.bytes_per_frame();
+                if p0 == p1 {
+                    let offset = (first & mask) as usize;
+                    let src = first_bytes.get(offset * fb..(offset + out.len()) * fb)?;
+                    return mix_pcm_slice(self.fmt, src, out, gl, gr).then(Read::default);
                 }
                 for p in (p0 + 1)..=p1 {
                     if !matches!(
@@ -980,7 +622,6 @@ impl Sample {
                         return None;
                     }
                 }
-                let fb = self.fmt.bytes_per_frame();
                 let mut pos = first;
                 let mut rest = out;
                 while !rest.is_empty() {
@@ -993,90 +634,18 @@ impl Sample {
                         return None;
                     };
                     let src = bytes.get(offset * fb..(offset + take) * fb)?;
-                    match (self.fmt.encoding, self.fmt.channels) {
-                        (Encoding::I16, 2) => {
-                            #[cfg(target_arch = "x86_64")]
-                            if simd_block::mix_pcm_i16_stereo(src, chunk, gl, gr) {
-                                pos += take as u64;
-                                rest = tail;
-                                continue;
-                            }
-                            let (c, _) = src.as_chunks::<4>();
-                            for (dst, &[a, b, c0, d]) in chunk.iter_mut().zip(c) {
-                                let l = f32::from(i16::from_le_bytes([a, b])) * (1.0 / 32_768.0);
-                                let r = f32::from(i16::from_le_bytes([c0, d])) * (1.0 / 32_768.0);
-                                dst[0] += l * gl;
-                                dst[1] += r * gr;
-                            }
-                        }
-                        (Encoding::I16, 1) => {
-                            #[cfg(target_arch = "x86_64")]
-                            if simd_block::mix_pcm_i16_mono(src, chunk, gl, gr) {
-                                pos += take as u64;
-                                rest = tail;
-                                continue;
-                            }
-                            let (c, _) = src.as_chunks::<2>();
-                            for (dst, &b) in chunk.iter_mut().zip(c) {
-                                let v = f32::from(i16::from_le_bytes(b)) * (1.0 / 32_768.0);
-                                dst[0] += v * gl;
-                                dst[1] += v * gr;
-                            }
-                        }
-                        (Encoding::I24, 2) => {
-                            let (c, _) = src.as_chunks::<6>();
-                            for (dst, &[a0, b0, c0, a1, b1, c1]) in chunk.iter_mut().zip(c) {
-                                let l = (i32::from_le_bytes([0, a0, b0, c0]) >> 8) as f32
-                                    * (1.0 / 8_388_608.0);
-                                let r = (i32::from_le_bytes([0, a1, b1, c1]) >> 8) as f32
-                                    * (1.0 / 8_388_608.0);
-                                dst[0] += l * gl;
-                                dst[1] += r * gr;
-                            }
-                        }
-                        (Encoding::I24, 1) => {
-                            let (c, _) = src.as_chunks::<3>();
-                            for (dst, &[a, b, c0]) in chunk.iter_mut().zip(c) {
-                                let v = (i32::from_le_bytes([0, a, b, c0]) >> 8) as f32
-                                    * (1.0 / 8_388_608.0);
-                                dst[0] += v * gl;
-                                dst[1] += v * gr;
-                            }
-                        }
-                        (Encoding::F32, 2) => {
-                            let (c, _) = src.as_chunks::<8>();
-                            for (dst, &[a0, b0, c0, d0, a1, b1, c1, d1]) in chunk.iter_mut().zip(c)
-                            {
-                                let l = f32::from_le_bytes([a0, b0, c0, d0]);
-                                let r = f32::from_le_bytes([a1, b1, c1, d1]);
-                                dst[0] += l * gl;
-                                dst[1] += r * gr;
-                            }
-                        }
-                        (Encoding::F32, 1) => {
-                            let (c, _) = src.as_chunks::<4>();
-                            for (dst, &b) in chunk.iter_mut().zip(c) {
-                                let v = f32::from_le_bytes(b);
-                                dst[0] += v * gl;
-                                dst[1] += v * gr;
-                            }
-                        }
-                        _ => return None,
+                    if !mix_pcm_slice(self.fmt, src, chunk, gl, gr) {
+                        return None;
                     }
                     rest = tail;
                     pos += take as u64;
                 }
                 Some(Read::default())
             }
-            Page::Blocks(bytes) => {
-                if p0 != p1 {
-                    return None;
-                }
+            Page::Blocks(bytes0) => {
                 const BLOCK: usize = BLOCK_FRAMES;
                 const BLOCK_SHIFT: u32 = BLOCK.trailing_zeros();
-                let offset = (first & mask) as usize;
-                let skip = offset & (BLOCK - 1);
-                if skip + out.len() > BLOCK {
+                if out.len() > BLOCK {
                     return None;
                 }
                 let packing = self.packing.as_ref()?;
@@ -1084,58 +653,78 @@ impl Sample {
                 if !(1..=2).contains(&channels) {
                     return None;
                 }
-                let index = (first >> BLOCK_SHIFT) as usize;
-                let (frames, values) = decoded.get_or_decode(self.id.0, index, |out_vals| {
-                    let group = block(bytes, offset >> BLOCK_SHIFT)?;
-                    packing.decoder.decode_block(group, index, out_vals)
+                let offset0 = (first & mask) as usize;
+                let skip0 = offset0 & (BLOCK - 1);
+                let idx0 = (first >> BLOCK_SHIFT) as usize;
+                if skip0 + out.len() <= BLOCK {
+                    let (frames, values) = decoded.get_or_decode(self.id.0, idx0, |out_vals| {
+                        let group = block(bytes0, offset0 >> BLOCK_SHIFT)?;
+                        packing.decoder.decode_block(group, idx0, out_vals)
+                    })?;
+                    if skip0 + out.len() > frames {
+                        return None;
+                    }
+                    let [left, right] = values;
+                    let left = left.get(skip0..skip0 + out.len())?;
+                    let right = right.get(skip0..skip0 + out.len())?;
+                    mix_block_slice(packing.scale, channels, left, right, out, gl, gr);
+                    return Some(Read::default());
+                }
+                // Crosses one 512-frame block boundary (and possibly a page boundary):
+                // decode and validate both blocks into the 2-slot LRU before mutating `out`.
+                let n0 = BLOCK - skip0;
+                let n1 = out.len() - n0;
+                let bytes1: &[u8] = if p1 == p0 {
+                    bytes0
+                } else {
+                    match self.pinned.get(p1)?.get()? {
+                        Page::Blocks(b) => b,
+                        Page::Pcm(_) => return None,
+                    }
+                };
+                let (f0, _) = decoded.get_or_decode(self.id.0, idx0, |out_vals| {
+                    let group = block(bytes0, offset0 >> BLOCK_SHIFT)?;
+                    packing.decoder.decode_block(group, idx0, out_vals)
                 })?;
-                if skip + out.len() > frames {
+                if skip0 + n0 > f0 {
                     return None;
                 }
-                let [left, right] = values;
-                let left = left.get(skip..skip + out.len())?;
-                let right = right.get(skip..skip + out.len())?;
-                let wrap_i16 = matches!(packing.scale, BlockScale::I16);
-                let scale = match packing.scale {
-                    BlockScale::I16 => 1.0 / 32_768.0,
-                    BlockScale::I24 => 1.0 / 8_388_608.0,
-                    BlockScale::Scaled(inv) => inv,
-                    BlockScale::F32Bits => return None,
-                };
-                // Each channel by its own gain. Scale first, then gain: the
-                // same rounding as the decode-then-mix path. `BlockScale::I16`
-                // wraps to the low 16 bits to match `BlockScale::value` and
-                // `emit_block_fast` (e.g. 16-bit mid/side NCW wrapping sums).
-                let to_f32 = |v: i32| {
-                    if wrap_i16 {
-                        f32::from(v as i16) * scale
-                    } else {
-                        (v as f32) * scale
-                    }
-                };
-                if channels == 1 {
-                    for (dst, &v) in out.iter_mut().zip(left) {
-                        let f = to_f32(v);
-                        dst[0] += f * gl;
-                        dst[1] += f * gr;
-                    }
-                } else {
-                    for (dst, (&l, &r)) in out.iter_mut().zip(left.iter().zip(right)) {
-                        dst[0] += to_f32(l) * gl;
-                        dst[1] += to_f32(r) * gr;
-                    }
+                let idx1 = idx0 + 1;
+                let offset1 = ((first + n0 as u64) & mask) as usize;
+                let (f1, _) = decoded.get_or_decode(self.id.0, idx1, |out_vals| {
+                    let group = block(bytes1, offset1 >> BLOCK_SHIFT)?;
+                    packing.decoder.decode_block(group, idx1, out_vals)
+                })?;
+                if n1 > f1 {
+                    return None;
                 }
+                let [l0, r0] = decoded.get_cached(self.id.0, idx0)?;
+                let [l1, r1] = decoded.get_cached(self.id.0, idx1)?;
+                let (chunk0, chunk1) = out.split_at_mut(n0);
+                mix_block_slice(
+                    packing.scale,
+                    channels,
+                    l0.get(skip0..skip0 + n0)?,
+                    r0.get(skip0..skip0 + n0)?,
+                    chunk0,
+                    gl,
+                    gr,
+                );
+                mix_block_slice(
+                    packing.scale,
+                    channels,
+                    l1.get(..n1)?,
+                    r1.get(..n1)?,
+                    chunk1,
+                    gl,
+                    gr,
+                );
                 Some(Read::default())
             }
         }
     }
 
-    /// [`Self::read_mixed`] reusing `decoded`, the last codec block this
-    /// reader decoded: the same samples, less decoding.
-    /// Audio thread: fuses single-page decode + diagonal stereo gain `(gl, gr)`
-    /// directly into `out` (`out[i] += [l * gl, r * gr]`) without an intermediate
-    /// scratch buffer. Returns `Some(Read)` when handled on the fast path, or
-    /// [`Self::read_mixed`] reusing `decoded`, the last codec block this
+    /// [`Self::read_mixed`] reusing `decoded`, the last codec blocks this
     /// reader decoded: the same samples, less decoding.
     #[inline]
     pub fn read_cached(
@@ -1363,6 +952,8 @@ impl Sample {
         }
         let p0 = page_of(first, self.shift);
         let p1 = page_of(end - 1, self.shift);
+        let mut inv_step: Option<f64> = None;
+        let mut pushed_any = false;
         for page in p0..=p1 {
             if self.pinned.get(page).is_some_and(|p| p.get().is_some()) {
                 continue;
@@ -1389,15 +980,20 @@ impl Sample {
             {
                 continue;
             }
-            let inv_step = 1.0 / step.max(1e-3);
-            let page_due_at = page_due_inv(page, self.shift, first..end, due, inv_step, descending);
-            if !client.push(Request {
+            let inv = *inv_step.get_or_insert_with(|| 1.0 / step.max(1e-3));
+            let page_due_at = page_due_inv(page, self.shift, first..end, due, inv, descending);
+            if client.push_no_wake(Request {
                 sample: self.id,
                 page: page as u32,
                 due: page_due_at,
             }) {
+                pushed_any = true;
+            } else {
                 entry.store(ABSENT, Ordering::Relaxed);
             }
+        }
+        if pushed_any {
+            client.wake();
         }
     }
 }
@@ -1706,6 +1302,112 @@ mod tests {
                     assert!((got_mix_m[i][1] - want[1]).abs() < 1e-5);
                 }
             }
+
+            // Stereo & mono PCM I24 mix parity
+            let mut bytes_24s = Vec::with_capacity(len * 6);
+            let mut bytes_24m = Vec::with_capacity(len * 3);
+            for i in 0..len {
+                let lb = left[i].to_le_bytes();
+                let rb = right[i].to_le_bytes();
+                bytes_24s.extend_from_slice(&lb[..3]);
+                bytes_24s.extend_from_slice(&rb[..3]);
+                bytes_24m.extend_from_slice(&lb[..3]);
+            }
+            let mut got_24s = init.clone();
+            if simd_block::mix_pcm_i24_stereo(&bytes_24s, &mut got_24s, gl, gr) {
+                for i in 0..len {
+                    let l = (i32::from_le_bytes([
+                        0,
+                        bytes_24s[i * 6],
+                        bytes_24s[i * 6 + 1],
+                        bytes_24s[i * 6 + 2],
+                    ]) >> 8) as f32
+                        * (1.0 / 8_388_608.0);
+                    let r = (i32::from_le_bytes([
+                        0,
+                        bytes_24s[i * 6 + 3],
+                        bytes_24s[i * 6 + 4],
+                        bytes_24s[i * 6 + 5],
+                    ]) >> 8) as f32
+                        * (1.0 / 8_388_608.0);
+                    let want = [init[i][0] + l * gl, init[i][1] + r * gr];
+                    assert!((got_24s[i][0] - want[0]).abs() < 1e-5);
+                    assert!((got_24s[i][1] - want[1]).abs() < 1e-5);
+                }
+            }
+            let mut got_24m = init.clone();
+            if simd_block::mix_pcm_i24_mono(&bytes_24m, &mut got_24m, gl, gr) {
+                for i in 0..len {
+                    let v = (i32::from_le_bytes([
+                        0,
+                        bytes_24m[i * 3],
+                        bytes_24m[i * 3 + 1],
+                        bytes_24m[i * 3 + 2],
+                    ]) >> 8) as f32
+                        * (1.0 / 8_388_608.0);
+                    let want = [init[i][0] + v * gl, init[i][1] + v * gr];
+                    assert!((got_24m[i][0] - want[0]).abs() < 1e-5);
+                    assert!((got_24m[i][1] - want[1]).abs() < 1e-5);
+                }
+            }
+
+            // Stereo & mono PCM F32 mix parity
+            let mut bytes_32s = Vec::with_capacity(len * 8);
+            let mut bytes_32m = Vec::with_capacity(len * 4);
+            for i in 0..len {
+                let lf = (left[i] as f32) * (1.0 / 8_388_608.0);
+                let rf = (right[i] as f32) * (1.0 / 8_388_608.0);
+                bytes_32s.extend_from_slice(&lf.to_le_bytes());
+                bytes_32s.extend_from_slice(&rf.to_le_bytes());
+                bytes_32m.extend_from_slice(&lf.to_le_bytes());
+            }
+            let mut got_32s = init.clone();
+            if simd_block::mix_pcm_f32_stereo(&bytes_32s, &mut got_32s, gl, gr) {
+                for i in 0..len {
+                    let lf = (left[i] as f32) * (1.0 / 8_388_608.0);
+                    let rf = (right[i] as f32) * (1.0 / 8_388_608.0);
+                    let want = [init[i][0] + lf * gl, init[i][1] + rf * gr];
+                    assert!((got_32s[i][0] - want[0]).abs() < 1e-5);
+                    assert!((got_32s[i][1] - want[1]).abs() < 1e-5);
+                }
+            }
+            let mut got_32m = init.clone();
+            if simd_block::mix_pcm_f32_mono(&bytes_32m, &mut got_32m, gl, gr) {
+                for i in 0..len {
+                    let vf = (left[i] as f32) * (1.0 / 8_388_608.0);
+                    let want = [init[i][0] + vf * gl, init[i][1] + vf * gr];
+                    assert!((got_32m[i][0] - want[0]).abs() < 1e-5);
+                    assert!((got_32m[i][1] - want[1]).abs() < 1e-5);
+                }
+            }
+
+            // Block mix bit-exact parity across AVX2, AVX-512, and scalar
+            for scale in [
+                BlockScale::I16,
+                BlockScale::I24,
+                BlockScale::Scaled(1.0 / 65_536.0),
+                BlockScale::F32Bits,
+            ] {
+                for channels in [1usize, 2] {
+                    let mut want_mix = init.clone();
+                    super::mix_block_scalar(scale, channels, &left, &right, &mut want_mix, gl, gr);
+                    let (m2, m512) = simd_block::test_all_tiers_mix_block(
+                        scale, channels, &left, &right, &init, gl, gr,
+                    );
+                    for i in 0..len {
+                        assert_eq!(
+                            [m2[i][0].to_bits(), m2[i][1].to_bits()],
+                            [want_mix[i][0].to_bits(), want_mix[i][1].to_bits()],
+                            "AVX2 mix_block mismatch scale={scale:?} ch={channels} len={len} i={i}"
+                        );
+                        assert_eq!(
+                            [m512[i][0].to_bits(), m512[i][1].to_bits()],
+                            [want_mix[i][0].to_bits(), want_mix[i][1].to_bits()],
+                            "AVX512 mix_block mismatch scale={scale:?} ch={channels} len={len} i={i}"
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -1860,6 +1562,28 @@ mod tests {
                 .is_some()
         );
         assert_eq!(mix_out, want);
+
+        // Cross-512-frame block boundary `mix_scaled_cached` must also take the fast path
+        // and stay bit-identical to `read_cached` + mix.
+        let mut cross_ref = vec![[0.0f32; 2]; 128];
+        assert_eq!(
+            sample
+                .read_cached(&client, 450, &mut cross_ref, None, Some(&mut decoded))
+                .missing,
+            0
+        );
+        let mut cross_mix = vec![[0.25f32, -0.125f32]; 128];
+        let mut cross_want = cross_mix.clone();
+        for (w, &r) in cross_want.iter_mut().zip(&cross_ref) {
+            w[0] += r[0] * gl;
+            w[1] += r[1] * gr;
+        }
+        assert!(
+            sample
+                .mix_scaled_cached(450, &mut cross_mix, gl, gr, &mut decoded)
+                .is_some()
+        );
+        assert_eq!(cross_mix, cross_want);
 
         // Also exercise `mix.is_some()` on `emit_block_scalar` path.
         let mut mix = [[0.0f32; 2]; MAX_CHANNELS];

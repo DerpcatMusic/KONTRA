@@ -1,7 +1,7 @@
-//! KSP polyphonic variables: one set of cells per note event, shared by
+//! Per-event polyphonic variables: one set of cells per note event, shared by
 //! its note and release callbacks.
 
-/// Note events whose polyphonic cells are kept at once (Kontakt keeps 8192).
+/// Note events whose polyphonic cells are kept at once.
 pub(crate) const POLY_EVENTS: usize = 8_192;
 const BUCKETS: usize = POLY_EVENTS * 2;
 const BUCKET_MASK: usize = BUCKETS - 1;
@@ -19,15 +19,22 @@ fn hash_event(event: u32) -> usize {
     (x as usize) & BUCKET_MASK
 }
 
+/// Co-located slot metadata (8 bytes/slot): keeps event ID, live user count,
+/// and occupancy flag on a single cache line instead of three separate arrays.
+#[derive(Clone, Copy, Default)]
+struct SlotMeta {
+    event: u32,
+    users: u16,
+    occupied: bool,
+}
+
 /// Flat O(1) polyphonic cell table: one contiguous `Box<[i64]>` allocation,
 /// open-addressed power-of-two lookup with backward-shift deletion (zero
 /// tombstones, zero RT rehashing), and an O(1) ring eviction cursor.
 pub(crate) struct PolyTable {
     stride: usize,
     cells: Box<[i64]>,
-    events: Box<[u32]>,
-    users: Box<[u16]>,
-    used: Box<[u64]>,
+    meta: Box<[SlotMeta]>,
     buckets: Box<[u16]>,
     cursor: usize,
 }
@@ -38,9 +45,7 @@ impl PolyTable {
             return Self {
                 stride: 0,
                 cells: Box::default(),
-                events: Box::default(),
-                users: Box::default(),
-                used: Box::default(),
+                meta: Box::default(),
                 buckets: Box::default(),
                 cursor: 0,
             };
@@ -48,9 +53,7 @@ impl PolyTable {
         Self {
             stride,
             cells: vec![0; POLY_EVENTS * stride].into(),
-            events: vec![0; POLY_EVENTS].into(),
-            users: vec![0; POLY_EVENTS].into(),
-            used: vec![0; POLY_EVENTS].into(),
+            meta: vec![SlotMeta::default(); POLY_EVENTS].into(),
             buckets: vec![EMPTY; BUCKETS].into(),
             cursor: 0,
         }
@@ -76,7 +79,7 @@ impl PolyTable {
                 return None;
             }
             let slot = usize::from(entry);
-            if self.events.get(slot).copied() == Some(event) {
+            if self.meta.get(slot).is_some_and(|m| m.event == event) {
                 return Some(slot);
             }
             idx = (idx + 1) & BUCKET_MASK;
@@ -101,36 +104,35 @@ impl PolyTable {
         }
     }
 
-    /// Removes `slot` (keyed by `event`) using backward-shift deletion so the
-    /// open-addressed table never accumulates tombstones or requires rehashing.
+    /// Backward-shift deletion preserves linear-probing invariants with zero tombstones.
     #[inline]
     fn remove(&mut self, event: u32, slot: usize) {
         let Ok(tag) = u16::try_from(slot) else {
             return;
         };
-        let mut idx = hash_event(event);
-        let mut found = None;
+        let mut hole = hash_event(event);
+        let mut found = false;
         for _ in 0..BUCKETS {
-            let entry = self.buckets.get(idx).copied().unwrap_or(EMPTY);
+            let entry = self.buckets.get(hole).copied().unwrap_or(EMPTY);
             if entry == EMPTY {
                 return;
             }
             if entry == tag {
-                found = Some(idx);
+                found = true;
                 break;
             }
-            idx = (idx + 1) & BUCKET_MASK;
+            hole = (hole + 1) & BUCKET_MASK;
         }
-        let Some(mut hole) = found else {
+        if !found {
             return;
-        };
+        }
         let mut next = (hole + 1) & BUCKET_MASK;
         for _ in 0..BUCKETS {
             let entry = self.buckets.get(next).copied().unwrap_or(EMPTY);
             if entry == EMPTY {
                 break;
             }
-            let key = self.events.get(usize::from(entry)).copied().unwrap_or(0);
+            let key = self.meta.get(usize::from(entry)).map_or(0, |m| m.event);
             let home = hash_event(key);
             let dist_next = next.wrapping_sub(home) & BUCKET_MASK;
             let dist_hole = hole.wrapping_sub(home) & BUCKET_MASK;
@@ -149,24 +151,20 @@ impl PolyTable {
 
     /// The polyphonic cells for a callback of `event`: O(1) lookup, else
     /// ring-evicts the next free slot and initializes it from `defaults`.
-    pub(crate) fn take(&mut self, event: u32, starts: &mut u64, defaults: &[i64]) -> usize {
+    pub(crate) fn take(&mut self, event: u32, defaults: &[i64]) -> usize {
         if self.stride == 0 {
             return usize::MAX;
         }
-        *starts += 1;
         if let Some(slot) = self.find(event) {
-            if let Some(u) = self.users.get_mut(slot) {
-                *u = u.saturating_add(1);
-            }
-            if let Some(t) = self.used.get_mut(slot) {
-                *t = *starts;
+            if let Some(m) = self.meta.get_mut(slot) {
+                m.users = m.users.saturating_add(1);
             }
             return slot;
         }
         let mut chosen = None;
         for step in 0..POLY_EVENTS {
             let slot = (self.cursor + step) & (POLY_EVENTS - 1);
-            if self.users.get(slot).copied() == Some(0) {
+            if self.meta.get(slot).is_some_and(|m| m.users == 0) {
                 self.cursor = (slot + 1) & (POLY_EVENTS - 1);
                 chosen = Some(slot);
                 break;
@@ -175,18 +173,14 @@ impl PolyTable {
         let Some(slot) = chosen else {
             return usize::MAX;
         };
-        if self.used.get(slot).copied().unwrap_or(0) != 0 {
-            let old_event = self.events.get(slot).copied().unwrap_or(0);
-            self.remove(old_event, slot);
+        let old = self.meta.get(slot).copied().unwrap_or_default();
+        if old.occupied {
+            self.remove(old.event, slot);
         }
-        if let Some(ev) = self.events.get_mut(slot) {
-            *ev = event;
-        }
-        if let Some(u) = self.users.get_mut(slot) {
-            *u = 1;
-        }
-        if let Some(t) = self.used.get_mut(slot) {
-            *t = *starts;
+        if let Some(m) = self.meta.get_mut(slot) {
+            m.event = event;
+            m.users = 1;
+            m.occupied = true;
         }
         self.insert(event, slot);
         let start = slot * self.stride;
@@ -202,8 +196,8 @@ impl PolyTable {
 
     #[inline]
     pub(crate) fn free(&mut self, slot: usize) {
-        if let Some(u) = self.users.get_mut(slot) {
-            *u = u.saturating_sub(1);
+        if let Some(m) = self.meta.get_mut(slot) {
+            m.users = m.users.saturating_sub(1);
         }
     }
 }

@@ -239,8 +239,8 @@ fn format(f: &[u8], data: (u64, u64)) -> io::Result<Ttpw> {
 }
 
 impl Ttpw {
-    /// Stream bit offset of frame `f` (in `0..frames`), and its width.
-    fn locate(&self, f: u32) -> Option<(u64, u8)> {
+    /// Segment index, stream bit offset of frame `f` (in `0..frames`), and its width.
+    fn locate(&self, f: u32) -> Option<(usize, u64, u8)> {
         let k = self.segs.partition_point(|s| s.end <= f);
         let seg = self.segs.get(k)?;
         let start = k
@@ -248,6 +248,7 @@ impl Ttpw {
             .and_then(|p| self.segs.get(p))
             .map_or(0, |s| s.end);
         Some((
+            k,
             seg.bit + u64::from(f - start) * u64::from(seg.bits),
             seg.bits,
         ))
@@ -266,8 +267,8 @@ impl Ttpw {
     /// Words of `data` (as `u32` indices, end exclusive) that decoding frames
     /// `first..end` reads, one word of slack included for values that straddle.
     pub(crate) fn words_of(&self, first: u32, end: u32) -> Option<(u64, u64)> {
-        let (from, _) = self.locate(self.start(first))?;
-        let (last, bits) = self.locate(end.checked_sub(1)?)?;
+        let (_, from, _) = self.locate(self.start(first))?;
+        let (_, last, bits) = self.locate(end.checked_sub(1)?)?;
         let ch = u64::from(self.channels);
         let to = (last + u64::from(bits)).div_ceil(32) + 1;
         Some((from / 32 * ch, to * ch))
@@ -277,7 +278,7 @@ impl Ttpw {
     /// `start..end`, slack aside.
     fn covers(&self, words: &[u8], word0: u64, start: u32, end: u32) -> bool {
         let ch = u64::from(self.channels);
-        let (Some((from, _)), Some((last, bits))) = (
+        let (Some((_, from, _)), Some((_, last, bits))) = (
             self.locate(start),
             end.checked_sub(1).and_then(|e| self.locate(e)),
         ) else {
@@ -320,10 +321,9 @@ impl Ttpw {
         }
         let mut f = first;
         while f < end {
-            let Some((mut bit, bits)) = self.locate(f) else {
+            let Some((k, mut bit, bits)) = self.locate(f) else {
                 return;
             };
-            let k = self.segs.partition_point(|s| s.end <= f);
             let run_end = self.segs.get(k).map_or(end, |s| s.end.min(end));
             let b = u32::from(bits);
             if b == 0 {
