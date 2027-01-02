@@ -418,6 +418,15 @@ pub(crate) fn flex_stage_addr(param: &str, envelope: u8) -> Option<ir::ParamAddr
     None
 }
 
+/// How a Flex stage route reads its intensity. A level route scales the stage,
+/// so a release that ends at zero still does; a slope route adds.
+pub(crate) fn flex_law(addr: ir::ParamAddr) -> ir::RouteLaw {
+    match addr {
+        ir::ParamAddr::FlexStageLevel { .. } => ir::RouteLaw::Gain(ir::Curve::Depth { power: 1 }),
+        _ => ir::RouteLaw::Linear,
+    }
+}
+
 /// Parses `dbd_decay1`, `dbd_decay2`, `dbd_break` into a DBD [`ir::EnvStage`].
 pub(crate) fn dbd_stage(param: &str) -> Option<ir::EnvStage> {
     Some(match param {
@@ -499,7 +508,7 @@ pub fn target_route(
     }
     let idx = slot.unwrap_or(0);
     if let Some(addr) = flex_stage_addr(param, idx) {
-        return Some(ir::ModRoute::new(source, addr, intensity));
+        return Some(ir::ModRoute::new(source, addr, intensity).law(flex_law(addr)));
     }
     if let Some(stage) = dbd_stage(param) {
         return Some(ir::ModRoute::new(

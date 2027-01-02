@@ -518,10 +518,11 @@ pub(crate) fn modulator_route(
             if crate::modulation::flex_stage_addr(param, env).is_some() =>
         {
             let addr = crate::modulation::flex_stage_addr(param, env)?;
-            let law = if matches!(addr, ir::ParamAddr::FlexStageTime { .. }) {
-                ir::RouteLaw::Time(laws::time_scale(source, false))
-            } else {
-                ir::RouteLaw::Linear
+            let law = match addr {
+                ir::ParamAddr::FlexStageTime { .. } => {
+                    ir::RouteLaw::Time(laws::time_scale(source, false))
+                }
+                _ => crate::modulation::flex_law(addr),
             };
             Some(
                 ir::ModRoute::new(source, addr, t.signed_intensity())

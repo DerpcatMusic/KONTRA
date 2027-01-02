@@ -10,8 +10,8 @@
 use std::sync::Arc;
 
 use kontra_engine::{
-    Bus, Callbacks, Controls, Engine, EnginePar, EnginePars, Event, Group, HostNote, Plan, Region,
-    SampleTime, ScriptPlan, Timed, Zone, compute_mod_mask, ir,
+    Bus, Callbacks, Controls, Engine, EnginePar, EnginePars, Event, Group, HostNote, HostPattern,
+    Plan, Region, SampleTime, ScriptPlan, Timed, Zone, compute_mod_mask, ir,
 };
 use kontra_format_kontakt::{engine_pars, target_route};
 use kontra_kontakt_effects::delays;
@@ -128,6 +128,19 @@ fn note_on(at: u64, key: u8, velocity: f64) -> Timed<Event> {
             velocity,
             tune: 0.0,
         },
+    }
+}
+
+fn note_off(at: u64, key: u8) -> Timed<Event> {
+    Timed {
+        at: SampleTime(at),
+        body: Event::NoteOff(HostPattern {
+            port: 0,
+            channel: 0,
+            key: i32::from(key),
+            id: i32::from(key),
+            clap: false,
+        }),
     }
 }
 
@@ -745,6 +758,50 @@ fn w4_flex_env_24_stage_modulation_targets_produce_real_audio_deltas() {
             "{param} must audibly modulate Flex/FM7 envelope output"
         );
     }
+}
+
+/// A controller at full on the release stage's level must not hold the note:
+/// zero scaled by one is still zero.
+#[test]
+fn a_flex_release_level_route_still_ends_in_silence() {
+    let mut store = Store::new(StoreConfig::DEFAULT).expect("store");
+    let zone = dc_zone(&mut store, "flex_release_dc", 0, 48_000, 0.8);
+    let point = |level| ir::Breakpoint {
+        ms: 20.0,
+        level,
+        curve: 0.0,
+    };
+    let mut plan = Plan::new(vec![zone], 8);
+    plan.groups[0].envelope.release = 48_000;
+    plan.groups[0].envelopes = vec![ir::Breakpoints {
+        start: 0.0,
+        points: vec![point(1.0), point(1.0), point(0.0)],
+        sustain: Some(1),
+        loop_from: None,
+        stages: false,
+    }];
+    plan.groups[0].mods = vec![
+        ir_mod(
+            target_route(ir::Source::Controller(1), "fm7_level3", Some(0), 1.0)
+                .expect("flex route"),
+        ),
+        ir_mod(
+            ir::ModRoute::new(ir::Source::Envelope(0), ir::ParamAddr::Volume, 1.0)
+                .law(ir::RouteLaw::Gain(ir::Curve::Depth { power: 1 })),
+        ),
+    ];
+    plan.groups[0].mod_mask = compute_mod_mask(&plan.groups[0].mods);
+    let mut eng = Engine::new(Arc::new(plan), store.client(), RATE);
+    let mut held = vec![[0.0f32; 2]; 4_800];
+    eng.process(&mut held, &[cc(0, 1, 127), note_on(0, 60, 1.0)]);
+    let mut released = vec![[0.0f32; 2]; 4_800];
+    eng.process(&mut released, &[note_off(4_800, 60)]);
+    assert!(rms(&held[2_400..]) > 0.1, "the held note plays");
+    assert!(
+        rms(&released[3_600..]) < 1e-3,
+        "the released note still sounds: {}",
+        rms(&released[3_600..])
+    );
 }
 
 #[test]
