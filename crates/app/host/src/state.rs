@@ -198,6 +198,22 @@ pub struct SavedPart {
     /// scripts switched one on ([`kontra_engine::ir::Group::cycling`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_cycles: Option<Vec<bool>>,
+    /// Engine parameters the part's scripts set after `on init`, such as an
+    /// effect a button switched on, kept as [`Self::groups_purged`] is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub engine_pars: Vec<SavedEnginePar>,
+}
+
+/// One engine parameter as a script left it. It goes by name: a script's
+/// parameter ids are numbered anew each time it compiles.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedEnginePar {
+    /// The script's place among the part's scripts.
+    pub script: u8,
+    pub name: String,
+    /// Group, slot and generic.
+    pub at: [i32; 3],
+    pub value: i32,
 }
 
 impl SavedPart {
@@ -229,6 +245,7 @@ impl SavedPart {
             groups_purged: None,
             group_levels: None,
             group_cycles: None,
+            engine_pars: Vec::new(),
         }
     }
 }
@@ -597,6 +614,7 @@ impl Rack {
             groups_purged: self.saved_purges(part),
             group_levels: self.saved_levels(part),
             group_cycles: self.saved_cycles(part),
+            engine_pars: self.saved_engine_pars(part),
         })
     }
 

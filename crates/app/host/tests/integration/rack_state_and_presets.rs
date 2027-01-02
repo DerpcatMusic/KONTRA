@@ -1281,6 +1281,134 @@ mod rack {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Buttons switch an effect, and nothing in the script does it again at
+    /// load (Noire's Reverb and Delay). The project keeps it, by name, and it
+    /// sounds when the project reopens; what a note set is not kept, and a
+    /// snapshot, whether it starts the scripts again or not, forgets it.
+    #[test]
+    fn an_effect_a_button_switched_saves_reopens_and_ends_with_a_snapshot() {
+        use kontra_engine::ir;
+        let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("effect-switch");
+        let _ = std::fs::remove_dir_all(&dir);
+        sfz_library(&dir, "");
+        let gain = |level: f32| {
+            Some(ir::Effect {
+                kind: ir::EffectKind::Gain(level),
+                bypass: true,
+                output: 1.0,
+                dry: 0.0,
+            })
+        };
+        let play = |rack: &mut Rack, audio: &mut RackAudio| {
+            for _ in 0..8 {
+                rack.tick();
+                audio.process(BLOCK, &[]);
+            }
+            audio.process(BLOCK, &[(0, note(0))]);
+            let mut peak = 0.0f32;
+            for _ in 0..8 {
+                audio.process(BLOCK, &[]);
+                for f in audio.output(0, BLOCK) {
+                    peak = peak.max(f[0].abs());
+                }
+            }
+            let off = Event::NoteOff(kontra_engine::HostPattern {
+                port: 0,
+                channel: 0,
+                key: 60,
+                id: -1,
+                clap: true,
+            });
+            audio.process(BLOCK, &[(0, off)]);
+            while audio.output(0, BLOCK).iter().any(|f| f[0].abs() > 1e-4) {
+                audio.process(BLOCK, &[]);
+            }
+            for _ in 0..4 {
+                rack.tick();
+                audio.process(BLOCK, &[]);
+            }
+            rack.tick();
+            peak
+        };
+        for kind in [0, 1] {
+            let mut instrument = kontra_host::instrument::read(&dir.join("x.sfz")).unwrap();
+            instrument.inserts = vec![gain(0.25), gain(1.0)];
+            instrument.scripts = vec![ir::Script {
+                name: "s".into(),
+                slot: 0,
+                dialect: ir::Dialect::Ksp,
+                source: format!(
+                    "on init
+            set_snapshot_type({kind})
+            declare ui_switch $on
+            make_persistent($on)
+        end on
+        on ui_control ($on)
+            wait(1)
+            set_engine_par($ENGINE_PAR_EFFECT_BYPASS, 1 - $on, -1, 0, 1)
+        end on
+        on note
+            set_engine_par($ENGINE_PAR_EFFECT_BYPASS, 0, -1, 1, 1)
+        end on"
+                ),
+                saved: Vec::new(),
+                data: Vec::new(),
+                links: Vec::new(),
+                container: None,
+                player: false,
+                midi_channel: None,
+            }];
+            let file = dir.join(format!("x{kind}.kontra"));
+            let spec = kontra_format_native::from_ir(&instrument, Some(&dir)).unwrap();
+            std::fs::write(&file, kontra_format_native::to_binary(&spec).unwrap()).unwrap();
+
+            let (mut first, mut audio) = rack();
+            first.load(0, &file).unwrap();
+            let off = play(&mut first, &mut audio);
+            assert!(off > 0.0);
+            assert_eq!(
+                first.save().parts[0].engine_pars,
+                [],
+                "a note's own setting"
+            );
+            first.control(0, 0, None, 1.0, Default::default());
+            let on = play(&mut first, &mut audio);
+            assert!(on < off * 0.6, "the insert is on: {off} {on}");
+            let saved = kontra_host::state::Saved::parse(&first.save().write()).unwrap();
+            let kept: Vec<_> = (saved.parts[0].engine_pars.iter())
+                .map(|p| (p.name.as_str(), p.at, p.value))
+                .collect();
+            assert_eq!(kept, [("$ENGINE_PAR_EFFECT_BYPASS", [-1, 0, 1], 0)]);
+
+            let (mut again, mut audio) = rack();
+            assert!(again.restore(&saved).is_empty());
+            let reopened = play(&mut again, &mut audio);
+            assert!((reopened - on).abs() < on * 0.05, "{on} {reopened}");
+            assert_eq!(
+                again.save().parts[0].engine_pars,
+                saved.parts[0].engine_pars
+            );
+
+            let preset = kontra_host::instrument::Preset {
+                name: "b".into(),
+                base: file.clone(),
+                saved: vec![vec!["$on 0".into()]],
+                effects: false,
+            };
+            assert!(again.recall(0, &preset, None), "type {kind}");
+            play(&mut again, &mut audio);
+            assert_eq!(again.save().parts[0].engine_pars, [], "type {kind}");
+            again.control(0, 0, None, 1.0, Default::default());
+            play(&mut again, &mut audio);
+            assert_eq!(
+                again.save().parts[0].engine_pars,
+                saved.parts[0].engine_pars,
+                "type {kind}: the snapshot's own changes are kept"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A button whose script keeps no value of its own switches a round robin:
     /// off, the group plays on every step; on, in its turn; and it reopens so.
     #[test]

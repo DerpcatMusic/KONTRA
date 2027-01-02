@@ -52,6 +52,7 @@ pub(crate) fn rack() -> String {
             groups_purged: None,
             group_levels: None,
             group_cycles: None,
+            engine_pars: Vec::new(),
         })
         .collect();
     Saved::new(parts).write()

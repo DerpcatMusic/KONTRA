@@ -740,10 +740,18 @@ impl Engine {
         {
             return false;
         }
-        let Some(par) = self.engine_par(par) else {
+        let id = par;
+        let Some(par) = self.engine_par(id) else {
             return false;
         };
-        self.apply_resolved_engine_par(None, par, value, group, slot, generic)
+        let set = self.apply_resolved_engine_par(None, par, value, group, slot, generic);
+        // A load or recall sets these again by itself, and a group's own
+        // level is saved apart ([`Self::group_levels`]).
+        if set && !self.building && (group < 0 || level_par(par).is_none()) {
+            let at = [group, slot, generic];
+            self.written.record(&self.running, id, value, at);
+        }
+        set
     }
 
     fn reattach_group_source_mode(&mut self, gi: usize, speed_unit: Option<u8>) {

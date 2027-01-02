@@ -40,6 +40,7 @@ fn part(path: PathBuf) -> SavedPart {
         groups_purged: None,
         group_levels: None,
         group_cycles: None,
+        engine_pars: Vec::new(),
     }
 }
 

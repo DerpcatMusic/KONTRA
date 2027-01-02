@@ -153,6 +153,11 @@ pub struct Capture {
     levels: Box<[Level]>,
     /// Whether a script switched each group's round robin on.
     cycles: Box<[bool]>,
+    /// The engine parameters the scripts' controls set, as far as there was
+    /// room, and how many there were. The room is made on demand
+    /// ([`Self::make_room`]).
+    pars: Vec<kontra_engine::WrittenPar>,
+    pars_set: usize,
     at: Cursor,
 }
 
@@ -295,6 +300,8 @@ impl Capture {
             groups: 0,
             levels: Box::default(),
             cycles: Box::default(),
+            pars: Vec::new(),
+            pars_set: 0,
             at: Cursor::Start,
         })
     }
@@ -399,6 +406,11 @@ impl Capture {
         for (cycling, now) in self.cycles.iter_mut().zip(engine.group_cycles()) {
             *cycling = now == Some(true);
         }
+        self.pars.clear();
+        let set = engine.written_pars();
+        self.pars_set = set.len();
+        self.pars
+            .extend_from_slice(set.get(..self.pars.capacity()).unwrap_or(set));
         for (slot, (seen, fresh)) in (0u8..).zip(self.seen.iter_mut().zip(self.fresh.iter_mut())) {
             let now = engine.vm(slot).map(kontra_engine::Vm::runs);
             *fresh = now.is_none() || *seen != now;
@@ -473,6 +485,28 @@ impl Capture {
         (self.at == Cursor::Done && self.cycles.contains(&true)).then(|| self.cycles.to_vec())
     }
 
+    /// The engine parameters the scripts' controls had set when it was read,
+    /// first set first;
+    /// `None` before a read.
+    #[must_use]
+    pub fn written_pars(&self) -> Option<Vec<kontra_engine::WrittenPar>> {
+        (self.at == Cursor::Done).then(|| {
+            let mut pars = self.pars.clone();
+            pars.sort_unstable_by_key(|p| p.order);
+            pars
+        })
+    }
+
+    /// Makes the room the last read lacked for the scripts' engine parameters,
+    /// off the audio thread; whether it lacked any, so it must be read again.
+    pub(crate) fn make_room(&mut self) -> bool {
+        let short = self.pars_set > self.pars.capacity();
+        if short {
+            self.pars = Vec::with_capacity(self.pars_set.next_power_of_two());
+        }
+        short
+    }
+
     pub(crate) fn is_at_start(&self) -> bool {
         self.at == Cursor::Start
     }
@@ -532,11 +566,12 @@ pub(crate) fn landed(
     spare: &mut Option<Box<Capture>>,
 ) {
     // A group that loaded or purged after its script ran changes the capture
-    // with no script running since.
-    let purges_moved = latest
+    // with no script running since, and so does a recall that forgets the
+    // engine parameters.
+    let moved = latest
         .as_deref()
-        .is_none_or(|l| (l.groups, l.purged) != (c.groups, c.purged));
-    if c.at == Cursor::Done && (c.fresh.contains(&true) || purges_moved) {
+        .is_none_or(|l| (l.groups, l.purged, &l.pars) != (c.groups, c.purged, &c.pars));
+    if c.at == Cursor::Done && (c.fresh.contains(&true) || moved) {
         c.keep(latest.as_deref_mut());
         *spare = latest.replace(c);
     } else {

@@ -85,6 +85,36 @@ impl Engine {
         for vm in self.vms.iter_mut().flatten() {
             vm.reset_state();
         }
+        // They were the old values' settings.
+        self.written.clear();
+    }
+
+    /// The engine parameters the scripts' controls set, in no order; none
+    /// before [`Self::keep_written_pars`].
+    #[must_use]
+    pub fn written_pars(&self) -> &[crate::WrittenPar] {
+        self.written.list()
+    }
+
+    /// Keeps the engine parameters the scripts' controls set from here on, for
+    /// a project to save. It begins with the `saved` ones, set again in the
+    /// order given now that the scripts have initialised. Not real-time.
+    pub fn keep_written_pars(&mut self, saved: impl IntoIterator<Item = crate::WrittenPar>) {
+        self.written.start();
+        let running = std::mem::replace(&mut self.running, Running::IDLE);
+        for p in saved {
+            self.running.slot = p.script;
+            let [group, slot, generic] = p.at;
+            if self.set_engine_par(p.par, p.value, group, slot, generic) {
+                self.written.keep(p);
+            }
+        }
+        self.running = running;
+        if !self.written.list().is_empty() {
+            self.rebuild_racks();
+            self.build_chains();
+            self.follow_knobs(true);
+        }
     }
 
     /// `read_persistent_var`: the saved values of the running slot in

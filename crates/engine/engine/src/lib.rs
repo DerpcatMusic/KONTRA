@@ -52,7 +52,7 @@ mod zone_edits;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use kontra_ledger::{group_masks, ledger, queue};
+use kontra_ledger::{group_masks, ledger, queue, written};
 
 use kontra_plan as plan;
 
@@ -106,6 +106,7 @@ pub use script::{
 #[cfg(feature = "trace")]
 pub use trace::{RouteUnit, RouteValue, TraceEvent, VoiceEvent};
 pub use transport::Play;
+pub use written::WrittenPar;
 pub use zone_commands::detect_sample;
 pub use zone_edits::{
     Edit, Purge, Unpurge, ZoneEdit, evict_group_from_plan, group_has_evicted_zones,
@@ -248,6 +249,8 @@ pub struct Engine {
     bus_outputs: Box<[Option<u8>]>,
     /// Bumped on every [`Self::recall`] so stale in-flight effect/response loads are rejected.
     recall_epoch: u64,
+    /// Parameters the scripts' controls set ([`Self::keep_written_pars`]).
+    written: written::Written,
     /// `set_zone_par` calls waiting for the host (zone_edits.rs).
     zone_edits: Vec<ZoneEdit>,
     /// `purge_group(g, 1)` of dormant groups waiting for the host (zone_edits.rs).
@@ -986,6 +989,7 @@ impl Engine {
             staged_fx: Vec::with_capacity(fx_types::REQUESTS),
             bus_outputs: vec![None; buses.len()].into_boxed_slice(),
             recall_epoch: 0,
+            written: written::Written::default(),
             zone_edits: Vec::with_capacity(zone_edits::ZONE_EDITS),
             unpurges: Vec::with_capacity(group_evicted.len().max(256)),
             unpurge_queued: vec![false; group_evicted.len()].into_boxed_slice(),
