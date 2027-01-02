@@ -494,6 +494,7 @@ fn an_unpictured_script_control_draws_its_stock_field() {
 fn a_pictured_value_edit_keeps_its_value_beside_its_title() {
     let (mut tree, ..) = tree();
     tree.stock_skin = model::StockSkin::Kontakt;
+    (tree.pages[0].size.width, tree.pages[0].size.height) = (75., 18.);
     let image = tree.widgets[0].images[0];
     let mut edit = Widget::new(
         "$limit",
@@ -511,11 +512,12 @@ fn a_pictured_value_edit_keeps_its_value_beside_its_title() {
         },
     );
     edit.value = Some(model::Value::Integer(12));
+    // One editor for all, so what it remembers of a widget is tested too.
+    let mut ui = crate::ui();
+    let mut pictures = Pictures::new(Box::new(|_| None));
     // The words drawn, and where each starts and ends.
     let mut words = |edit: &Widget| {
         tree.widgets = vec![edit.clone()];
-        let mut ui = crate::ui();
-        let mut pictures = Pictures::new(Box::new(|_| None));
         let (el, _) = page(&mut ui, 0, &tree, PageRef(0), &mut pictures, (1., &[]));
         let frame = ui
             .frame(
@@ -559,6 +561,13 @@ fn a_pictured_value_edit_keeps_its_value_beside_its_title() {
             assert!(*left < 4., "the title starts at the left: {drawn:?}");
             assert!(*start > 40. && *end <= ends, "{drawn:?}");
         }
+    }
+    // The same words, split elsewhere, are drawn anew.
+    for (title, value) in [("Low", "pass 4"), ("Low pass", "4")] {
+        (edit.text, edit.value_text) = (title.into(), Some(value.into()));
+        let drawn = words(&edit);
+        let drawn: Vec<_> = drawn.iter().map(|w| w.0.as_str()).collect();
+        assert_eq!(drawn, [title, value]);
     }
 }
 

@@ -2114,6 +2114,7 @@ fn render_widget_impl(
     } else {
         words
     };
+    let title_value = (!words.is_empty()).then(|| plan::field(tree, wd)).flatten();
     let browser = match &wd.kind {
         Kind::FileSelector {
             base_path,
@@ -2252,7 +2253,7 @@ fn render_widget_impl(
             pic_inset.map(f32::to_bits),
         ),
         (
-            &words,
+            (&words, &title_value),
             &look,
             (stock || handle.is_some()).then_some(t.to_bits()),
             match &wd.value {
@@ -2467,11 +2468,9 @@ fn render_widget_impl(
                 snap_device(y, dpr) as f32,
             ));
         }
-        let text_layer = if !words.is_empty()
-            && let Some((title, value)) = plan::field(tree, wd)
-        {
+        let text_layer = if let Some((title, value)) = &title_value {
             Some(field_el(
-                (&title, &value),
+                (title, value),
                 style,
                 wd,
                 (w, h),
