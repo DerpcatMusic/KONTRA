@@ -8833,6 +8833,122 @@ mod lane_d_tests {
         );
     }
 
+    /// A sine with a script of two dials, and the first one moved.
+    #[cfg(feature = "compat")]
+    fn rack_with_a_dial_moved(tag: &str) -> (Rack, RackAudio) {
+        let (mut rack, mut audio) = build_rack_with_sine(tag);
+        compile_slot(&mut rack, 0, "KSP", DIALS);
+        pump(&mut rack, &mut audio, 8);
+        rack.control(0, 0, None, 30.0, Default::default());
+        pump(&mut rack, &mut audio, 8);
+        assert_eq!(rack.saved_controllers(0), [(100, 30)]);
+        (rack, audio)
+    }
+
+    #[cfg(feature = "compat")]
+    const DIALS: &str = "on init
+        declare ui_knob $dial (0, 127, 1)
+        make_persistent($dial)
+        declare ui_knob $other (0, 127, 1)
+        make_persistent($other)
+        end on
+        on ui_control ($dial)
+        set_controller(100, $dial)
+        end on
+        on ui_control ($other)
+        set_controller(101, $other)
+        end on";
+
+    #[cfg(feature = "compat")]
+    #[test]
+    fn a_script_edit_and_its_undo_keep_the_controllers_the_dials_sent() {
+        let (mut rack, mut audio) = rack_with_a_dial_moved("script_edit_controllers");
+        let held = |rack: &mut Rack, audio: &mut RackAudio, want: &[(u8, u8)], what: &str| {
+            assert_eq!(rack.saved_controllers(0), want, "{what}");
+            // Read from the new engine too.
+            pump(rack, audio, 8);
+            assert!(rack.part(0).unwrap().script.latest.is_some());
+            assert_eq!(rack.saved_controllers(0), want, "{what}, read again");
+        };
+        let more = DIALS.replace("end on\n        on ui_control ($dial)", "declare ui_knob $new (0, 9, 1)\n        make_persistent($new)\n        end on\n        on ui_control ($dial)");
+        assert_ne!(more, DIALS);
+        compile_slot(&mut rack, 0, "KSP", &more);
+        held(&mut rack, &mut audio, &[(100, 30)], "edited");
+        rack.control(0, 1, None, 40.0, Default::default());
+        pump(&mut rack, &mut audio, 8);
+        rack.undo_edit(0).unwrap();
+        held(&mut rack, &mut audio, &[(100, 30), (101, 40)], "undone");
+    }
+
+    /// The old engine is read once more while the part fades for a recall;
+    /// what it held is not the recalled part's.
+    #[cfg(feature = "compat")]
+    #[test]
+    fn what_is_read_while_a_recall_fades_is_not_saved_after_it() {
+        let (mut rack, mut audio) = rack_with_a_dial_moved("recall_fade_controllers");
+        rack.play(note_on(60));
+        pump(&mut rack, &mut audio, 8);
+        // As `Rack::recall` has the audio side lend the engine.
+        let p = rack.parts[0].as_mut().unwrap();
+        let generation = p.script.generation;
+        p.script.loaded = vec![vec!["$dial 5".into()]];
+        p.script.latest = None;
+        rack.control(0, 0, None, 50.0, Default::default());
+        rack.send(Command::Recall(Box::new(crate::rack::command::Recalling {
+            part: 0,
+            generation,
+            saved: Box::default(),
+            engine: None,
+        })));
+        let mut landed = false;
+        for _ in 0..64 {
+            rack.tick();
+            let script = &rack.part(0).unwrap().script;
+            if script.generation != generation {
+                break;
+            }
+            landed |= script.latest.is_some();
+            audio.process(BLOCK, &[]);
+        }
+        assert!(landed, "nothing was read during the fade");
+        assert_ne!(rack.part(0).unwrap().script.generation, generation);
+        assert_eq!(rack.saved_controllers(0), []);
+        assert_eq!(rack.saved_scripts(0), [["$dial 5"]]);
+    }
+
+    /// A controller a dial's callback sends later is the dial's as one it
+    /// sends at once; a note's is not.
+    #[test]
+    fn a_controller_a_dial_sends_later_is_saved() {
+        let (mut rack, mut audio) = build_rack_with_sine("late_controllers");
+        compile_slot(
+            &mut rack,
+            0,
+            "Luau",
+            r#"
+            local function send(cc, v, ms)
+                postEvent({type = Event.ControlChange, controller = cc, value = v}, ms)
+            end
+            local dial = Knob("Dial", 0, 0, 127, true)
+            dial.changed = function(self)
+                send(100, self.value, 20)
+                send(101, self.value, 0)
+                send(64, self.value, 20)
+            end
+            function onNote(e) send(102, 9, 20) send(101, 9, 20) postEvent(e) end
+        "#,
+        );
+        pump(&mut rack, &mut audio, 8);
+        for value in [80, 70] {
+            rack.control(0, 0, None, f64::from(value), Default::default());
+            pump(&mut rack, &mut audio, 32);
+            assert_eq!(rack.saved_controllers(0), [(100, value), (101, value)]);
+        }
+        rack.play(note_on(60));
+        pump(&mut rack, &mut audio, 32);
+        assert_eq!(rack.saved_controllers(0), [(100, 70)]);
+    }
+
     #[test]
     fn script_same_layout_lua_swap_refreshes_initialized_state() {
         let (mut rack, mut audio) =

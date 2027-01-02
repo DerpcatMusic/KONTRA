@@ -33,10 +33,15 @@ impl Sent {
         cc < 120 && !matches!(cc, 64 | 66 | 67 | 69)
     }
 
+    /// Whether `running` is a control's callback.
+    #[must_use]
+    pub fn by_control(running: &Running) -> bool {
+        matches!(running.kind(), Some(Kind::UiControl | Kind::UiControls))
+    }
+
     /// The callback `running` set `cc` to `value` on every channel.
     pub fn record(&mut self, running: &Running, cc: u8, value: u8) {
-        let control = matches!(running.kind(), Some(Kind::UiControl | Kind::UiControls));
-        if control {
+        if Self::by_control(running) {
             self.keep(cc, value);
         } else if self.values.get(usize::from(cc)) != Some(&value) {
             self.put(cc, NONE);

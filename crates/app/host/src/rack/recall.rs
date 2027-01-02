@@ -409,7 +409,9 @@ impl Rack {
         info.sounds.revision = revision;
         info.editor_state.clear_for_recall();
         info.script.level_overrides.clear();
+        // The old values may have been read once more while the part faded.
         info.script.controllers.clear();
+        info.script.latest = None;
         let mixer_rev = info.mixer.revision + 1;
         // The recalled plan holds what the part loaded with: the player's
         // mixer edits since go over it again.

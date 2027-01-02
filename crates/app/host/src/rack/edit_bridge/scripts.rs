@@ -36,6 +36,8 @@ impl ScriptBindings {
         if reinstall {
             // Reject queued replies even during the drain at reinstall entry.
             p.script.generation = p.script.generation.wrapping_add(1);
+            // Controllers go by number: the new layout keeps them.
+            p.script.controllers = p.script.controllers();
             p.script.latest = None;
             p.editor_state.rebuild_script_view = true;
         }

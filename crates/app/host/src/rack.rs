@@ -720,6 +720,14 @@ impl ScriptState {
         }
     }
 
+    /// The controllers the scripts' controls set, as last read, or those the
+    /// part was restored with.
+    fn controllers(&self) -> Vec<(u8, u8)> {
+        (self.latest.as_deref())
+            .and_then(crate::persist::Capture::controllers)
+            .unwrap_or_else(|| self.controllers.clone())
+    }
+
     /// Reapply part-local controls after a replacement engine has run its init scripts.
     fn restore_controls(&self, engine: &mut Engine) {
         if let Some(table) = self.tuning.as_deref() {
@@ -2569,13 +2577,8 @@ impl Rack {
     /// last [`Rack::tick`].
     #[must_use]
     pub fn saved_controllers(&self, part: usize) -> Vec<(u8, u8)> {
-        let Some(p) = self.part(part) else {
-            return Vec::new();
-        };
-        let latest = p.script.latest.as_deref();
-        latest
-            .and_then(crate::persist::Capture::controllers)
-            .unwrap_or_else(|| p.script.controllers.clone())
+        self.part(part)
+            .map_or_else(Vec::new, |p| p.script.controllers())
     }
 
     /// Saved script values for `part` as of the last [`Rack::tick`].

@@ -1462,8 +1462,16 @@ impl Engine {
             }
             Work::ParentUp(note) => return self.parent_up(note),
             Work::PgsChanged => return self.run_pgs_changed(),
-            Work::Controller { controller, value } => {
-                return self.set_controller(i32::from(controller), i32::from(value));
+            Work::Controller {
+                controller,
+                value,
+                dial,
+            } => {
+                self.set_controller(i32::from(controller), i32::from(value));
+                if dial {
+                    self.sent.keep(controller, value.clamp(0, 127) as u8);
+                }
+                return;
             }
             Work::PolyAt {
                 channel,
