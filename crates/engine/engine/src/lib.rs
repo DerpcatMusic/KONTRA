@@ -52,7 +52,7 @@ mod zone_edits;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use kontra_ledger::{group_masks, ledger, queue};
+use kontra_ledger::{group_masks, ledger, queue, sent};
 
 use kontra_plan as plan;
 
@@ -103,6 +103,7 @@ pub use script::{
     Callbacks, CcLink, Controls, KnobModPlan, LookPars, MultiBridge, ParLaw, ParRead, ParWrite,
     ScriptPlan,
 };
+pub use sent::Sent;
 #[cfg(feature = "trace")]
 pub use trace::{RouteUnit, RouteValue, TraceEvent, VoiceEvent};
 pub use transport::Play;
@@ -248,6 +249,8 @@ pub struct Engine {
     bus_outputs: Box<[Option<u8>]>,
     /// Bumped on every [`Self::recall`] so stale in-flight effect/response loads are rejected.
     recall_epoch: u64,
+    /// Controllers the scripts' controls set ([`Self::sent_controllers`]).
+    sent: Sent,
     /// `set_zone_par` calls waiting for the host (zone_edits.rs).
     zone_edits: Vec<ZoneEdit>,
     /// `purge_group(g, 1)` of dormant groups waiting for the host (zone_edits.rs).
@@ -986,6 +989,7 @@ impl Engine {
             staged_fx: Vec::with_capacity(fx_types::REQUESTS),
             bus_outputs: vec![None; buses.len()].into_boxed_slice(),
             recall_epoch: 0,
+            sent: Sent::default(),
             zone_edits: Vec::with_capacity(zone_edits::ZONE_EDITS),
             unpurges: Vec::with_capacity(group_evicted.len().max(256)),
             unpurge_queued: vec![false; group_evicted.len()].into_boxed_slice(),
@@ -1458,8 +1462,16 @@ impl Engine {
             }
             Work::ParentUp(note) => return self.parent_up(note),
             Work::PgsChanged => return self.run_pgs_changed(),
-            Work::Controller { controller, value } => {
-                return self.set_controller(i32::from(controller), i32::from(value));
+            Work::Controller {
+                controller,
+                value,
+                dial,
+            } => {
+                self.set_controller(i32::from(controller), i32::from(value));
+                if dial {
+                    self.sent.keep(controller, value.clamp(0, 127) as u8);
+                }
+                return;
             }
             Work::PolyAt {
                 channel,

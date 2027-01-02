@@ -1281,6 +1281,157 @@ mod rack {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A dial only sends a controller, and nothing in the script does it again
+    /// at load (the Expression dial of 8Dio choirs). The project keeps the
+    /// controller and sounds as saved; one that was played, or a pedal, is not
+    /// kept, and a snapshot forgets them all.
+    #[test]
+    fn a_controller_a_dial_sent_saves_and_reopens_until_it_is_played() {
+        use kontra_engine::ir;
+        let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("dial-controller");
+        let _ = std::fs::remove_dir_all(&dir);
+        sfz_library(&dir, "gain_cc100=-20 gain_cc1=-20");
+        let ump = |cc: u32, value: u32| Event::Ump([0x20B0_0000 | cc << 8 | value, 0]);
+        let play = |rack: &mut Rack, audio: &mut RackAudio| {
+            let mut turn = |audio: &mut RackAudio| {
+                for _ in 0..8 {
+                    rack.tick();
+                    audio.process(BLOCK, &[]);
+                }
+            };
+            turn(audio);
+            audio.process(BLOCK, &[(0, note(0))]);
+            let mut peak = 0.0f32;
+            for _ in 0..8 {
+                audio.process(BLOCK, &[]);
+                for f in audio.output(0, BLOCK) {
+                    peak = peak.max(f[0].abs());
+                }
+            }
+            let off = Event::NoteOff(kontra_engine::HostPattern {
+                port: 0,
+                channel: 0,
+                key: 60,
+                id: -1,
+                clap: true,
+            });
+            audio.process(BLOCK, &[(0, off)]);
+            while audio.output(0, BLOCK).iter().any(|f| f[0].abs() > 1e-4) {
+                audio.process(BLOCK, &[]);
+            }
+            turn(audio);
+            peak
+        };
+        let close = |a: f32, b: f32| (a - b).abs() < b * 0.05;
+        for kind in [0, 1] {
+            let mut instrument = kontra_host::instrument::read(&dir.join("x.sfz")).unwrap();
+            instrument.scripts = vec![ir::Script {
+                name: "s".into(),
+                slot: 0,
+                dialect: ir::Dialect::Ksp,
+                source: format!(
+                    "on init
+            set_snapshot_type({kind})
+            declare ui_knob $dial (0, 127, 1)
+            make_persistent($dial)
+            declare ui_knob $wheel (0, 127, 1)
+            make_persistent($wheel)
+            declare ui_knob $late (0, 127, 1)
+        end on
+        on ui_control ($late)
+            wait(2000000)
+            set_controller(90, $late)
+        end on
+        on ui_control ($dial)
+            set_controller(100, $dial)
+            set_controller(64, $dial)
+        end on
+        on ui_control ($wheel)
+            wait(1)
+            set_controller(1, $wheel)
+        end on
+        on note
+            set_controller(20, 90)
+        end on"
+                ),
+                saved: Vec::new(),
+                data: Vec::new(),
+                links: Vec::new(),
+                container: None,
+                player: false,
+                midi_channel: None,
+            }];
+            let file = dir.join(format!("x{kind}.kontra"));
+            let spec = kontra_format_native::from_ir(&instrument, Some(&dir)).unwrap();
+            std::fs::write(&file, kontra_format_native::to_binary(&spec).unwrap()).unwrap();
+
+            let (mut first, mut audio) = rack();
+            first.load(0, &file).unwrap();
+            let loud = play(&mut first, &mut audio);
+            assert!(loud > 0.0);
+            assert!(!first.save().write().contains("controllers"));
+            first.control(0, 0, None, 100.0, Default::default());
+            first.control(0, 1, None, 127.0, Default::default());
+            let both = play(&mut first, &mut audio);
+            assert!(both < loud * 0.05, "both dials: {loud} {both}");
+            assert_eq!(first.save().parts[0].controllers, [(1, 127), (100, 100)]);
+
+            // Played, the wheel is no longer the dial's, with no script run.
+            audio.process(BLOCK, &[(0, ump(1, 0))]);
+            for _ in 0..8 {
+                first.tick();
+                audio.process(BLOCK, &[]);
+            }
+            first.tick();
+            assert_eq!(first.save().parts[0].controllers, [(100, 100)]);
+            let soft = play(&mut first, &mut audio);
+            assert!(
+                soft < loud * 0.3 && soft > both * 2.0,
+                "{loud} {soft} {both}"
+            );
+            let saved = kontra_host::state::Saved::parse(&first.save().write()).unwrap();
+            assert_eq!(saved.parts[0].controllers, [(100, 100)]);
+
+            let (mut again, mut audio) = rack();
+            assert!(again.restore(&saved).is_empty());
+            assert_eq!(again.save().parts[0].controllers, [(100, 100)]);
+            let reopened = play(&mut again, &mut audio);
+            assert!(close(reopened, soft), "{soft} {reopened}");
+            assert_eq!(again.save().parts[0].controllers, [(100, 100)]);
+            // What is played next moves it as ever.
+            audio.process(BLOCK, &[(0, ump(100, 0))]);
+            assert!(close(play(&mut again, &mut audio), loud));
+            assert_eq!(again.save().parts[0].controllers, []);
+
+            again.control(0, 0, None, 50.0, Default::default());
+            play(&mut again, &mut audio);
+            assert_eq!(again.save().parts[0].controllers, [(100, 50)]);
+            let preset = kontra_host::instrument::Preset {
+                name: "b".into(),
+                base: file.clone(),
+                saved: vec![vec!["$dial 0".into()]],
+                effects: false,
+            };
+            assert!(again.recall(0, &preset, None), "type {kind}");
+            play(&mut again, &mut audio);
+            assert_eq!(again.save().parts[0].controllers, [], "type {kind}");
+
+            // Sent late, with nothing played and nothing to see.
+            again.control(0, 2, None, 80.0, Default::default());
+            let mut idle = |blocks: usize| {
+                for _ in 0..blocks {
+                    again.tick();
+                    audio.process(BLOCK, &[]);
+                }
+                again.tick();
+                again.save().parts[0].controllers.clone()
+            };
+            assert_eq!(idle(40), []);
+            assert_eq!(idle(3 * RATE as usize / BLOCK), [(90, 80)]);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A button whose script keeps no value of its own switches a round robin:
     /// off, the group plays on every step; on, in its turn; and it reopens so.
     #[test]

@@ -33,6 +33,8 @@ struct Playing {
     last_ui_seq: u64,
     last_script_fp: u64,
     last_ui_fp: u64,
+    /// The changes to [`Engine::sent_controllers`] as of the last block.
+    last_kept: u32,
     last_telemetry_fp: u64,
     ui_epoch: u64,
     persist_epoch: u64,
@@ -61,6 +63,7 @@ impl Playing {
         epoch: u64,
     ) -> Self {
         let last_ui_fp = ui_state_fingerprint(&engine);
+        let last_kept = engine.sent_controllers().changes();
         let last_telemetry_fp = telemetry_fingerprint(&engine);
         let (cur_l, cur_r) = if mix.silent {
             (0.0, 0.0)
@@ -78,6 +81,7 @@ impl Playing {
             last_ui_seq: 0,
             last_script_fp,
             last_ui_fp,
+            last_kept,
             last_telemetry_fp,
             ui_epoch: epoch,
             persist_epoch: epoch,
@@ -1589,6 +1593,13 @@ impl RackAudio {
             drain_ok!(drain_purges, self.channels.zones.purges);
             drain_ok!(drain_unpurges, self.channels.unpurges);
             drain_ok!(drain_files, self.channels.files);
+            // Also what changed without an event or a sign of it in the
+            // interface: a controller a dial sends after a wait.
+            let kept = p.engine.sent_controllers().changes();
+            if kept != p.last_kept {
+                p.last_kept = kept;
+                p.persist_after_process = true;
+            }
             let fp = script_fingerprint(&p.engine);
             let script_ran = fp != p.last_script_fp;
             if script_ran {

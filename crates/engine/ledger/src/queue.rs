@@ -61,10 +61,12 @@ pub enum Work {
     ParentUp(NoteRef),
     /// Script slots run `on pgs_changed`.
     PgsChanged,
-    /// A script's controller (128 the bend, 129 the pressure), sent later.
+    /// A script's controller (128 the bend, 129 the pressure), sent later;
+    /// `dial` when one of its controls sent it.
     Controller {
         controller: u8,
         value: i16,
+        dial: bool,
     },
     /// A script's polyphonic aftertouch on a key, sent later.
     PolyAt {

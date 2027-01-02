@@ -174,6 +174,7 @@ impl Engine {
         if self.run_controllers(controller) != Heard::Passed {
             return;
         }
+        self.sent.played(controller);
         let mut cc_changed = self.behaviour.set_cc_checked(channel, controller, value);
         if controller == self.behaviour.sd3.hat.cc {
             let (shaped_cc, delta_closed, pedal_action) = self

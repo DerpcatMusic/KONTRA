@@ -1595,7 +1595,8 @@ impl Engine {
                     (0, _) | (_, Err(_)) => self.set_controller(int(0), int(1)),
                     (frames, Ok(controller)) => {
                         let value = int(1).clamp(-8192, 8191) as i16;
-                        self.later(frames, Work::Controller { controller, value });
+                        let dial = crate::Sent::by_control(&self.running);
+                        self.later(frames, Work::Controller { controller, value, dial });
                     }
                 }
             },
