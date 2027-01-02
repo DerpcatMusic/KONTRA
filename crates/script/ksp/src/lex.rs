@@ -149,7 +149,10 @@ pub fn lex(source: &str) -> Result<Vec<Token<'_>>, Error> {
                 }
                 let digits = text(start, i);
                 let decimal = digits.bytes().all(|c| c.is_ascii_digit());
-                if decimal && at(i) == b'.' && at(i + 1).is_ascii_digit() {
+                // A real may end in its point (`0.`). A letter after the dot starts an
+                // operator (`1.and.2`), another dot a continuation (`1...`).
+                let point = at(i) == b'.' && at(i + 1) != b'.' && !at(i + 1).is_ascii_alphabetic();
+                if decimal && point {
                     i += 1;
                     while at(i).is_ascii_digit() {
                         i += 1;
@@ -351,6 +354,20 @@ mod tests {
         assert!(lex("{ open").is_err());
         assert!(lex("1FFFFFFFFh").is_err());
         assert!(lex("1 != 2").is_err());
+    }
+
+    #[test]
+    fn a_real_may_end_in_its_point() {
+        assert_eq!(toks("~t := 0.")[2], Tok::Real(0.0));
+        assert_eq!(toks("(2.)")[1], Tok::Real(2.0));
+        assert_eq!(
+            toks("1.and.2"),
+            [Tok::Int(1), Tok::P(P::BitAnd), Tok::Int(2), Tok::Eof]
+        );
+        assert_eq!(
+            toks("1...\n+ 2"),
+            [Tok::Int(1), Tok::P(P::Plus), Tok::Int(2), Tok::Eof]
+        );
     }
 
     #[test]

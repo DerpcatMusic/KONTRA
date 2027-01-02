@@ -311,7 +311,11 @@ mod tests {
                 ..Interface::default()
             };
             resolve(&mut tree, 0..1);
-            tree.widgets[0].rect
+            let first = tree.widgets[0].rect;
+            // A refresh can lay out an already resolved widget again.
+            resolve(&mut tree, 0..1);
+            assert_eq!(tree.widgets[0].rect, first);
+            first
         };
         let tab = Rect::new(12, 10, 92, 22);
         let art = Rect::new(12, 10, 90, 115);
