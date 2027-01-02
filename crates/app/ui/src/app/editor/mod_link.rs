@@ -102,19 +102,39 @@ pub(super) const MAX_MOD_LFOS: usize = 16;
 /// Maximum modulation envelope count mirrored from `kontra_plan::modulation::INDEXED_MODS`.
 pub(super) const MAX_MOD_ENVELOPES: usize = 16;
 
-fn normalize_fx_slug(name: &str) -> String {
-    name.trim()
-        .to_ascii_lowercase()
-        .replace(['-', '_'], " ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join("_")
+/// Normalizes an FX parameter name into an ASCII lowercase underscore-separated slug on the stack
+/// without heap allocation. Returns `None` if the normalized slug exceeds `buf`.
+fn normalize_fx_slug<'a>(name: &str, buf: &'a mut [u8; 32]) -> Option<&'a str> {
+    let mut len = 0usize;
+    let mut need_sep = false;
+    for b in name.bytes() {
+        if b.is_ascii_whitespace() || b == b'-' || b == b'_' {
+            if len > 0 {
+                need_sep = true;
+            }
+            continue;
+        }
+        if !b.is_ascii() {
+            return None;
+        }
+        if need_sep {
+            let dst = buf.get_mut(len)?;
+            *dst = b'_';
+            len += 1;
+            need_sep = false;
+        }
+        let dst = buf.get_mut(len)?;
+        *dst = b.to_ascii_lowercase();
+        len += 1;
+    }
+    std::str::from_utf8(buf.get(..len)?).ok()
 }
 
 /// Canonical FX parameter slugs supported by `edit_bridge.rs::parse_fx_mod_param`.
 fn canonical_fx_slug(raw: &str) -> Option<&'static str> {
-    let norm = normalize_fx_slug(raw);
-    Some(match norm.as_str() {
+    let mut buf = [0u8; 32];
+    let norm = normalize_fx_slug(raw, &mut buf)?;
+    Some(match norm {
         "output" => "output",
         "mix" | "dry" => "mix",
         "drive" => "drive",
@@ -334,32 +354,40 @@ pub(super) fn format_target_label(target: &str) -> String {
         && let Some((slot_str, param_raw)) = rest.split_once(':')
         && let Ok(slot) = slot_str.trim().parse::<u8>()
     {
-        let pretty: Vec<String> = param_raw
-            .split(['_', '-', ' '])
-            .filter(|w| !w.is_empty())
-            .map(|w| match w.to_ascii_lowercase().as_str() {
-                "lp" => "LP".to_owned(),
-                "hp" => "HP".to_owned(),
-                "fm" => "FM".to_owned(),
-                "hz" => "Hz".to_owned(),
-                "db" => "dB".to_owned(),
-                "q" => "Q".to_owned(),
-                "lomid" => "LoMid".to_owned(),
-                "himid" => "HiMid".to_owned(),
-                other => {
-                    let mut chars = other.chars();
-                    match chars.next() {
-                        Some(first) => {
-                            let mut s = first.to_uppercase().to_string();
-                            s.push_str(chars.as_str());
-                            s
-                        }
-                        None => String::new(),
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(param_raw.len() + 8);
+        let _ = write!(out, "FX {}", usize::from(slot) + 1);
+        for w in param_raw.split(['_', '-', ' ']).filter(|w| !w.is_empty()) {
+            out.push(' ');
+            if w.eq_ignore_ascii_case("lp") {
+                out.push_str("LP");
+            } else if w.eq_ignore_ascii_case("hp") {
+                out.push_str("HP");
+            } else if w.eq_ignore_ascii_case("fm") {
+                out.push_str("FM");
+            } else if w.eq_ignore_ascii_case("hz") {
+                out.push_str("Hz");
+            } else if w.eq_ignore_ascii_case("db") {
+                out.push_str("dB");
+            } else if w.eq_ignore_ascii_case("q") {
+                out.push('Q');
+            } else if w.eq_ignore_ascii_case("lomid") {
+                out.push_str("LoMid");
+            } else if w.eq_ignore_ascii_case("himid") {
+                out.push_str("HiMid");
+            } else {
+                let mut chars = w.chars();
+                if let Some(first) = chars.next() {
+                    for c in first.to_uppercase() {
+                        out.push(c);
+                    }
+                    for c in chars {
+                        out.push(c.to_ascii_lowercase());
                     }
                 }
-            })
-            .collect();
-        return format!("FX {} {}", usize::from(slot) + 1, pretty.join(" "));
+            }
+        }
+        return out;
     }
     target.to_owned()
 }
@@ -487,10 +515,41 @@ pub(super) fn target(
     el: El,
     out: &mut Vec<Action>,
 ) -> El {
+    target_with(ui, t, cx, link, (id, target), el, true, out)
+}
+
+/// Like [`target`], sized to its intrinsic content width for wrapping chip strips.
+pub(super) fn target_chip(
+    ui: &mut Ui,
+    t: &Tokens,
+    cx: LinkCx<'_>,
+    link: &mut ModLinkState,
+    (id, target): (&str, &str),
+    el: El,
+    out: &mut Vec<Action>,
+) -> El {
+    target_with(ui, t, cx, link, (id, target), el, false, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn target_with(
+    ui: &mut Ui,
+    t: &Tokens,
+    cx: LinkCx<'_>,
+    link: &mut ModLinkState,
+    (id, target): (&str, &str),
+    el: El,
+    fill: bool,
+    out: &mut Vec<Action>,
+) -> El {
     let badge = depth_badge(ui, t, cx, link, (id, target), out);
-    let body = row([el.grow(1.0).min_w(0)].into_iter().chain(badge))
-        .align(Align::Center)
-        .w(Len::Fill);
+    let body = if fill {
+        row([el.grow(1.0).min_w(0)].into_iter().chain(badge))
+            .align(Align::Center)
+            .w(Len::Fill)
+    } else {
+        row([el.shrink(0)].into_iter().chain(badge)).align(Align::Center)
+    };
     let Some(key) = routable(target) else {
         return body.min_w(0);
     };
@@ -540,20 +599,40 @@ fn depth_badge(
     out: &mut Vec<Action>,
 ) -> Option<El> {
     let group = cx.group;
-    let badge_id = |r: &EditorModRoute| format!("{id}-mod-{}", r.index);
-    let routes: Vec<&EditorModRoute> = routes_into(cx.snap, group, target).collect();
+    let mut route_count = 0usize;
+    let mut active_route: Option<(&EditorModRoute, String)> = None;
+    let mut best: Option<&EditorModRoute> = None;
+    for r in routes_into(cx.snap, group, target) {
+        route_count += 1;
+        if active_route.is_none() {
+            let candidate_id = format!("{id}-mod-{}", r.index);
+            if ui.active(&candidate_id) {
+                active_route = Some((r, candidate_id));
+            }
+        }
+        best = match best {
+            Some(prev) => {
+                let heard = prev.bypassed.cmp(&r.bypassed);
+                if heard.then(r.depth.abs().total_cmp(&prev.depth.abs()))
+                    == std::cmp::Ordering::Greater
+                {
+                    Some(r)
+                } else {
+                    Some(prev)
+                }
+            }
+            None => Some(r),
+        };
+    }
     // A badge in the hand stays, also when its depth falls under another route's.
-    let r = routes
-        .iter()
-        .find(|r| ui.active(badge_id(r)))
-        .or_else(|| {
-            routes.iter().max_by(|a, b| {
-                let heard = b.bypassed.cmp(&a.bypassed);
-                heard.then(a.depth.abs().total_cmp(&b.depth.abs()))
-            })
-        })
-        .copied()?;
-    let more = match routes.len() {
+    let (r, chosen_id) = match active_route {
+        Some(pair) => pair,
+        None => {
+            let r = best?;
+            (r, format!("{id}-mod-{}", r.index))
+        }
+    };
+    let more = match route_count {
         1 => String::new(),
         n => format!(", {} more", n - 1),
     };
@@ -563,7 +642,7 @@ fn depth_badge(
         r.target,
         format_depth_percent(r.depth, ModPolarity::Bipolar)
     );
-    let spec = ModDepthBadge::new(badge_id(r), r.depth)
+    let spec = ModDepthBadge::new(chosen_id.as_str(), r.depth)
         .polarity(ModPolarity::Bipolar)
         .tone_slot(source_slot(&r.source))
         .tooltip(Some(&tip))
@@ -571,7 +650,7 @@ fn depth_badge(
         .audible(!r.bypassed);
     let (badge, action) = mod_depth_badge(ui, t, &spec);
     let route = r.index;
-    let key_remove = ui.focus_visible(badge_id(r))
+    let key_remove = ui.focus_visible(&chosen_id)
         && ui.keys().iter().any(|k| {
             matches!(k.key, Key::Delete | Key::Backspace)
                 && !k.mods.ctrl

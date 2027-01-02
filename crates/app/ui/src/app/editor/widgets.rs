@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 
 use kontra_design::part_color;
-use kontra_design::ui::PickerState;
+use kontra_design::ui::{self, EffectKind, PickerState, TextSize, TextTone};
 use kontra_protocol::edit::{
     EditOp, EditScope, EditorModRoute, EditorPillar, EditorRack, EditorSelection, EditorSnapshot,
     EditorZone, LoopMode,
@@ -13,7 +13,7 @@ use kontra_protocol::edit::{
 use morf::geometry::Point;
 use morf::prelude::*;
 use morf_kit::behavior::View as PanView;
-use morf_kit::{Tokens, Tone};
+use morf_kit::{Face, Tokens, Tone, Type, label};
 use morf_kit_curve::{CurveConstraints, CurveModel, CurveState, CurveSurface, Knot, SegmentMode};
 use morf_kit_data::s2_icon_font;
 use morf_kit_data::signal_plot::SignalPlotStyle;
@@ -228,7 +228,6 @@ pub(in crate::app) struct WorkbenchUiState {
     pub(super) lfo_curves: HashMap<(usize, usize), LfoCurveState>,
 
     // Macro binding inspector (inside Mod)
-    pub(super) macro_new_name: String,
     pub(super) macro_selected: usize,
     pub(super) macro_bind_target_idx: usize,
     pub(super) macro_bind_min: f32,
@@ -308,7 +307,6 @@ impl Default for WorkbenchUiState {
             mod_shaper_model: default_shaper_curve(),
             mod_shaper_init: false,
             lfo_curves: HashMap::new(),
-            macro_new_name: String::new(),
             macro_selected: 0,
             macro_bind_target_idx: 0,
             macro_bind_min: 0.0,
@@ -766,10 +764,9 @@ pub(super) fn target_groups(snap: &EditorSnapshot, all: bool, fallback: usize) -
 /// is played. Status tones stay out of it.
 #[must_use]
 pub(super) fn source_slot(source: &str) -> Option<u8> {
-    let kind = source.to_ascii_lowercase();
-    if kind.contains("lfo") {
+    if contains_ascii_ci(source, "lfo") {
         Some(2)
-    } else if kind.contains("env") {
+    } else if contains_ascii_ci(source, "env") {
         Some(6)
     } else {
         None
@@ -788,39 +785,60 @@ pub(super) fn bus_color(index: usize) -> Color {
     part_color(index)
 }
 
+/// Zero-allocation canonical alias for a modulation target name, for case-insensitive matching.
+fn canonical_target_alias(name: &str) -> &str {
+    const ALIASES: &[(&str, &str)] = &[
+        ("vol", "volume"),
+        ("tune", "pitch"),
+        ("cutoff", "filter cutoff"),
+        ("filtercutoff", "filter cutoff"),
+        ("filter 1 cutoff", "filter cutoff"),
+        ("resonance", "filter resonance"),
+        ("reso", "filter resonance"),
+        ("filter reso", "filter resonance"),
+        ("filter 1 reso", "filter resonance"),
+        ("attack", "attack time"),
+        ("amp attack", "attack time"),
+        ("hold", "env hold"),
+        ("decay", "decay time"),
+        ("amp decay", "decay time"),
+        ("sustain", "env sustain"),
+        ("release", "release time"),
+        ("amp release", "release time"),
+        ("lfo 1 rate", "lfo rate"),
+    ];
+    let trimmed = name.trim();
+    ALIASES
+        .iter()
+        .find(|&&(alias, _)| trimmed.eq_ignore_ascii_case(alias))
+        .map_or(trimmed, |&(_, canon)| canon)
+}
+
+/// Zero-allocation equality check between two modulation destination names ([`target_key`]).
+#[must_use]
+pub(super) fn targets_match(a: &str, b: &str) -> bool {
+    canonical_target_alias(a).eq_ignore_ascii_case(canonical_target_alias(b))
+}
+
 /// The one spelling of a route's destination, so that two names compare as wholes. A control's short
 /// label (`vol`, `Cutoff`) and the host's own aliases (`Filter 1 Cutoff`) read as the same thing;
 /// anything else is itself in lower case.
 #[must_use]
 pub(super) fn target_key(name: &str) -> String {
-    let name = name.trim().to_ascii_lowercase();
-    let one = match name.as_str() {
-        "vol" => "volume",
-        "tune" => "pitch",
-        "cutoff" | "filtercutoff" | "filter 1 cutoff" => "filter cutoff",
-        "resonance" | "reso" | "filter reso" | "filter 1 reso" => "filter resonance",
-        "attack" | "amp attack" => "attack time",
-        "hold" => "env hold",
-        "decay" | "amp decay" => "decay time",
-        "sustain" => "env sustain",
-        "release" | "amp release" => "release time",
-        "lfo 1 rate" => "lfo rate",
-        _ => return name,
-    };
-    one.to_owned()
+    canonical_target_alias(name).to_ascii_lowercase()
 }
 
 /// Every route into `group`'s `target`, bypassed ones too. The names match whole ([`target_key`]), so
 /// `Pan` never takes the routes of `Expansion`.
-pub(super) fn routes_into<'a>(
+pub(super) fn routes_into<'a, 'b>(
     snap: &'a EditorSnapshot,
     group: usize,
-    target: &str,
-) -> impl Iterator<Item = &'a EditorModRoute> {
-    let key = target_key(target);
-    snap.mod_routes
-        .iter()
-        .filter(move |r| r.group == group && target_key(&r.target) == key)
+    target: &'b str,
+) -> impl Iterator<Item = &'a EditorModRoute> + use<'a, 'b> {
+    let key = canonical_target_alias(target);
+    snap.mod_routes.iter().filter(move |r| {
+        r.group == group && canonical_target_alias(&r.target).eq_ignore_ascii_case(key)
+    })
 }
 
 /// Strongest active modulation route into `group`'s `target_key`.
@@ -847,18 +865,23 @@ pub(super) fn mod_ring_for_target(
     group: usize,
     target_key: &str,
 ) -> Option<(f32, Color)> {
-    let samples: Vec<ModRouteSample> = routes_into(snap, group, target_key)
-        .map(|r| ModRouteSample {
-            depth: r.depth,
-            live_offset: 0.0,
-            polarity: if source_slot(&r.source) == Some(2) {
-                ModPolarity::Bipolar
-            } else {
-                ModPolarity::Unipolar
-            },
-            mode: ModMode::Add,
-            tone_slot: source_slot(&r.source).unwrap_or(NEUTRAL_MOD_SLOT),
-            enabled: !r.bypassed,
+    let mut iter = routes_into(snap, group, target_key).peekable();
+    iter.peek()?;
+    let samples: Vec<ModRouteSample> = iter
+        .map(|r| {
+            let slot = source_slot(&r.source);
+            ModRouteSample {
+                depth: r.depth,
+                live_offset: 0.0,
+                polarity: if slot == Some(2) {
+                    ModPolarity::Bipolar
+                } else {
+                    ModPolarity::Unipolar
+                },
+                mode: ModMode::Add,
+                tone_slot: slot.unwrap_or(NEUTRAL_MOD_SLOT),
+                enabled: !r.bypassed,
+            }
         })
         .collect();
     let summary = ModTargetSummary::from_routes(0.5, &samples);
@@ -875,6 +898,185 @@ pub(super) fn mod_ring_for_target(
 #[must_use]
 pub(super) fn drag_tx_id(part: usize, kind: u64, a: usize, b: usize) -> u64 {
     ((part as u64 + 1) << 48) | (kind << 32) | (((a as u64) & 0xFFFF) << 16) | ((b as u64) & 0xFFFF)
+}
+
+/// Floor in dB for Sustain level readout / drag.
+pub(in crate::app) const SUSTAIN_FLOOR_DB: f64 = -60.0;
+/// Opacity of a disabled `+` trigger when all 8 slots are occupied.
+pub(in crate::app) const DISABLED_OPACITY: f32 = 0.42;
+
+/// Fallback effect catalog when `EditorSnapshot::available_effects` is empty.
+const DEFAULT_EFFECTS: &[EffectKind<'static>] = &[
+    EffectKind {
+        name: "LP Filter",
+        family: "Filter",
+    },
+    EffectKind {
+        name: "HP Filter",
+        family: "Filter",
+    },
+    EffectKind {
+        name: "BP Filter",
+        family: "Filter",
+    },
+    EffectKind {
+        name: "Formant",
+        family: "Filter",
+    },
+    #[cfg(feature = "compat")]
+    EffectKind {
+        name: "Solid EQ",
+        family: "EQ",
+    },
+    EffectKind {
+        name: "Console EQ",
+        family: "EQ",
+    },
+    EffectKind {
+        name: "Compressor",
+        family: "Dynamics",
+    },
+    EffectKind {
+        name: "Multiband Comp",
+        family: "Dynamics",
+    },
+    EffectKind {
+        name: "Limiter",
+        family: "Dynamics",
+    },
+    EffectKind {
+        name: "Transient",
+        family: "Dynamics",
+    },
+    EffectKind {
+        name: "Gate",
+        family: "Dynamics",
+    },
+    EffectKind {
+        name: "Tape Saturator",
+        family: "Drive",
+    },
+    EffectKind {
+        name: "Tube Amp",
+        family: "Drive",
+    },
+    EffectKind {
+        name: "Overdrive",
+        family: "Drive",
+    },
+    EffectKind {
+        name: "Clipper",
+        family: "Drive",
+    },
+    EffectKind {
+        name: "Lo-Fi",
+        family: "Drive",
+    },
+    EffectKind {
+        name: "Chorus",
+        family: "Modulation",
+    },
+    EffectKind {
+        name: "Phaser",
+        family: "Modulation",
+    },
+    EffectKind {
+        name: "Flanger",
+        family: "Modulation",
+    },
+    EffectKind {
+        name: "Tremolo",
+        family: "Modulation",
+    },
+    EffectKind {
+        name: "Delay",
+        family: "Space",
+    },
+    EffectKind {
+        name: "Convolution Reverb",
+        family: "Space",
+    },
+    EffectKind {
+        name: "Gain",
+        family: "Utility",
+    },
+    EffectKind {
+        name: "Stereo Modeler",
+        family: "Utility",
+    },
+];
+
+/// Secondary caption fact label shared across editor views.
+#[must_use]
+pub(super) fn fact(t: &Tokens, s: &str) -> El {
+    ui::text(t, s, TextSize::Caption, TextTone::Secondary)
+}
+
+/// Geist Mono glyph for signal arrows (`→` is only bundled in Geist Mono).
+#[must_use]
+pub(in crate::app) fn mono(t: &Tokens, s: &str) -> El {
+    label(t, s)
+        .ty(Type::Caption)
+        .face(Face::Mono)
+        .tone(Tone::Dim)
+        .el()
+        .lines(1)
+        .shrink(0)
+}
+
+/// Available effects grouped by canonical family for searchable `ui::effect_picker`.
+#[must_use]
+pub(in crate::app) fn effect_catalog(snap: Option<&EditorSnapshot>) -> Vec<EffectKind<'_>> {
+    if let Some(ed) = snap
+        && !ed.available_effects.is_empty()
+    {
+        return ed
+            .available_effects
+            .iter()
+            .map(|name| EffectKind {
+                name: name.as_str(),
+                family: super::fx_visual::effect_family(name),
+            })
+            .collect();
+    }
+    DEFAULT_EFFECTS.to_vec()
+}
+
+#[must_use]
+pub(in crate::app) fn sustain_to_db(linear: f64) -> f64 {
+    if linear <= 1e-3 {
+        SUSTAIN_FLOOR_DB
+    } else {
+        (20.0 * linear.log10()).clamp(SUSTAIN_FLOOR_DB, 0.0)
+    }
+}
+
+#[must_use]
+pub(in crate::app) fn db_to_sustain(db: f64) -> f64 {
+    if db <= SUSTAIN_FLOOR_DB + 0.05 {
+        0.0
+    } else {
+        10.0_f64.powf(db.clamp(SUSTAIN_FLOOR_DB, 0.0) / 20.0)
+    }
+}
+
+#[must_use]
+pub(in crate::app) fn format_sustain_db(db: f64) -> String {
+    if db <= SUSTAIN_FLOOR_DB + 0.05 {
+        "-\u{221e} dB".to_owned()
+    } else {
+        format!("{db:.1} dB")
+    }
+}
+
+/// Zero-allocation ASCII case-insensitive substring check (`needle` expected lowercase).
+#[must_use]
+pub(super) fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let (hb, nb) = (haystack.as_bytes(), needle.as_bytes());
+    hb.len() >= nb.len() && hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
 }
 
 #[must_use]

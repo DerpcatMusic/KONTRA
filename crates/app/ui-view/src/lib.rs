@@ -244,6 +244,57 @@ fn clipped(layers: Vec<El>, w: f64, h: f64) -> El {
     stack(layers).w(w).h(h).radius(0.).clip()
 }
 
+/// Stack-allocated tiny sorted set of up to 4 [`model::WidgetRef`]s for per-frame
+/// pointer hover/press resolution (zero heap allocation).
+#[derive(Clone, Copy, Debug)]
+struct SmallWidgets {
+    buf: [model::WidgetRef; 4],
+    len: usize,
+}
+
+impl SmallWidgets {
+    const fn new() -> Self {
+        Self {
+            buf: [model::WidgetRef(0); 4],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, w: model::WidgetRef) {
+        if let Some(slot) = self.buf.get_mut(self.len) {
+            *slot = w;
+            self.len += 1;
+        }
+    }
+
+    fn sort_dedup(&mut self) {
+        if self.len <= 1 {
+            return;
+        }
+        let Some(slice) = self.buf.get_mut(..self.len) else {
+            return;
+        };
+        slice.sort_unstable();
+        let mut write = 1usize;
+        for read in 1..self.len {
+            let Some(&cur) = slice.get(read) else {
+                continue;
+            };
+            if slice.get(write.saturating_sub(1)) != Some(&cur)
+                && let Some(dst) = slice.get_mut(write)
+            {
+                *dst = cur;
+                write += 1;
+            }
+        }
+        self.len = write;
+    }
+
+    fn as_slice(&self) -> &[model::WidgetRef] {
+        self.buf.get(..self.len).unwrap_or(&[])
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pointer_states_indexed(
     ui: &Ui,
@@ -254,20 +305,19 @@ fn pointer_states_indexed(
     pictures: &Pictures,
     flashed: Option<model::WidgetRef>,
     mode: plan::GeometryMode,
-) -> (
-    Vec<model::WidgetRef>,
-    Vec<model::WidgetRef>,
-    Option<model::WidgetRef>,
-) {
+) -> (SmallWidgets, SmallWidgets, Option<model::WidgetRef>) {
     let hovered_id = ui.hovered_id();
     let primary_down = ui.last_buttons().primary;
     // O(1) idle fast path: nothing hovered, primary mouse button up, no alpha
-    // masks on the page -> zero loops across widgets.
+    // masks on the page -> zero loops across widgets and zero heap allocations.
     if hovered_id.is_none() && !primary_down && !index.any_alpha {
-        let pressed = flashed.into_iter().collect();
-        return (pressed, Vec::new(), None);
+        let mut pressed = SmallWidgets::new();
+        if let Some(f) = flashed {
+            pressed.push(f);
+        }
+        return (pressed, SmallWidgets::new(), None);
     }
-    let (mut pressed, mut hovered) = (Vec::new(), Vec::new());
+    let (mut pressed, mut hovered) = (SmallWidgets::new(), SmallWidgets::new());
     if let Some(hid) = hovered_id
         && let Some(&wref) = index.surface_to_widget.get(&hid)
     {
@@ -298,10 +348,8 @@ fn pointer_states_indexed(
     if let Some(f) = flashed {
         pressed.push(f);
     }
-    pressed.sort_unstable();
-    pressed.dedup();
-    hovered.sort_unstable();
-    hovered.dedup();
+    pressed.sort_dedup();
+    hovered.sort_dedup();
     (pressed, hovered, hovered_alpha)
 }
 
@@ -611,8 +659,8 @@ pub fn page_as_flashed_exact_indexed(
         index,
         source,
         bare: look == Presentation::Kontra,
-        pressed: &pressed,
-        hovered: &hovered,
+        pressed: pressed.as_slice(),
+        hovered: hovered.as_slice(),
         arrows,
         pictures,
         at: (scale, dpr, device, level),
@@ -1355,30 +1403,44 @@ impl IndexedPage<'_> {
             self.cache.slots.resize(n, None);
             full = true;
         }
-        let pointed: Vec<u32> = (self.pressed.iter().chain(self.hovered).chain(&self.arrows))
-            .filter_map(|&w| self.index.slot_of(w))
-            .collect();
-        let was = std::mem::replace(&mut self.cache.pointed, pointed);
-        let touched = std::mem::take(&mut self.cache.touched);
+        std::mem::swap(&mut self.cache.pointed, &mut self.cache.prev_pointed);
+        self.cache.pointed.clear();
+        self.cache.pointed.extend(
+            (self.pressed.iter().chain(self.hovered).chain(&self.arrows))
+                .filter_map(|&w| self.index.slot_of(w)),
+        );
+        let mut touched = std::mem::take(&mut self.cache.touched);
         self.cache.rev = Some(content_rev);
         if full {
-            self.cache.sigs = (0..n).map(|slot| self.signature(slot)).collect();
-            self.cache.group_keys = (self.index.groups.iter())
-                .map(|g| self.group_key(g))
-                .collect();
+            let mut sigs = std::mem::take(&mut self.cache.sigs);
+            sigs.clear();
+            sigs.extend((0..n).map(|slot| self.signature(slot)));
+            self.cache.sigs = sigs;
+            let mut group_keys = std::mem::take(&mut self.cache.group_keys);
+            group_keys.clear();
+            group_keys.extend((self.index.groups.iter()).map(|g| self.group_key(g)));
+            self.cache.group_keys = group_keys;
+            touched.clear();
+            self.cache.touched = touched;
             return;
         }
-        let mut stale: Vec<usize> = Vec::new();
+        let mut look_at = std::mem::take(&mut self.cache.look_at);
+        let mut stale = std::mem::take(&mut self.cache.stale);
+        look_at.clear();
+        stale.clear();
         // Another widget may spell a touched menu's words.
         let spelling = (touched.iter().filter_map(|w| self.index.spelled_by.get(w))).flatten();
-        let look_at = (touched.iter().filter_map(|&w| self.index.slot_of(w)))
-            .chain(spelling.copied())
-            .chain(was)
-            .chain(self.cache.pointed.iter().copied())
-            .chain(self.index.meter_slots.iter().copied())
-            .map(|slot| slot as usize)
-            .collect::<std::collections::BTreeSet<_>>();
-        for slot in look_at {
+        look_at.extend(
+            (touched.iter().filter_map(|&w| self.index.slot_of(w)))
+                .chain(spelling.copied())
+                .chain(self.cache.prev_pointed.iter().copied())
+                .chain(self.cache.pointed.iter().copied())
+                .chain(self.index.meter_slots.iter().copied()),
+        );
+        look_at.sort_unstable();
+        look_at.dedup();
+        for &slot in &look_at {
+            let slot = slot as usize;
             let sig = self.signature(slot);
             if let Some(old) = self.cache.sigs.get_mut(slot)
                 && *old != sig
@@ -1389,7 +1451,7 @@ impl IndexedPage<'_> {
         }
         stale.sort_unstable();
         stale.dedup();
-        for g in stale {
+        for &g in &stale {
             let Some(key) = self.index.groups.get(g).map(|g| self.group_key(g)) else {
                 continue;
             };
@@ -1397,6 +1459,10 @@ impl IndexedPage<'_> {
                 *old = key;
             }
         }
+        touched.clear();
+        self.cache.touched = touched;
+        self.cache.look_at = look_at;
+        self.cache.stale = stale;
     }
 
     /// `(pressed, hovered)` for widget `n`.
@@ -2932,13 +2998,15 @@ fn words_el(
     let room = (width - inset.0 - inset.1).max(0.);
     let face = font.or(NOTO_FACE.as_ref());
     let styled_text_axes = |s: &str, sz: f64, wdth: Option<f32>| {
-        let el = morf_kit::ink_text(
-            &kontra_design::kit(),
-            s.to_owned(),
-            morf_kit::Type::Caption,
-            morf_kit::Face::Body,
-            ink,
-        )
+        let el = kontra_design::with_kit(|kit| {
+            morf_kit::ink_text(
+                kit,
+                s.to_owned(),
+                morf_kit::Type::Caption,
+                morf_kit::Face::Body,
+                ink,
+            )
+        })
         .text_size(sz);
         let weight = wght.unwrap_or(400.0);
         let el = match wdth {

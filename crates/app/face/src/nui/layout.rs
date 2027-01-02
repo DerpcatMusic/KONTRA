@@ -135,9 +135,16 @@ fn pads(args: &[Prop]) -> [f64; 4] {
     ]
 }
 
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
 fn alignment(words: Option<&str>) -> Size {
-    let w = words.unwrap_or("center").to_ascii_lowercase();
-    let has = |k: &[&str]| k.iter().any(|k| w.contains(k));
+    let w = words.unwrap_or("center");
+    let has = |k: &[&str]| k.iter().any(|k| contains_ascii_ci(w, k));
     let x = if has(&["leading", "left"]) {
         0.
     } else if has(&["trailing", "right"]) {
@@ -160,12 +167,12 @@ fn aligned(r: ui::Rect, (w, h): Size, (ax, ay): Size) -> ui::Rect {
 }
 
 fn text_align(words: Option<&str>) -> Option<ui::Align> {
-    let w = words?.to_ascii_lowercase();
-    if w.contains("leading") || w.contains("left") {
+    let w = words?;
+    if contains_ascii_ci(w, "leading") || contains_ascii_ci(w, "left") {
         Some(ui::Align::Left)
-    } else if w.contains("trailing") || w.contains("right") {
+    } else if contains_ascii_ci(w, "trailing") || contains_ascii_ci(w, "right") {
         Some(ui::Align::Right)
-    } else if w.contains("center") {
+    } else if contains_ascii_ci(w, "center") {
         Some(ui::Align::Center)
     } else {
         None
@@ -175,10 +182,10 @@ fn text_align(words: Option<&str>) -> Option<ui::Align> {
 fn font_weight(p: Option<&Prop>) -> Option<f32> {
     match p {
         Some(Prop::Number(n)) if n.is_finite() => Some((*n as f32).clamp(100.0, 900.0)),
-        Some(Prop::Text(s)) => {
-            let lower = s.to_ascii_lowercase();
-            WEIGHTS.iter().find(|&&(k, _)| k == lower).map(|&(_, w)| w)
-        }
+        Some(Prop::Text(s)) => WEIGHTS
+            .iter()
+            .find(|&&(k, _)| s.eq_ignore_ascii_case(k))
+            .map(|&(_, w)| w),
         _ => None,
     }
 }
@@ -270,17 +277,20 @@ fn flexible(args: &[Prop], room: Size, child: Size, plain: Size) -> [f64; 2] {
     ]
 }
 
+fn push_children<'a>(n: &'a Node, out: &mut Vec<&'a Node>) {
+    for c in &n.children {
+        if c.kind == "ForEach" {
+            push_children(c, out);
+        } else {
+            out.push(c);
+        }
+    }
+}
+
 fn children(n: &Node) -> Vec<&Node> {
-    n.children
-        .iter()
-        .flat_map(|c| {
-            if c.kind == "ForEach" {
-                children(c)
-            } else {
-                vec![c]
-            }
-        })
-        .collect()
+    let mut out = Vec::with_capacity(n.children.len());
+    push_children(n, &mut out);
+    out
 }
 
 fn has_position(n: &Node, k: usize) -> bool {
@@ -501,12 +511,9 @@ fn image_fit_mode(n: &Node, env: Env) -> ImageFit {
         return env.image_fit;
     }
     let ratio = num(n.prop("aspect_ratio")).filter(|r| r.is_finite() && *r > 0.0);
-    match text(n.prop("content_mode"))
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("fit") => ImageFit::Fit(ratio),
-        Some("fill") => ImageFit::Fill(ratio),
+    match text(n.prop("content_mode")) {
+        Some(m) if m.eq_ignore_ascii_case("fit") => ImageFit::Fit(ratio),
+        Some(m) if m.eq_ignore_ascii_case("fill") => ImageFit::Fill(ratio),
         _ => ratio.map_or(ImageFit::Stretch, |r| ImageFit::Fit(Some(r))),
     }
 }

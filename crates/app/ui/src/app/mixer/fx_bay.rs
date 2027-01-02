@@ -447,7 +447,7 @@ fn render_fx_bay(
         }
     }
 
-    col![spacer(), ui::down(t, rows)]
+    col![ui::down(t, rows)]
         .align(Align::Stretch)
         .w(Len::Pct(100.))
         .h(fx_h)
@@ -892,6 +892,7 @@ impl ActiveSlot {
 /// Anchored Small FX UI popup above the active insert pill (or `+N` overflow button).
 pub(in super::super) fn fx_popup(
     ui: &mut Ui,
+    t: &Tokens,
     app: &mut App,
     just_opened: bool,
     had_menu: bool,
@@ -908,7 +909,6 @@ pub(in super::super) fn fx_popup(
         return None;
     }
     let active = app.view.open_fx?;
-    let t = app.look.kit();
 
     let info = match active {
         OpenFx::Console { target, slot } => {
@@ -1010,7 +1010,7 @@ pub(in super::super) fn fx_popup(
     let sq_btn = |inner: El, hov: bool, id: &str, name: &str, tip: &str| {
         let bx = stack![inner].w(side).h(side);
         let btn = if hov {
-            ui::region(&t, Plane::Control, bx)
+            ui::region(t, Plane::Control, bx)
         } else {
             bx
         };
@@ -1033,7 +1033,7 @@ pub(in super::super) fn fx_popup(
         Tone::Accent
     };
     let power_dot = sq_btn(
-        morf_kit::dot(&t, power_tone).size(SPACE, SPACE).centered(),
+        morf_kit::dot(t, power_tone).size(SPACE, SPACE).centered(),
         ui.hovered("fx-micro-bypass"),
         "fx-micro-bypass",
         if info.bypassed {
@@ -1054,7 +1054,7 @@ pub(in super::super) fn fx_popup(
     }
     let close_hov = ui.hovered("fx-micro-close");
     let close_btn = sq_btn(
-        label(&t, "\u{d7}")
+        label(t, "\u{d7}")
             .ty(Type::Caption)
             .tone(if close_hov { Tone::Ink } else { Tone::Dim })
             .el()
@@ -1066,13 +1066,13 @@ pub(in super::super) fn fx_popup(
     );
 
     let title_col = col![
-        label(&t, info.fx_name.clone())
+        label(t, info.fx_name.clone())
             .ty(Type::Caption)
             .tone(Tone::Ink)
             .weight(WEIGHT_SEMIBOLD)
             .el()
             .lines(1),
-        ui::text(&t, &info.subtitle, TextSize::Caption, TextTone::Secondary),
+        ui::text(t, &info.subtitle, TextSize::Caption, TextTone::Secondary),
     ]
     .align(Align::Stretch)
     .grow(1)
@@ -1086,7 +1086,7 @@ pub(in super::super) fn fx_popup(
     let current_idx = picks.iter().position(|k| k.name == info.fx_name);
     let (swap_el, swap_pop, swap_changed) = super::super::dropdown_floating(
         ui,
-        &t,
+        t,
         &mut app.view.menu,
         "fx-micro-swap",
         (None, info.fx_name.as_str(), "Swap effect module"),
@@ -1099,7 +1099,7 @@ pub(in super::super) fn fx_popup(
         info.scope
             .emit_swap(None, info.slot, Some(k.ty), &info.kinds, out);
     }
-    let rm_btn = ui::press(ui, &t, "fx-micro-remove", None, "Remove", PressTone::Danger);
+    let rm_btn = ui::press(ui, t, "fx-micro-remove", None, "Remove", PressTone::Danger);
     if rm_btn.changed {
         close_all(app);
         info.scope
@@ -1116,16 +1116,16 @@ pub(in super::super) fn fx_popup(
         plot_id: "fx-micro-plot",
         plot_h: CONTROL * 4.0,
     };
-    let (body, edits) = fx_visual::effect_editor(ui, &t, &face, &fx, &mut fx_visual::plain);
+    let (body, edits) = fx_visual::effect_editor(ui, t, &face, &fx, &mut fx_visual::plain);
     for (param, norm) in edits.into_iter().flat_map(|e| e.values) {
         info.scope.emit_param(app, info.slot, param, norm, out);
     }
     let body = body.max_h(FX_POPUP_MAX_H).scroll_y().id("fx-micro-scroll");
 
     let card = ui::region(
-        &t,
+        t,
         Plane::Popup,
-        vtight([header, tools, morf_kit::rule(&t), body]).pad(TIGHT),
+        vtight([header, tools, morf_kit::rule(t), body]).pad(TIGHT),
     )
     .w(FX_PANEL_W)
     .pin(Pin::to(pin_anchor).above().align_center())

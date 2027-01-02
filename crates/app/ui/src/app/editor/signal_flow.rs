@@ -4,9 +4,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use kontra_design::ui::{
-    self, EffectKind, ParamKind, Plane, PressTone, SwitchKind, TextSize, TextTone,
-};
+use kontra_design::ui::{self, ParamKind, Plane, PressTone, SwitchKind, TextSize, TextTone};
 use kontra_design::{CONTROL, Icon, SPACE, TIGHT, activated};
 use kontra_protocol::edit::{
     EditOp, EditScope, EditorEffectSlot, EditorEnvelope, EditorGroup, EditorPillar, EditorRack,
@@ -15,7 +13,7 @@ use kontra_protocol::edit::{
 use morf::geometry::{Point, Rect as GeomRect};
 use morf::prelude::*;
 use morf_kit::container::{group, strip, strip_nowrap};
-use morf_kit::{Face, ScalarValue, Taper, Tokens, Tone, Type, Value, dot, label};
+use morf_kit::{Face, ScalarValue, Taper, Tokens, Tone, Type, Value, dot};
 use morf_kit_controls::{SignalGlyph, signal_glyph};
 use morf_kit_curve::{CurveConstraints, CurveModel, Knot, PointSpec, SegmentMode};
 use morf_kit_data::{ResponsePlotCanvas, curve_filled, guide_line, response_plot_canvas};
@@ -26,122 +24,19 @@ use super::bus_rows;
 use super::mod_link::{self, LinkCx};
 use super::mod_reach;
 use super::widgets::{
-    WorkbenchTab, WorkbenchUiState, bus_color, drag_tx_id, emit_edit, hash_val, is_spoken,
-    leading_number, mod_ring_for_target, resolve_group, shown_scale, strongest_mod_route,
-    target_groups,
+    DISABLED_OPACITY, SUSTAIN_FLOOR_DB, WorkbenchTab, WorkbenchUiState, bus_color,
+    contains_ascii_ci, db_to_sustain, drag_tx_id, effect_catalog, emit_edit, format_sustain_db,
+    hash_val, is_spoken, leading_number, mod_ring_for_target, mono, resolve_group, shown_scale,
+    strongest_mod_route, sustain_to_db, target_groups,
 };
 
 /// Maximum group FX slots before `+ Add effect` disables cleanly.
 const MAX_GROUP_FX_SLOTS: u8 = 8;
-/// Floor in dB for Sustain level readout / drag.
-const SUSTAIN_FLOOR_DB: f64 = -60.0;
-/// Opacity of a disabled `+` trigger when all 8 slots are occupied.
-const DISABLED_OPACITY: f32 = 0.42;
 
 // Keep the focused curve, sources and route controls usable beside the channel grid.
 const BANK_MIN_WIDTH: f32 = CONTROL * 22.5;
 mod bank;
 use bank::modulators_band;
-
-const DEFAULT_SETUP_EFFECTS: &[EffectKind<'static>] = &[
-    EffectKind {
-        name: "LP Filter",
-        family: "Filter",
-    },
-    EffectKind {
-        name: "HP Filter",
-        family: "Filter",
-    },
-    EffectKind {
-        name: "BP Filter",
-        family: "Filter",
-    },
-    EffectKind {
-        name: "Formant",
-        family: "Filter",
-    },
-    #[cfg(feature = "compat")]
-    EffectKind {
-        name: "Solid EQ",
-        family: "EQ",
-    },
-    EffectKind {
-        name: "Console EQ",
-        family: "EQ",
-    },
-    EffectKind {
-        name: "Compressor",
-        family: "Dynamics",
-    },
-    EffectKind {
-        name: "Multiband Comp",
-        family: "Dynamics",
-    },
-    EffectKind {
-        name: "Limiter",
-        family: "Dynamics",
-    },
-    EffectKind {
-        name: "Transient",
-        family: "Dynamics",
-    },
-    EffectKind {
-        name: "Gate",
-        family: "Dynamics",
-    },
-    EffectKind {
-        name: "Tape Saturator",
-        family: "Saturation",
-    },
-    EffectKind {
-        name: "Tube Amp",
-        family: "Saturation",
-    },
-    EffectKind {
-        name: "Overdrive",
-        family: "Saturation",
-    },
-    EffectKind {
-        name: "Clipper",
-        family: "Saturation",
-    },
-    EffectKind {
-        name: "Lo-Fi",
-        family: "Saturation",
-    },
-    EffectKind {
-        name: "Chorus",
-        family: "Modulation",
-    },
-    EffectKind {
-        name: "Phaser",
-        family: "Modulation",
-    },
-    EffectKind {
-        name: "Flanger",
-        family: "Modulation",
-    },
-    EffectKind {
-        name: "Tremolo",
-        family: "Modulation",
-    },
-    EffectKind {
-        name: "Delay",
-        family: "Space",
-    },
-    EffectKind {
-        name: "Convolution Reverb",
-        family: "Space",
-    },
-    EffectKind {
-        name: "Gain",
-        family: "Utility",
-    },
-    EffectKind {
-        name: "Stereo Modeler",
-        family: "Utility",
-    },
-];
 
 /// Local view toggles for Sound kept in `ui.local`.
 #[derive(Default)]
@@ -150,65 +45,15 @@ struct SetupLocalState {
     picker_anchor: String,
 }
 
-/// Geist Mono glyph for signal arrows (`→` is only bundled in Geist Mono).
-fn mono(t: &Tokens, s: &str) -> El {
-    label(t, s)
-        .ty(Type::Caption)
-        .face(Face::Mono)
-        .tone(Tone::Dim)
-        .el()
-        .lines(1)
-        .shrink(0)
-}
-
-fn effect_catalog(snap: &EditorSnapshot) -> Vec<EffectKind<'_>> {
-    if !snap.available_effects.is_empty() {
-        return snap
-            .available_effects
-            .iter()
-            .map(|name| EffectKind {
-                name: name.as_str(),
-                family: super::fx_visual::effect_family(name),
-            })
-            .collect();
-    }
-    DEFAULT_SETUP_EFFECTS.to_vec()
-}
-
-fn sustain_to_db(linear: f64) -> f64 {
-    if linear <= 1e-3 {
-        SUSTAIN_FLOOR_DB
-    } else {
-        (20.0 * linear.log10()).clamp(SUSTAIN_FLOOR_DB, 0.0)
-    }
-}
-
-fn db_to_sustain(db: f64) -> f64 {
-    if db <= SUSTAIN_FLOOR_DB + 0.05 {
-        0.0
-    } else {
-        10.0_f64.powf(db.clamp(SUSTAIN_FLOOR_DB, 0.0) / 20.0)
-    }
-}
-
-fn format_sustain_db(db: f64) -> String {
-    if db <= SUSTAIN_FLOOR_DB + 0.05 {
-        "-\u{221e} dB".to_owned()
-    } else {
-        format!("{db:.1} dB")
-    }
-}
-
 fn is_level_param(name: &str, readout: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
     readout.trim().ends_with("dB")
-        && (lower.contains("vol")
-            || lower.contains("level")
-            || lower.contains("output")
-            || lower.contains("thresh")
-            || lower.contains("ceil")
-            || lower.contains("input")
-            || lower.contains("sustain"))
+        && (contains_ascii_ci(name, "vol")
+            || contains_ascii_ci(name, "level")
+            || contains_ascii_ci(name, "output")
+            || contains_ascii_ci(name, "thresh")
+            || contains_ascii_ci(name, "ceil")
+            || contains_ascii_ci(name, "input")
+            || contains_ascii_ci(name, "sustain"))
 }
 
 mod graph;
@@ -1335,20 +1180,37 @@ fn plot_height(ui: &mut Ui, part: usize, section: &str, plot: &str, default: f32
 }
 
 fn fx_signal_glyph(kind: &str) -> SignalGlyph {
-    let lower = kind.to_ascii_lowercase();
-    if lower.contains("filter") || lower.contains("eq") || lower.contains("shelf") {
+    if contains_ascii_ci(kind, "filter")
+        || contains_ascii_ci(kind, "eq")
+        || contains_ascii_ci(kind, "shelf")
+    {
         SignalGlyph::Spectrum
-    } else if lower.contains("comp") || lower.contains("limit") || lower.contains("transient") {
+    } else if contains_ascii_ci(kind, "comp")
+        || contains_ascii_ci(kind, "limit")
+        || contains_ascii_ci(kind, "transient")
+    {
         SignalGlyph::Amp
-    } else if lower.contains("tape") || lower.contains("sat") {
+    } else if contains_ascii_ci(kind, "tape") || contains_ascii_ci(kind, "sat") {
         SignalGlyph::Sat
-    } else if lower.contains("tube") || lower.contains("drive") || lower.contains("dist") {
+    } else if contains_ascii_ci(kind, "tube")
+        || contains_ascii_ci(kind, "drive")
+        || contains_ascii_ci(kind, "dist")
+    {
         SignalGlyph::Drive
-    } else if lower.contains("stereo") || lower.contains("image") || lower.contains("width") {
+    } else if contains_ascii_ci(kind, "stereo")
+        || contains_ascii_ci(kind, "image")
+        || contains_ascii_ci(kind, "width")
+    {
         SignalGlyph::Stereo
-    } else if lower.contains("chorus") || lower.contains("flang") || lower.contains("phas") {
+    } else if contains_ascii_ci(kind, "chorus")
+        || contains_ascii_ci(kind, "flang")
+        || contains_ascii_ci(kind, "phas")
+    {
         SignalGlyph::Wave
-    } else if lower.contains("reverb") || lower.contains("delay") || lower.contains("echo") {
+    } else if contains_ascii_ci(kind, "reverb")
+        || contains_ascii_ci(kind, "delay")
+        || contains_ascii_ci(kind, "echo")
+    {
         SignalGlyph::NoiseAmp
     } else {
         SignalGlyph::Pitch
@@ -1356,14 +1218,13 @@ fn fx_signal_glyph(kind: &str) -> SignalGlyph {
 }
 
 fn is_filter_or_eq(kind: &str) -> bool {
-    let lower = kind.to_ascii_lowercase();
-    lower.contains("filter")
-        || lower.contains("eq")
-        || lower.contains("lp")
-        || lower.contains("hp")
-        || lower.contains("bp")
-        || lower.contains("shelf")
-        || lower.contains("ladder")
+    contains_ascii_ci(kind, "filter")
+        || contains_ascii_ci(kind, "eq")
+        || contains_ascii_ci(kind, "lp")
+        || contains_ascii_ci(kind, "hp")
+        || contains_ascii_ci(kind, "bp")
+        || contains_ascii_ci(kind, "shelf")
+        || contains_ascii_ci(kind, "ladder")
 }
 
 /// Computes a smooth normalized `(x, y)` response curve (`y = 0.0` top, `1.0` bottom) for
@@ -1623,7 +1484,7 @@ fn group_fx_stage(
             mod_rows.push(ui::region(t, Plane::Well, canvas));
         }
         if !param_cells.is_empty() {
-            mod_rows.push(ui::fields(t, CONTROL * 4.0, param_cells));
+            mod_rows.push(ui::fields(t, CONTROL * 5.25, param_cells));
         }
 
         modules.push(
@@ -1657,15 +1518,15 @@ fn group_fx_stage(
     } else {
         local.picker_anchor.clone()
     };
-    let catalog = effect_catalog(snap);
-    let (picker_el, picked_idx) = if target.is_some() {
-        ui::effect_picker(ui, t, &anchor, &mut state.fx_picker, &catalog)
+    let (picker_el, picked_kind) = if target.is_some() {
+        let catalog = effect_catalog(Some(snap));
+        let (el, idx) = ui::effect_picker(ui, t, &anchor, &mut state.fx_picker, &catalog);
+        let picked = idx.and_then(|i| catalog.get(i)).map(|k| k.name.to_owned());
+        (el, picked)
     } else {
         (row([]).overlay(), None)
     };
-    if let (Some(idx), Some((scope, slot))) = (picked_idx, target)
-        && let Some(kind) = catalog.get(idx)
-    {
+    if let (Some(effect_kind), Some((scope, slot))) = (picked_kind, target) {
         emit_edit(
             out,
             part,
@@ -1673,7 +1534,7 @@ fn group_fx_stage(
             EditOp::InsertEffect {
                 scope,
                 slot,
-                effect_kind: kind.name.to_owned(),
+                effect_kind,
             },
         );
         selection.group_fx_slot = slot;

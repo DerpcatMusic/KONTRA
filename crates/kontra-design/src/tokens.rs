@@ -9,6 +9,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::sync::LazyLock;
 
 use crate::ui::Plane as Region;
@@ -444,11 +445,14 @@ struct LookCache {
     resolved: ResolvedTheme,
     derived: ColorTokens,
     kit: morf_kit::Tokens,
+    kit_hair: morf_kit::Tokens,
+    kit_box_unfocused: morf_kit::Tokens,
+    kit_nudge: morf_kit::Tokens,
 }
 
 thread_local! {
     static ACTIVE_LOOK: Cell<Look> = const { Cell::new(Look::GRAPHITE) };
-    static LOOK_CACHE: RefCell<Option<LookCache>> = const { RefCell::new(None) };
+    static LOOK_CACHE: RefCell<Option<Rc<LookCache>>> = const { RefCell::new(None) };
 }
 
 /// `stage` moved by `lift` toward the ink. Every plane and line is one of these, so the order holds
@@ -541,7 +545,7 @@ fn build_kit_tokens(resolved: &ResolvedTheme) -> morf_kit::Tokens {
     t
 }
 
-fn cached_for<R>(look: Look, f: impl FnOnce(&LookCache) -> R) -> R {
+fn cached_rc(look: Look) -> Rc<LookCache> {
     LOOK_CACHE.with(|cell| {
         let mut slot = cell.borrow_mut();
         if slot.as_ref().is_some_and(|c| c.look != look) {
@@ -551,15 +555,74 @@ fn cached_for<R>(look: Look, f: impl FnOnce(&LookCache) -> R) -> R {
             let resolved = look.color_theme().resolve();
             let derived = sync_derived(&resolved, derive_theme(&look.spec()));
             let kit = build_kit_tokens(&resolved);
-            LookCache {
+            let mut kit_hair = kit.clone();
+            kit_hair.space = morf_kit::Space::on(HAIR);
+            let mut kit_box_unfocused = kit.clone();
+            kit_box_unfocused.stroke.regular = 0.0;
+            let mut kit_nudge = kit.clone();
+            kit_nudge.chrome.field.fill = morf_kit::Tone::Surface;
+            kit_nudge.chrome.field.hover_fill = morf_kit::Tone::Raised;
+            Rc::new(LookCache {
                 look,
                 resolved,
                 derived,
                 kit,
-            }
+                kit_hair,
+                kit_box_unfocused,
+                kit_nudge,
+            })
         });
-        f(cache)
+        Rc::clone(cache)
     })
+}
+
+fn cached_for<R>(look: Look, f: impl FnOnce(&LookCache) -> R) -> R {
+    let cache = cached_rc(look);
+    f(&cache)
+}
+
+/// Borrows the cached `morf_kit::Tokens` for the active look without cloning.
+pub fn with_kit<R>(f: impl FnOnce(&morf_kit::Tokens) -> R) -> R {
+    cached_for(look(), |c| f(&c.kit))
+}
+
+/// Borrows the cached hairline-spaced `morf_kit::Tokens` for the active look without cloning.
+pub(crate) fn with_kit_hair<R>(f: impl FnOnce(&morf_kit::Tokens) -> R) -> R {
+    cached_for(look(), |c| f(&c.kit_hair))
+}
+
+/// Borrows the cached nudge-field `morf_kit::Tokens` for the active look without cloning.
+pub(crate) fn with_kit_nudge<R>(f: impl FnOnce(&morf_kit::Tokens) -> R) -> R {
+    cached_for(look(), |c| f(&c.kit_nudge))
+}
+
+/// Runs `f` with `t` adjusted to `stroke.regular = 0.0`, borrowing the cached copy
+/// whenever `t` matches the active look cache instead of cloning `Tokens` per box param.
+pub(crate) fn with_box_unfocused<R>(
+    t: &morf_kit::Tokens,
+    f: impl FnOnce(&morf_kit::Tokens) -> R,
+) -> R {
+    if t.stroke.regular == 0.0 {
+        return f(t);
+    }
+    let cached = LOOK_CACHE.with(|cell| {
+        let slot = cell.borrow();
+        slot.as_ref().and_then(|c| {
+            let same = c.kit.color == t.color
+                && c.kit.stroke.regular == t.stroke.regular
+                && c.kit.space == t.space
+                && c.kit.size == t.size
+                && c.kit.text == t.text
+                && c.kit.chrome == t.chrome;
+            same.then(|| Rc::clone(c))
+        })
+    });
+    if let Some(c) = cached {
+        return f(&c.kit_box_unfocused);
+    }
+    let mut owned = t.clone();
+    owned.stroke.regular = 0.0;
+    f(&owned)
 }
 
 struct LookGuard(Look);

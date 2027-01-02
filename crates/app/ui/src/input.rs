@@ -1843,7 +1843,8 @@ fn sub_menu(
             .collect()
     }
     let mut open = true;
-    let (el, picked) = action_menu(ui, &kontra_design::kit(), id, &mut open, rows(nodes));
+    let (el, picked) =
+        kontra_design::with_kit(|kit| action_menu(ui, kit, id, &mut open, rows(nodes)));
     if let Some(item) = picked.flatten().and_then(|i| items.get(i)) {
         edits.push(plain_edit(WidgetRef(m), Set::Value(f64::from(item.value))));
     }

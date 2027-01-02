@@ -209,7 +209,6 @@ fn library(
     );
     out.extend(reset_snap.changed.then_some(Action::ClearSnapshotFolder));
 
-    let menu_t = ui::menu(t);
     let mut folder_rows = Vec::new();
     for (n, f) in app.folders.iter().enumerate() {
         let replace = ui::press(
@@ -253,8 +252,7 @@ fn library(
         } else {
             was_open
         };
-        let (pop, picked) =
-            file_path_menu(ui, &menu_t, &menu_id, &mut open, FilePathMenuActions::all());
+        let (pop, picked) = file_path_menu(ui, t, &menu_id, &mut open, FilePathMenuActions::all());
         if let Some(action) = picked {
             match action {
                 FilePathAction::RevealInFileManager => out.push(Action::RevealPath(f.path.clone())),
@@ -477,7 +475,6 @@ fn appearance(
         ("Theme", hstrip([preset_el, reset.el])),
         ("Tint", htight([tint_well, tint_readout])),
     ];
-    let menu_t = ui::menu(t);
     for (key, label_text) in TOKENS {
         let id = format!("theme-{key}");
         let Some(mut color) = look.get(key) else {
@@ -486,7 +483,7 @@ fn appearance(
         let was_open = app.view.menu.as_deref() == Some(id.as_str());
         let (swatch, clicked) = color_swatch(ui, t, &id, color, was_open);
         let mut open = if clicked { !was_open } else { was_open };
-        let (pop, changed) = color_picker_popup(ui, &menu_t, &id, &id, &mut open, &mut color);
+        let (pop, changed) = color_picker_popup(ui, t, &id, &id, &mut open, &mut color);
         if changed {
             look.set(key, color);
         }
@@ -733,15 +730,17 @@ fn diagnostics(app: &App, parts: usize) -> DiagnosticsModal<'static> {
 }
 
 /// The open surface over the editor.
-pub(super) fn surface(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> Option<El> {
+pub(super) fn surface(
+    ui: &mut Ui,
+    t: &morf_kit::Tokens,
+    app: &mut App,
+    out: &mut Vec<Action>,
+) -> Option<El> {
     let mut shell = std::mem::take(&mut app.shell);
     shell.settings.common.ui_scale_choices.clear();
     ui.local::<ActiveSettingsTab>("kontra.settings.tab").0 = shell.settings.active_tab;
     let parts = app.parts.len();
-    let t = app.look.kit();
-    let el = shell.show(ui, &ui::dialog(&t), |ui, modal| {
-        page(ui, app, parts, modal, out)
-    });
+    let el = shell.show(ui, t, |ui, modal| page(ui, app, parts, modal, out));
     app.shell = shell;
     el
 }
@@ -784,12 +783,17 @@ pub(super) fn modal_sheet(
 }
 
 /// The open preset sheet: Save, Rename or Delete.
-pub(super) fn sheet(ui: &mut Ui, app: &mut App, which: Sheet, out: &mut Vec<Action>) -> El {
-    let t = app.look.kit();
+pub(super) fn sheet(
+    ui: &mut Ui,
+    t: &morf_kit::Tokens,
+    app: &mut App,
+    which: Sheet,
+    out: &mut Vec<Action>,
+) -> El {
     let had_menu = app.view.menu.is_some();
     let (Sheet::SavePreset(n) | Sheet::RenamePreset(n) | Sheet::DeletePreset(n)) = which;
-    let (title, content) = super::preset::sheet(ui, app, n, which, out);
-    let r = modal_sheet(ui, &t, "sheet", title, content);
+    let (title, content) = super::preset::sheet(ui, t, app, n, which, out);
+    let r = modal_sheet(ui, t, "sheet", title, content);
     if r.changed && (!had_menu || activated(ui, "sheet-close")) {
         app.view.sheet = None;
     }

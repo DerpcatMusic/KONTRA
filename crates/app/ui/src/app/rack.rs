@@ -33,12 +33,6 @@ fn dropped_on_rack(ui: &mut Ui, out: &mut Vec<Action>) {
     }
 }
 
-fn flat_swatch(t: &morf_kit::Tokens, color: Color) -> El {
-    let mut flat = t.clone();
-    flat.stroke.hairline = 0.0;
-    morf_kit::swatch(&flat, color).radius(0)
-}
-
 /// Compact left-rail rack list: stable slot numbers, name, mini activity, S/M,
 /// and display-only reorder controls (never altering host slot, MIDI, or automation identity).
 pub(super) fn parts_rail(
@@ -123,7 +117,7 @@ pub(super) fn parts_rail(
         };
         let playing = p.level.first().is_some_and(|l| l.iter().any(|&l| l > 0.));
         let dot = if playing {
-            flat_swatch(t, part_color(slot)).size(MARK * 2., MARK * 2.)
+            ui::flat_swatch(part_color(slot)).size(MARK * 2., MARK * 2.)
         } else {
             morf_kit::dot(t, Tone::Raised).size(MARK * 2., MARK * 2.)
         }
@@ -195,7 +189,7 @@ pub(super) fn parts_rail(
             end.push(d);
         }
         end.push(sm);
-        let edge = flat_swatch(t, part_color(slot)).w(MARK).h(ROW).shrink(0);
+        let edge = ui::flat_swatch(part_color(slot)).w(MARK).h(ROW).shrink(0);
         let plane = if selected {
             Plane::Control
         } else {
@@ -240,8 +234,7 @@ pub(super) fn parts_rail(
     .id("parts-rail-panel")
 }
 
-pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
-    let t = app.look.kit();
+pub(super) fn view(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, out: &mut Vec<Action>) -> El {
     if app.parts.is_empty() && app.loading != Some(super::Loading::New) {
         if app.single {
             let detail = app
@@ -266,7 +259,7 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         let open_browse = (app.view.selection.left_rail != LeftRail::Browse).then(|| {
             let btn = ui::press(
                 ui,
-                &t,
+                t,
                 "rack-open-browse",
                 Some(Icon::Search),
                 "Browse instruments",
@@ -338,7 +331,7 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             .is_some_and(|p| Stage::of(p) == Stage::Face);
         // A lone instrument's face is all there is; without one its stages still need their strip.
         let shows_tabs = open && !(app.single && faced);
-        let edge = flat_swatch(&t, part_color(slot))
+        let edge = ui::flat_swatch(part_color(slot))
             .w(MARK)
             .h(Len::Pct(100.))
             .shrink(0);
@@ -350,24 +343,24 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             ROW
         };
         if in_edit {
-            let tab_bar = tabs(ui, &t, app, n, out).h(TABS).shrink(1).min_w(0);
+            let tab_bar = tabs(ui, t, app, n, out).h(TABS).shrink(1).min_w(0);
             strips.push(
                 band(
-                    &t,
+                    t,
                     htight([edge, tab_bar.grow(1).min_w(0)]).align(Align::Stretch),
                     None,
                     TABS,
                 )
-                .when(over, |e| ui::framed(&t, e))
+                .when(over, |e| ui::framed(t, e))
                 .id(id),
             );
         } else {
-            let head = header(ui, &t, app, n, out).h(ROW).shrink(1).min_w(0);
+            let head = header(ui, t, app, n, out).h(ROW).shrink(1).min_w(0);
             let head = if shows_tabs {
                 let tab_bar = ui::region(
-                    &t,
+                    t,
                     Plane::Sidebar,
-                    tabs(ui, &t, app, n, out).h(TABS).shrink(1).min_w(0),
+                    tabs(ui, t, app, n, out).h(TABS).shrink(1).min_w(0),
                 )
                 .h(TABS)
                 .shrink(0);
@@ -377,19 +370,19 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             };
             strips.push(
                 band(
-                    &t,
+                    t,
                     htight([edge, head.grow(1).min_w(0)]).align(Align::Stretch),
                     cover,
                     tall,
                 )
-                .when(over, |e| ui::framed(&t, e))
+                .when(over, |e| ui::framed(t, e))
                 .id(id),
             );
         }
         let has_warning = app.parts.get(n).is_some_and(Part::has_health_warning);
         let banner_h = if has_warning {
-            strips.push(morf_kit::rule(&t));
-            strips.push(warning_banner(ui, &t, app, n, out));
+            strips.push(morf_kit::rule(t));
+            strips.push(warning_banner(ui, t, app, n, out));
             CONTROL + HAIR
         } else {
             0.
@@ -403,6 +396,7 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             };
             let body = part::view(
                 ui,
+                t,
                 p,
                 n,
                 (room, f64::from(below)),
@@ -417,22 +411,22 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             }
         }
         if compare {
-            strips.push(morf_kit::rule(&t));
+            strips.push(morf_kit::rule(t));
         }
     }
     dropped_on_rack(ui, out);
     if app.loading == Some(super::Loading::New) {
-        let stripe = ui::region(&t, Plane::Control, row![])
+        let stripe = ui::region(t, Plane::Control, row![])
             .w(MARK)
             .h(Len::Pct(100.))
             .shrink(0);
         strips.push(band(
-            &t,
-            hstrip([stripe, chip(&t, app.load_progress)]),
+            t,
+            hstrip([stripe, chip(t, app.load_progress)]),
             None,
             ROW,
         ));
-        strips.push(morf_kit::rule(&t));
+        strips.push(morf_kit::rule(t));
     }
     if compare {
         col(strips).scroll().min_h(0).w(Len::Pct(100.)).id("rack")
@@ -629,7 +623,9 @@ fn midi_channels() -> &'static [String] {
 
 fn header(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
     let id = |what: &str| format!("part-{n}-{what}");
-    let tempo_el = app.single.then(|| super::tempo(ui, app, &id("tempo"), out));
+    let tempo_el = app
+        .single
+        .then(|| super::tempo(ui, t, app, &id("tempo"), out));
     let output = output(ui, t, app, n, id("output"), out);
     let loading = app.loading == Some(super::Loading::Part(n));
     let progress = app.load_progress;
@@ -807,7 +803,7 @@ fn header(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, n: usize, out: &mut 
     let solo_mute = solo_mute(ui, t, p, n, &id("sm"), out);
     let playing = p.level.first().is_some_and(|l| l.iter().any(|&l| l > 0.));
     let dot = if playing {
-        flat_swatch(t, part_color(slot)).size(MARK * 2., MARK * 2.)
+        ui::flat_swatch(part_color(slot)).size(MARK * 2., MARK * 2.)
     } else {
         morf_kit::dot(t, Tone::Raised).size(MARK * 2., MARK * 2.)
     }
@@ -1017,7 +1013,7 @@ fn tabs(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, n: usize, out: &mut Ve
             items.push(ui::text(t, label, TextSize::Caption, TextTone::Secondary).shrink(0));
         }
     }
-    let editing = (stage == Stage::Edit).then(|| super::editor::strip(ui, p, n, view, out));
+    let editing = (stage == Stage::Edit).then(|| super::editor::strip(ui, t, p, n, view, out));
     let (views, edits) = editing.unzip();
     if let Some(views) = views {
         items.extend([

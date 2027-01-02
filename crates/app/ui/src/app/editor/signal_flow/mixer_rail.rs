@@ -8,7 +8,7 @@ use super::super::fx_stack::{MAX_SLOTS, is_loaded};
 use super::*;
 use crate::app::mixer::strip::StripEvents;
 
-const WIDTH: f32 = CONTROL * 5.5;
+const WIDTH: f32 = CONTROL * 6.0;
 
 #[derive(Default)]
 struct Rail {
@@ -572,7 +572,7 @@ fn devices(
                 && *target == slot
                 && state.open
             {
-                let kinds = effect_catalog(snap);
+                let kinds = effect_catalog(Some(snap));
                 let (popup, choice) = ui::effect_picker(ui, t, &anchor, state, &kinds);
                 overlays.push(popup);
                 if let Some(kind) = choice.and_then(|i| kinds.get(i)) {

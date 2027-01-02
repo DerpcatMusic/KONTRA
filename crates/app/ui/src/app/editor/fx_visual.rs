@@ -122,23 +122,33 @@ const FAMILY_WORDS: [(&str, &[&str]); 7] = [
 /// The one family an effect stands under in every picker.
 #[must_use]
 pub(in crate::app) fn effect_family(kind: &str) -> &'static str {
-    let k = kind.to_ascii_lowercase();
-    if k.split(|c: char| !c.is_alphanumeric()).any(|w| w == "eq") {
+    if kind
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| w.eq_ignore_ascii_case("eq"))
+    {
         return "EQ";
     }
-    if ["lp ", "hp ", "bp "].iter().any(|p| k.starts_with(p)) {
+    if let (Some(prefix), Some(&b' ')) = (kind.as_bytes().get(..2), kind.as_bytes().get(2))
+        && (prefix.eq_ignore_ascii_case(b"lp")
+            || prefix.eq_ignore_ascii_case(b"hp")
+            || prefix.eq_ignore_ascii_case(b"bp"))
+    {
         return "Filter";
     }
     // "Combo Reverb" is a reverb and "Comb" is not a compressor.
-    if k == "comb" {
+    if kind.eq_ignore_ascii_case("comb") {
         return "Modulation";
     }
-    if k.contains("reverb") {
+    if super::widgets::contains_ascii_ci(kind, "reverb") {
         return "Space";
     }
     FAMILY_WORDS
         .iter()
-        .find(|(_, words)| words.iter().any(|w| k.contains(w)))
+        .find(|(_, words)| {
+            words
+                .iter()
+                .any(|w| super::widgets::contains_ascii_ci(kind, w))
+        })
         .map_or("Utility", |(family, _)| family)
 }
 
@@ -215,7 +225,7 @@ const NODE_KEY: u16 = 0x80;
 const WHEEL_KEY: u16 = 0x40;
 
 /// The narrowest a parameter gets.
-const CELL_W: f32 = CONTROL * 4.5;
+const CELL_W: f32 = CONTROL * 5.75;
 const CURVE_SAMPLES: usize = 240;
 const HZ: (f64, f64) = (20.0, 20_000.0);
 const EQ_DB: f64 = 24.0;
@@ -274,13 +284,13 @@ struct Node<'n> {
     reset: Vec<(u16, f32)>,
 }
 
-impl Editor<'_, '_> {
-    fn find(&self, name: &str) -> Option<EditorParam> {
-        self.fx.params.iter().find(|p| p.name == name).cloned()
+impl<'a> Editor<'a, '_> {
+    fn find(&self, name: &str) -> Option<&'a EditorParam> {
+        self.fx.params.iter().find(|p| p.name == name)
     }
 
-    fn by_id(&self, id: u16) -> Option<EditorParam> {
-        self.fx.params.iter().find(|p| p.id == id).cloned()
+    fn by_id(&self, id: u16) -> Option<&'a EditorParam> {
+        self.fx.params.iter().find(|p| p.id == id)
     }
 
     fn ink(&self) -> Color {
@@ -403,7 +413,10 @@ impl Editor<'_, '_> {
     }
 
     /// The bands of an EQ, `(frequency, gain, Q)`. A console EQ has no Q.
-    fn bands(&self, console: bool) -> Option<Vec<(EditorParam, EditorParam, Option<EditorParam>)>> {
+    fn bands(
+        &self,
+        console: bool,
+    ) -> Option<Vec<(&'a EditorParam, &'a EditorParam, Option<&'a EditorParam>)>> {
         (0..4u16)
             .map(|b| {
                 let n = if console { 2 } else { 3 };
@@ -419,7 +432,7 @@ impl Editor<'_, '_> {
 
     fn eq(&mut self, shapes: [EditorBandShape; 4], console: bool) -> Option<El> {
         let bands = self.bands(console)?;
-        let passes: Vec<EditorParam> = if console {
+        let passes: Vec<&'a EditorParam> = if console {
             [8, 9].into_iter().filter_map(|id| self.by_id(id)).collect()
         } else {
             Vec::new()
@@ -990,23 +1003,22 @@ impl Editor<'_, '_> {
             return self.fields(cells);
         }
         let key = keys(self.fx);
-        let of = |on: bool| {
-            self.fx
-                .params
-                .iter()
-                .filter(|p| key.contains(&p.id) == on)
-                .cloned()
-                .collect::<Vec<_>>()
-        };
-        let (shown, rest) = (of(true), of(false));
-        let mut cells: Vec<El> = shown.iter().map(|p| self.cell(p, &p.name)).collect();
-        if !rest.is_empty() {
+        let mut cells: Vec<El> = Vec::with_capacity(self.fx.params.len() + 1);
+        let mut has_rest = false;
+        for p in &self.fx.params {
+            if key.contains(&p.id) {
+                cells.push(self.cell(p, &p.name));
+            } else {
+                has_rest = true;
+            }
+        }
+        if has_rest {
             if self.local.more {
-                cells.extend(
-                    rest.iter()
-                        .map(|p| self.cell(p, &p.name))
-                        .collect::<Vec<_>>(),
-                );
+                for p in &self.fx.params {
+                    if !key.contains(&p.id) {
+                        cells.push(self.cell(p, &p.name));
+                    }
+                }
             }
             cells.push(self.more());
         }
@@ -1065,13 +1077,13 @@ impl Editor<'_, '_> {
             let p = self.by_id(if pass == 0 { 8 } else { 9 })?;
             cells.push(self.heading(pass_name(pass).to_owned()));
             let reading = EditorParam {
-                display: pass_reading(pass, &p),
-                ..p
+                display: pass_reading(pass, p),
+                ..p.clone()
             };
             cells.push(self.cell(&reading, "Freq"));
         }
         if let Some(out) = self.find("Output") {
-            cells.push(self.cell(&out, "Out"));
+            cells.push(self.cell(out, "Out"));
         }
         Some(cells)
     }
@@ -1081,20 +1093,13 @@ impl Editor<'_, '_> {
         let thr = self.find(&format!("{band} Thr"))?;
         let gain = self.find(&format!("{band} Gain"))?;
         let mut cells = vec![self.heading(format!("{band} band"))];
-        cells.push(self.cell(&thr, "Threshold"));
-        cells.push(self.cell(&gain, "Gain"));
-        let rest: Vec<EditorParam> = self
-            .fx
-            .params
-            .iter()
-            .filter(|p| {
-                !p.name.ends_with(" Thr") && !p.name.ends_with(" Gain") || p.name == "Up Thr"
-            })
-            .cloned()
-            .collect();
+        cells.push(self.cell(thr, "Threshold"));
+        cells.push(self.cell(gain, "Gain"));
         if self.local.more {
-            for p in &rest {
-                cells.push(self.cell(p, &p.name));
+            for p in &self.fx.params {
+                if !p.name.ends_with(" Thr") && !p.name.ends_with(" Gain") || p.name == "Up Thr" {
+                    cells.push(self.cell(p, &p.name));
+                }
             }
         }
         cells.push(self.more());
@@ -1178,15 +1183,17 @@ pub(in crate::app) fn param_cell(
     let kind = param_kind(&p.name, &readout);
     let bipolar = kind == ParamKind::Bar && p.taper.range().0 < 0.0;
     let mut val = f64::from(p.norm);
+    let parseable = p.taper != EditorTaper::Unit || p.display.ends_with('%');
+    let taper = p.taper;
+    let fallback_unit = parseable.then(|| split_unit(&p.display));
     let changed = {
-        let typed = p.clone();
         let mut sv = ScalarValue::new(format!("{id}-p-{}", p.id), &mut val, 0.0..=1.0)
             .label(name.to_owned())
             .default(f64::from(p.default_norm))
             .bipolar(bipolar)
             .format_with(move |_| readout.clone());
-        sv = if p.taper != EditorTaper::Unit || p.display.ends_with('%') {
-            sv.parse_with(move |s| typed_norm(&typed, s))
+        sv = if let Some(unit) = fallback_unit {
+            sv.parse_with(move |s| typed_norm(taper, &unit, s))
         } else {
             sv.no_parse()
         };
@@ -1195,28 +1202,35 @@ pub(in crate::app) fn param_cell(
     (changed.el, changed.changed.then_some(val as f32))
 }
 
+fn split_num_unit(s: &str) -> (&str, &str) {
+    let s = s.trim();
+    let end = s
+        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+')))
+        .unwrap_or(s.len());
+    s.split_at_checked(end)
+        .map_or((s, ""), |(n, u)| (n, u.trim()))
+}
+
+fn split_unit(display: &str) -> String {
+    split_num_unit(display).1.to_ascii_lowercase()
+}
+
 /// The normalized value of what was typed into `p`: a number in the unit shown, or with its own.
-fn typed_norm(p: &EditorParam, s: &str) -> Option<f64> {
-    let split = |s: &str| {
-        let s = s.trim().to_ascii_lowercase();
-        let end = s
-            .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+')))
-            .unwrap_or(s.len());
-        (s[..end].to_owned(), s[end..].trim().to_owned())
-    };
-    let (number, unit) = split(s);
-    let unit = if unit.is_empty() {
-        split(&p.display).1
+fn typed_norm(taper: EditorTaper, fallback_unit: &str, s: &str) -> Option<f64> {
+    let (number, unit) = split_num_unit(s);
+    let unit = if unit.is_empty() { fallback_unit } else { unit };
+    let scale = if unit.eq_ignore_ascii_case("k")
+        || unit.eq_ignore_ascii_case("khz")
+        || unit.eq_ignore_ascii_case("s")
+    {
+        1000.0
+    } else if unit == "%" {
+        0.01
     } else {
-        unit
-    };
-    let scale = match unit.as_str() {
-        "k" | "khz" | "s" => 1000.0,
-        "%" => 0.01,
-        _ => 1.0,
+        1.0
     };
     let phys = number.parse::<f32>().ok()? * scale;
-    Some(f64::from(p.taper.norm(phys)))
+    Some(f64::from(taper.norm(phys)))
 }
 
 /// A level in dB, a spoken value (Hz, ms, a ratio, a Q), or a share.
@@ -1421,7 +1435,10 @@ mod tests {
             },
             ..EditorParam::default()
         };
-        let hz = |s: &str| typed_norm(&cutoff, s).map(|n| cutoff.taper.phys(n as f32).round());
+        let unit = split_unit(&cutoff.display);
+        let hz = |s: &str| {
+            typed_norm(cutoff.taper, &unit, s).map(|n| cutoff.taper.phys(n as f32).round())
+        };
         assert_eq!(hz("1.5"), Some(1500.0));
         assert_eq!(hz("300 Hz"), Some(300.0));
         assert_eq!(hz("3k"), Some(3000.0));

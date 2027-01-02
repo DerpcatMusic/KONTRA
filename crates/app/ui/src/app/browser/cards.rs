@@ -14,12 +14,6 @@ pub(super) fn amber() -> Color {
     palette(LookSet::Kontra).star
 }
 
-fn flat_swatch(t: &morf_kit::Tokens, color: Color) -> El {
-    let mut flat = t.clone();
-    flat.stroke.hairline = 0.0;
-    morf_kit::swatch(&flat, color).radius(0)
-}
-
 pub(super) const FOLDER: f32 = CONTROL + NOTCH;
 /// A compact library row, its picture edge to edge.
 pub(super) const LIBRARY_ROW: f32 = CONTROL + NOTCH;
@@ -29,7 +23,7 @@ const COVERS: usize = 4;
 
 fn selection_mark(t: &morf_kit::Tokens, width: f32, on: bool) -> El {
     if on {
-        flat_swatch(t, t.tone(Tone::Accent))
+        ui::flat_swatch(t.tone(Tone::Accent))
             .w(width)
             .h(Len::Pct(100.))
     } else {

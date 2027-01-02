@@ -42,7 +42,12 @@ enum PartHeaderCtxAction {
 
 /// Right-click context menu for loaded Part headers (`part-{n}-band` and its controls),
 /// offering `Open File Location` (when `part.file_path` is known) plus part actions.
-pub(super) fn header_context_menu(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> Option<El> {
+pub(super) fn header_context_menu(
+    ui: &mut Ui,
+    t: &morf_kit::Tokens,
+    app: &mut App,
+    out: &mut Vec<Action>,
+) -> Option<El> {
     for n in 0..app.parts.len() {
         let slot = super::selection::slot_id_of(&app.parts, n);
         let mut hit = [
@@ -118,16 +123,8 @@ pub(super) fn header_context_menu(ui: &mut Ui, app: &mut App, out: &mut Vec<Acti
         rows.push(separator());
         rows.push(item("Remove", PartHeaderCtxAction::Remove(part_idx)));
     }
-    let t = kontra_design::kit();
-    let (el, picked) = context_menu(
-        ui,
-        &ui::menu(&t),
-        "part-header-ctx-menu",
-        pos,
-        &mut open,
-        rows,
-    );
-    let el = ui::frame_menu(&t, el);
+    let (el, picked) = context_menu(ui, t, "part-header-ctx-menu", pos, &mut open, rows);
+    let el = ui::frame_menu(t, el);
     if let Some(action) = picked {
         match action {
             PartHeaderCtxAction::Reveal(path) => out.push(Action::RevealPath(path)),
@@ -223,7 +220,7 @@ fn build_cc_learn_menu(
         .map(|(i, lbl)| item(lbl.clone(), i));
     let (el, picked) = context_menu(
         ui,
-        &ui::menu(t),
+        t,
         &menu_id,
         Point::new(mx as f32, my as f32),
         &mut open,
@@ -299,8 +296,10 @@ pub(super) fn open_in_editor(p: &mut Part, v: &mut View) {
 
 /// `room`: the width and height the rack has for a library's view (0 while unknown).
 #[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn view(
     ui: &mut Ui,
+    t: &morf_kit::Tokens,
     p: &mut Part,
     n: usize,
     room: (f64, f64),
@@ -311,7 +310,6 @@ pub(super) fn view(
     let stage = Stage::of(p);
     let el = match (stage, &mut p.face) {
         (Stage::Face, Some(face)) => {
-            let t = kontra_design::kit();
             let look = p.look.unwrap_or(v.face_look);
             if ample::is_ample(&face.tree) {
                 if look == kontra_ui_model::Presentation::Kontra {
@@ -326,7 +324,7 @@ pub(super) fn view(
                     let sent = out.len();
                     let el = ample::view(
                         ui,
-                        &t,
+                        t,
                         &p.name,
                         p.mute,
                         n,
@@ -387,7 +385,7 @@ pub(super) fn view(
                 let bar_h = CONTROL + TIGHT;
                 Some(
                     ui::region(
-                        &t,
+                        t,
                         Plane::Sidebar,
                         htight(slot_tabs).pad((SPACE, 0.)).h(bar_h),
                     )
@@ -507,8 +505,8 @@ pub(super) fn view(
                         state: &mut drum,
                         out,
                     };
-                    let menu = bench.context_menu(ui, &t);
-                    (Some(bench.dock(ui, &t, &drums)), menu)
+                    let menu = bench.context_menu(ui, t);
+                    (Some(bench.dock(ui, t, &drums)), menu)
                 }
                 None => (None, None),
             };
@@ -519,7 +517,7 @@ pub(super) fn view(
             *ui.local::<DrumState>(state_id.as_str()) = drum;
             let learn_popup = build_cc_learn_menu(
                 ui,
-                &t,
+                t,
                 n,
                 &face.tree,
                 &p.cc_learn_armed,
@@ -636,18 +634,18 @@ pub(super) fn view(
                     }
                 }
             };
-            let stage = ui::region(&t, Plane::Stage, face_body.pad(pad));
+            let stage = ui::region(t, Plane::Stage, face_body.pad(pad));
             match (perf_strip, dock) {
-                (Some(strip), Some(dock)) => ui::down(&t, [strip, stage, dock]),
-                (Some(strip), None) => ui::down(&t, [strip, stage]),
-                (None, Some(dock)) => ui::down(&t, [stage, dock]),
+                (Some(strip), Some(dock)) => ui::down(t, [strip, stage, dock]),
+                (Some(strip), None) => ui::down(t, [strip, stage]),
+                (None, Some(dock)) => ui::down(t, [stage, dock]),
                 (None, None) => stage,
             }
         }
-        (Stage::Edit, _) => super::editor::view(ui, p, n, room.1 as f32, v, out),
+        (Stage::Edit, _) => super::editor::view(ui, t, p, n, room.1 as f32, v, out),
         // Clear of the rack's scroll thumb, as the editor's pane is.
         (Stage::Face | Stage::Play, _) => {
-            super::sound::view(ui, p, n, v, out).pad(edges(0., SPACE, 0., 0.))
+            super::sound::view(ui, t, p, n, v, out).pad(edges(0., SPACE, 0., 0.))
         }
     };
     el.w(Len::Pct(100.))
@@ -1040,7 +1038,7 @@ impl DrumBench<'_> {
 
         let mut open = true;
         let id = format!("part-{}-drum-menu", self.n);
-        let (el, picked) = context_menu(ui, &ui::menu(t), id, at, &mut open, rows);
+        let (el, picked) = context_menu(ui, t, id, at, &mut open, rows);
         if let Some(act) = picked {
             self.run(act);
         }
@@ -1395,7 +1393,7 @@ pub(super) fn articulations(
             if open {
                 let (menu_el, chosen) = action_menu_at(
                     ui,
-                    &ui::menu(t),
+                    t,
                     &more_id,
                     MenuPlace::default(),
                     &mut open,
@@ -1577,10 +1575,12 @@ mod tests {
         let mut ui = crate::ui();
         let mut view_state = View::default();
         let mut out = Vec::new();
+        let t = kontra_design::Look::GRAPHITE.kit();
         let mut p_no_meter = make_part(false);
         ui.begin_frame(Input::default(), ViewSize::new(600., 400.), 1. / 60.);
         let _el = super::view(
             &mut ui,
+            &t,
             &mut p_no_meter,
             0,
             (600., 400.),
@@ -1598,6 +1598,7 @@ mod tests {
         ui2.begin_frame(Input::default(), ViewSize::new(600., 400.), 1. / 60.);
         let _el2 = super::view(
             &mut ui2,
+            &t,
             &mut p_with_meter,
             0,
             (600., 400.),
@@ -1649,10 +1650,11 @@ mod tests {
         let (mut state, mut out) = (View::default(), Vec::new());
         let before = part.face.as_ref().map(|f| f.gesture.content_rev());
         let mut bench = morf_kit::testing::Bench::new((1000., 700.));
+        let t = kontra_design::Look::GRAPHITE.kit();
         let mut build = |ui: &mut morf::prelude::Ui| {
             let room = (1000., 700.);
             stack([super::view(
-                ui, &mut part, 0, room, true, &mut state, &mut out,
+                ui, &t, &mut part, 0, room, true, &mut state, &mut out,
             )])
         };
         bench.frame(Input::default(), &mut build);

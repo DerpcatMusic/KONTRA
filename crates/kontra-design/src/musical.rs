@@ -11,7 +11,7 @@ use crate::layout::{Response, a11y_role, hhair, on_plane, place_at, pointer_loca
 use crate::tokens::{
     CONTROL, HAIR, LookSet, MARK, NOTCH, Palette, SMALL, SPACE, TIGHT, edges, fade_color,
     key_black_border, key_black_held, key_label_on, key_tint, kit, linear_alpha, palette,
-    resolve_fill, tint_key,
+    resolve_fill, tint_key, with_kit,
 };
 
 const BLACK: [bool; 12] = [
@@ -481,10 +481,10 @@ pub fn mapping_grid_ranged(
     };
 
     let pal = palette(LookSet::Kontra);
-    let t = kit();
+    let (well_color, hair_color) = with_kit(|t| (t.tone(Tone::Well), t.tone(Tone::Hairline)));
     let mut layers = Vec::with_capacity(zones.len() + 2);
     layers.push(
-        plate(t.tone(Tone::Well), [])
+        plate(well_color, [])
             .w(Len::Fill)
             .h(Len::Fill)
             .pass_through(),
@@ -496,12 +496,7 @@ pub fn mapping_grid_ranged(
             .flat_map(|o| {
                 let mut cell = vec![spacer().flex(1.0)];
                 if o + 1 < octaves {
-                    cell.push(
-                        plate(t.tone(Tone::Hairline), [])
-                            .w(HAIR)
-                            .h(Len::Fill)
-                            .pass_through(),
-                    );
+                    cell.push(plate(hair_color, []).w(HAIR).h(Len::Fill).pass_through());
                 }
                 cell
             })

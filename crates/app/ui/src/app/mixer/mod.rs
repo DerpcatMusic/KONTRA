@@ -28,8 +28,10 @@ pub(super) const LED_BOX_W: f32 = TIGHT + NOTCH;
 const STRIP_W: f32 = TEXT * 6.0;
 /// Where the strips overflow the dock, so that more of them stay in view.
 const STRIP_TIGHT_W: f32 = TEXT * 5.5;
-/// Instrument part strip width.
-const PART_W: f32 = TEXT * 4.5;
+/// Instrument part strip width — fits full instrument names without mid-word clipping.
+const PART_W: f32 = TEXT * 6.5;
+/// Compact instrument part strip width when strips overflow the dock.
+const PART_TIGHT_W: f32 = TEXT * 5.0;
 /// Master is a strip with the dB scale beside its meter.
 const MASTER_W: f32 = STRIP_W + DB_SCALE_W + HAIR;
 const WIDE_EXTRA: f32 = TEXT * 1.5;
@@ -72,14 +74,7 @@ pub(super) fn run_action_menu<M>(
     if !open {
         return (None, None);
     }
-    let (el, picked) = action_menu_at(
-        ui,
-        &ui::menu(t),
-        anchor_id,
-        MenuPlace::default(),
-        &mut open,
-        items(),
-    );
+    let (el, picked) = action_menu_at(ui, t, anchor_id, MenuPlace::default(), &mut open, items());
     if !open {
         *menu = None;
         return (None, picked);
@@ -105,7 +100,7 @@ impl Layout {
     fn new(wide: bool, content_h: f32, max_fx_h: f32, lane: f32) -> Self {
         let extra = if wide { WIDE_EXTRA } else { 0.0 };
         let strip_w = extra + if lane > 0.0 { STRIP_TIGHT_W } else { STRIP_W };
-        let part_w = PART_W + extra;
+        let part_w = extra + if lane > 0.0 { PART_TIGHT_W } else { PART_W };
         let master_w = MASTER_W + extra;
         Self {
             content_h,
@@ -133,13 +128,17 @@ impl Layout {
 }
 
 /// Docked mixer resize handle, panel, and hoisted overlays.
-pub(super) fn dock(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> Option<(El, El, Vec<El>)> {
+pub(super) fn dock(
+    ui: &mut Ui,
+    t: &Tokens,
+    app: &mut App,
+    out: &mut Vec<Action>,
+) -> Option<(El, El, Vec<El>)> {
     if !app.view.mixer_open {
         app.view.open_fx = None;
         fx_bay::clear_picker(ui);
         return None;
     }
-    let t = app.look.kit();
     let patch_max = app
         .parts
         .iter()
@@ -196,7 +195,7 @@ pub(super) fn dock(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> Option<
     let mut h = before;
     let handle = splitter("mixer-edge", &mut h, Edge::Bottom, min_h..=max_h)
         .default_size(default_h)
-        .el(ui, &t)
+        .el(ui, t)
         .tip("Drag to resize the mixer, double-click to reset");
     if ui.double_click("mixer-edge") {
         app.view.mixer_height = 0.0;
@@ -208,7 +207,7 @@ pub(super) fn dock(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> Option<
     let content_h = (target.unwrap_or(default_h) - chrome).max(max_fx_h + METER_MIN_H);
     let lay = Layout::new(app.view.mixer_wide, content_h, max_fx_h, lane);
     let mut overlays = Vec::new();
-    let panel = ui::region(&t, Plane::Stage, view(ui, &t, app, lay, &mut overlays, out))
+    let panel = ui::region(t, Plane::Stage, view(ui, t, app, lay, &mut overlays, out))
         .w(Len::Pct(100.))
         .when(target.is_some(), |e| e.min_h(target.unwrap_or(min_h)))
         .max_h(max_h)
@@ -413,10 +412,10 @@ fn view(
 /// Returns `(workspace_body, overlays)` so top-level `app.rs` paints strip/FX popups above floating FX cards.
 pub(in crate::app) fn workspace(
     ui: &mut Ui,
+    t: &Tokens,
     app: &mut App,
     out: &mut Vec<Action>,
 ) -> (El, Vec<El>) {
-    let t = app.look.kit();
     let patch_max = app
         .parts
         .iter()
@@ -448,7 +447,7 @@ pub(in crate::app) fn workspace(
     let lay = Layout::new(app.view.mixer_wide, content_h, max_fx_h, 0.0);
 
     let mut overlays = Vec::new();
-    let console_el = ui::region(&t, Plane::Stage, view(ui, &t, app, lay, &mut overlays, out))
+    let console_el = ui::region(t, Plane::Stage, view(ui, t, app, lay, &mut overlays, out))
         .grow(1.0)
         .min_w(0);
 
@@ -482,7 +481,7 @@ pub(in crate::app) fn workspace(
         let mut wb = std::mem::take(ui.local::<super::editor::WorkbenchUiState>(&wb_id));
         let (insp, picker) = super::editor::fx_chain::rack_inspector(
             ui,
-            &t,
+            t,
             &snap,
             part_idx,
             &mut app.view.editor_selection,
@@ -492,12 +491,12 @@ pub(in crate::app) fn workspace(
         );
         *ui.local::<super::editor::WorkbenchUiState>(&wb_id) = wb;
         overlays.push(picker);
-        let insp_pane = ui::region(&t, Plane::Sidebar, insp)
+        let insp_pane = ui::region(t, Plane::Sidebar, insp)
             .w(Len::Pct(36.0))
             .min_w(CONTROL * 13.0)
             .shrink(0)
             .id("mix-fx-inspector");
-        ui::across(&t, [console_el, insp_pane]).w(Len::Pct(100.))
+        ui::across(t, [console_el, insp_pane]).w(Len::Pct(100.))
     } else {
         console_el
     };

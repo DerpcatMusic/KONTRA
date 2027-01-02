@@ -12,7 +12,9 @@ use morf_kit_entry::EntryOpts;
 
 use crate::icons::{Icon, glyph};
 use crate::layout::{Response, a11y_button, activated, focus_ring, hhair};
-use crate::tokens::{CONTROL, HAIR, INSET, SPACE, TEXT, TIGHT, ink, kit, secondary, warning};
+use crate::tokens::{
+    CONTROL, HAIR, INSET, SPACE, TEXT, TIGHT, ink, secondary, warning, with_kit, with_kit_nudge,
+};
 
 /// Canonical KONTRA rotary knob style: machined tactile cylinder cap with thick flat-butt
 /// outer value ring, tight recessed moat, recessed pointer groove, and readout-above-label captions.
@@ -299,28 +301,24 @@ pub(crate) fn control_emph(active: bool) -> Emphasis {
 
 /// Applies shared KONTRA interactive control chrome via `morf_kit::Skin::control`.
 pub(crate) fn control_chrome(ui: &mut Ui, id: Id, el: El, emphasis: Emphasis, a11y: A11y) -> El {
-    let t = kit();
-    let (h, p, focused) = (
-        morf_kit::hover(ui, &t, id),
-        morf_kit::press(ui, &t, id),
-        ui.focus_visible(id.as_str()),
-    );
-    let state = if focused {
-        morf_kit::plane::State::FOCUS_VISIBLE
-    } else {
-        morf_kit::plane::State::NONE
-    };
-    focus_ring(
+    let focused = ui.focus_visible(id.as_str());
+    let styled = with_kit(|t| {
+        let (h, p) = (morf_kit::hover(ui, t, id), morf_kit::press(ui, t, id));
+        let state = if focused {
+            morf_kit::plane::State::FOCUS_VISIBLE
+        } else {
+            morf_kit::plane::State::NONE
+        };
         Skin::control(emphasis)
             .state(state)
             .hover(h)
             .press(p)
-            .apply(&t, el)
+            .apply(t, el)
             .control(a11y)
             .shrink(0)
-            .id(id),
-        focused,
-    )
+            .id(id)
+    });
+    focus_ring(styled, focused)
 }
 
 /// Standard KONTRA flat borderless action button.
@@ -328,14 +326,14 @@ pub fn button(ui: &mut Ui, id: impl Into<Id>, label_text: &str, on: bool) -> Res
     let id = id.into();
     let changed = activated(ui, id.as_str());
     let tone = control_tone(ui, id.as_str(), on);
-    let el = row![
-        label(&kit(), label_text)
+    let el = row![with_kit(|t| {
+        label(t, label_text)
             .ty(Type::Label)
             .tone(tone)
             .el()
             .lines(1)
             .min_w(0)
-    ]
+    })]
     .align(Align::Center)
     .justify(Justify::Center)
     .pad((SPACE, 0.0))
@@ -358,12 +356,13 @@ pub fn icon_button(
     if ic != Icon::Warning
         && let Some(s2) = ic.to_s2(on)
     {
-        let t = kit();
-        let (el, changed) = if on {
-            morf_kit_controls::s2_toggle_btn(ui, &t, id, s2, name, true)
-        } else {
-            morf_kit_controls::s2_icon_btn(ui, &t, id, s2, name)
-        };
+        let (el, changed) = with_kit(|t| {
+            if on {
+                morf_kit_controls::s2_toggle_btn(ui, t, id, s2, name, true)
+            } else {
+                morf_kit_controls::s2_icon_btn(ui, t, id, s2, name)
+            }
+        });
         return Response {
             changed,
             el: el.shrink(0),
@@ -390,28 +389,29 @@ pub fn icon_button(
 pub fn tab(ui: &mut Ui, id: impl Into<Id>, label_text: &str, current: bool) -> Response<bool> {
     let id = id.into();
     let changed = activated(ui, id.as_str());
-    let t = kit();
     let tone = control_tone(ui, id.as_str(), current);
-    let bar = if current {
-        morf_kit::plate(t.tone(Tone::Accent), []).h(HAIR)
-    } else {
-        row![].h(HAIR)
-    }
-    .align_self(Align::Stretch)
-    .shrink(0);
-    let el = col![
-        spacer(),
-        label(&t, label_text)
-            .ty(Type::Label)
-            .tone(tone)
-            .el()
-            .lines(1),
-        spacer(),
-        bar
-    ]
-    .align(Align::Center)
-    .h(CONTROL + TIGHT)
-    .pad((SPACE, 0.0));
+    let el = with_kit(|t| {
+        let bar = if current {
+            morf_kit::plate(t.tone(Tone::Accent), []).h(HAIR)
+        } else {
+            row![].h(HAIR)
+        }
+        .align_self(Align::Stretch)
+        .shrink(0);
+        col![
+            spacer(),
+            label(t, label_text)
+                .ty(Type::Label)
+                .tone(tone)
+                .el()
+                .lines(1),
+            spacer(),
+            bar
+        ]
+        .align(Align::Center)
+        .h(CONTROL + TIGHT)
+        .pad((SPACE, 0.0))
+    });
     Response {
         changed,
         el: control_chrome(ui, id, el, Emphasis::Quiet, a11y_button(label_text)),
@@ -447,15 +447,17 @@ pub fn knob(
         default,
         readout,
     );
-    let el = morf_kit_controls::knob(ui, &kit(), &mut v)
-        .style(KnobStyle {
-            captions: false,
-            ..KNOB_STYLE
-        })
-        .el()
-        .cursor(Cursor::NsResize)
-        .tip(format!("{label_text}: {readout}"))
-        .shrink(0);
+    let el = with_kit(|t| {
+        morf_kit_controls::knob(ui, t, &mut v)
+            .style(KnobStyle {
+                captions: false,
+                ..KNOB_STYLE
+            })
+            .el()
+    })
+    .cursor(Cursor::NsResize)
+    .tip(format!("{label_text}: {readout}"))
+    .shrink(0);
     finish_scalar(&v, value, el)
 }
 
@@ -471,7 +473,6 @@ pub fn slider(
     (w, h): (f32, f32),
 ) -> Response {
     let vertical = h > w;
-    let t = kit();
     let mut v = ScalarVal::new(
         id,
         name,
@@ -481,11 +482,13 @@ pub fn slider(
         default,
         format!("{:.2}", *value),
     );
-    let ctrl = if vertical {
-        morf_kit_controls::vslider(ui, &t, &mut v).el()
-    } else {
-        morf_kit_controls::slider(ui, &t, &mut v).el()
-    };
+    let ctrl = with_kit(|t| {
+        if vertical {
+            morf_kit_controls::vslider(ui, t, &mut v).el()
+        } else {
+            morf_kit_controls::slider(ui, t, &mut v).el()
+        }
+    });
     finish_scalar(
         &v,
         value,
@@ -509,9 +512,7 @@ pub fn wedge(
     (w, h): (f32, f32),
 ) -> Response<bool> {
     let mut v = ScalarVal::wedge(id, name, *value);
-    let el = morf_kit_controls::wedge(ui, &kit(), &mut v)
-        .split(0.5)
-        .el()
+    let el = with_kit(|t| morf_kit_controls::wedge(ui, t, &mut v).split(0.5).el())
         .size(w, h)
         .cursor(Cursor::EwResize)
         .tip(format!("{name}: {}", wedge_text(v.value)))
@@ -531,20 +532,21 @@ pub fn pan_text(value: f64) -> String {
 
 /// The pan of a part's header: its reading over a slim bar, together no higher than [`CONTROL`].
 pub fn pan(ui: &mut Ui, id: impl Into<Id>, value: &mut f64) -> Response {
-    let t = kit();
     let mut v = ScalarVal::new(id, "Pan", *value, -1.0, 1.0, 0.0, pan_text(*value));
-    let bar = morf_kit_controls::pan_bar(ui, &t, &mut v).el();
-    let readout = pan_text(v.value);
-    let el = col![
-        crate::ui::num(&t, readout.clone(), "L100"),
-        bar.tip(format!("Pan {readout} · double-click to centre"))
-            .shrink(0),
-    ]
-    .align(Align::Center)
-    .justify(Justify::Center)
-    .w(TEXT * 3.25)
-    .max_h(CONTROL)
-    .shrink(0);
+    let el = with_kit(|t| {
+        let bar = morf_kit_controls::pan_bar(ui, t, &mut v).el();
+        let readout = pan_text(v.value);
+        col![
+            crate::ui::num(t, readout.clone(), "L100"),
+            bar.tip(format!("Pan {readout} · double-click to centre"))
+                .shrink(0),
+        ]
+        .align(Align::Center)
+        .justify(Justify::Center)
+        .w(TEXT * 3.25)
+        .max_h(CONTROL)
+        .shrink(0)
+    });
     finish_scalar(&v, value, el)
 }
 
@@ -564,9 +566,6 @@ pub fn nudge(
     default: f64,
     readout: &str,
 ) -> Response {
-    let mut t = kit();
-    t.chrome.field.fill = Tone::Surface;
-    t.chrome.field.hover_fill = Tone::Raised;
     let step = 1.0 / (range.end() - range.start()).max(1.0);
     let mut v = ScalarVal::new(
         id,
@@ -577,13 +576,15 @@ pub fn nudge(
         default,
         readout,
     );
-    let r = morf_kit_controls::value(&mut v)
-        .face(ControlFace::Pill)
-        .label("")
-        .accent(Tone::Surface)
-        .drag(DragValue::vertical().throw(NUDGE_THROW).step(step))
-        .inline_edit()
-        .show(ui, &t);
+    let r = with_kit_nudge(|t| {
+        morf_kit_controls::value(&mut v)
+            .face(ControlFace::Pill)
+            .label("")
+            .accent(Tone::Surface)
+            .drag(DragValue::vertical().throw(NUDGE_THROW).step(step))
+            .inline_edit()
+            .show(ui, t)
+    });
     let ctrl =
         r.el.size(CONTROL * 2.0, CONTROL)
             .cursor(Cursor::NsResize)
@@ -601,5 +602,5 @@ pub fn entry(ui: &mut Ui, id: impl Into<Id>, hint: &str, value: &mut String) -> 
         placeholder: hint.to_owned(),
         ..EntryOpts::default()
     };
-    morf_kit_entry::entry(ui, &kit(), id.into().as_str(), value, &opts)
+    with_kit(|t| morf_kit_entry::entry(ui, t, id.into().as_str(), value, &opts))
 }

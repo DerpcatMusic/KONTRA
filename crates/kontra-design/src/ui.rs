@@ -170,6 +170,12 @@ pub fn color_mark(color: Color) -> El {
     plate(color, []).w(MARK).shrink(0)
 }
 
+/// A flat square colour swatch with zero corner radius.
+#[must_use]
+pub fn flat_swatch(color: Color) -> El {
+    plate(color, []).radius(0)
+}
+
 /// Separate neighboring controls with a single seam.
 fn seamed(items: impl IntoIterator<Item = El>, seam: impl Fn() -> El) -> Vec<El> {
     let mut out = Vec::new();
@@ -523,7 +529,6 @@ pub fn param<V: Value>(
         ParamKind::Bar | ParamKind::Level => {
             // Preserve the complete audited tonal elevation ladder (`Well < Canvas < Surface < Raised < Overlay`)
             // so `bar_slider` fills cleanly from `Tone::Overlay` without mutating post-audit palette rungs.
-            let face = bar_tokens(t);
             // The kit writes a bar's name in the ink of its value, so the name is written here.
             let label = v.label().into_owned();
             let widest = v.widest_text().map(std::borrow::Cow::into_owned);
@@ -535,7 +540,7 @@ pub fn param<V: Value>(
             if kind == ParamKind::Level {
                 bar = bar.bipolar(false);
             }
-            let r = bar.show(ui, &face);
+            let r = bar.show(ui, t);
             let written = bar_name(t, &label, &widest.unwrap_or_else(|| v.text()));
             let bar = r.el.radius(0).control(said.value(v.text()));
             let bar = bar.when(short, |e| e.tip(name.as_str()));
@@ -543,16 +548,20 @@ pub fn param<V: Value>(
         }
         ParamKind::Box => {
             // The kit marks the level with a line this wide, and its caret too: keep only the caret.
-            let mut t = t.clone();
-            if !ui.focused(v.hit_id().join("value")) {
-                t.stroke.regular = 0.0;
-            }
-            let r = value(&mut *v)
-                .face(ControlFace::Pill)
-                .accent(Tone::Surface)
-                .inline_edit()
-                .auto_reserve()
-                .show(ui, &t);
+            let is_focused = ui.focused(v.hit_id().join("value"));
+            let mut build = |box_t: &Tokens| {
+                value(&mut *v)
+                    .face(ControlFace::Pill)
+                    .accent(Tone::Surface)
+                    .inline_edit()
+                    .auto_reserve()
+                    .show(ui, box_t)
+            };
+            let r = if is_focused {
+                build(t)
+            } else {
+                crate::tokens::with_box_unfocused(t, build)
+            };
             let el = r.el.radius(0).control(said.value(v.text()));
             (r.changed, el.when(short, |e| e.tip(name.as_str())))
         }
@@ -728,6 +737,33 @@ pub fn press(
     }
 }
 
+/// A flush square menu trigger with text and a crisp chevron icon (`Icon::Down` / `Icon::Up`).
+pub fn menu_button(
+    ui: &mut Ui,
+    t: &Tokens,
+    id: impl Into<Id>,
+    name: &str,
+    open: bool,
+) -> Response<bool> {
+    let id = id.into();
+    let changed = activated(ui, id);
+    let ink = t.tone(Tone::Ink);
+    let chev = glyph_in(
+        t,
+        if open { Icon::Up } else { Icon::Down },
+        TEXT,
+        t.tone(Tone::Dim),
+        false,
+    );
+    let face = container::cells(t, [word(t, name, ink), chev])
+        .align(Align::Center)
+        .pad((TIGHT, 0.0));
+    let fill = open.then(|| Plane::Control.color(t));
+    let said = A11y::new(name, "button").value(if open { "open" } else { "closed" });
+    let el = cell(ui, t, id, (fill, ink), face, said);
+    Response { changed, el }
+}
+
 fn word(t: &Tokens, s: &str, ink: Color) -> El {
     let word = morf_kit::ink_text(t, s, Type::Label, Face::Body, ink)
         .lines(1)
@@ -805,7 +841,7 @@ pub fn pick(
     selected: &mut usize,
     options: &[&str],
 ) -> Response<bool> {
-    let r = morf_kit_overlay::select(ui, &menu(t), id, selected, options);
+    let r = morf_kit_overlay::select(ui, t, id, selected, options);
     let shown = options.get(*selected).copied().unwrap_or_default();
     let el = frame_menu(t, r.el)
         .radius(0)

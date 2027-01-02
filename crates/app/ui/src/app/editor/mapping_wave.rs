@@ -236,6 +236,7 @@ pub(super) fn view(
     t: &Tokens,
     snap: &EditorSnapshot,
     part: usize,
+    pane_h: f32,
     playing: Option<u8>,
     selection: &mut EditorSelection,
     state: &mut WorkbenchUiState,
@@ -444,7 +445,7 @@ pub(super) fn view(
         .filter(|_| state.automap_open);
 
     // --- 3. Spatial Height Split: Top Row (Zone Mapping) vs Resizable Sample Bed ---
-    let stage_h = stage_height(ui, part);
+    let stage_h = pane_h - CONTROL - HAIR;
     let show_waveform_canvas = local.mode == ViewMode::Mapping && selected_zone.is_some();
     let has_slices = selected_zone.is_some_and(|z| !z.slices.is_empty());
     let sample_chrome_est = if selected_zone.is_some() {
@@ -1522,7 +1523,7 @@ fn build_sample_waveform_editor(
 
     let sample_footer = ui::fields(
         t,
-        CONTROL * 4.5,
+        CONTROL * 6.5,
         vec![
             start_r.el,
             end_r.el,
@@ -2553,12 +2554,15 @@ fn build_zone_mapping_inspector(
         blocks.push(region(
             t,
             Plane::Panel,
-            row![text(
-                t,
-                "Drop audio files on the grid or add a sample below",
-                TextSize::Caption,
-                TextTone::Secondary
-            )]
+            row![
+                label(t, "Drop audio files on the grid or add a sample below")
+                    .ty(Type::Caption)
+                    .tone(Tone::Dim)
+                    .el()
+                    .wrap_text()
+                    .grow(1)
+                    .min_w(0)
+            ]
             .pad(SPACE),
         ));
     }
@@ -2890,14 +2894,6 @@ fn parse_note_hint(path: &str) -> Option<u8> {
     None
 }
 
-/// What the main pane leaves under the toolbar and its seam.
-fn stage_height(ui: &Ui, part: usize) -> f32 {
-    ui.rect(format!("ed-{part}-main-scroll"))
-        .map_or(CONTROL * 22.0, |r| r.h)
-        - CONTROL
-        - HAIR
-}
-
 #[cfg(test)]
 mod tests {
     use kontra_design::Look;
@@ -2952,9 +2948,11 @@ mod tests {
             let mut bench = Bench::new(size);
             Look::GRAPHITE.sync(&mut bench.ui);
             let mut build = |ui: &mut Ui| {
-                view(ui, &t, &snap, 0, None, &mut sel, &mut state, &mut out)
-                    .w(size.0)
-                    .h(size.1)
+                view(
+                    ui, &t, &snap, 0, size.1, None, &mut sel, &mut state, &mut out,
+                )
+                .w(size.0)
+                .h(size.1)
             };
             bench.frame(Input::default(), &mut build);
             bench.frame(Input::default(), &mut build);

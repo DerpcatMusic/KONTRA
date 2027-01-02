@@ -42,12 +42,6 @@ fn mono_tone(t: &morf_kit::Tokens, s: impl Into<String>, tone: Tone) -> El {
         .el()
 }
 
-fn flat_swatch(t: &morf_kit::Tokens, color: Color) -> El {
-    let mut flat = t.clone();
-    flat.stroke.hairline = 0.0;
-    morf_kit::swatch(&flat, color).radius(0)
-}
-
 fn counter_pill(t: &morf_kit::Tokens, label_text: &str, value: String, alert: bool) -> El {
     let val = if alert {
         mono_tone(t, value, Tone::Warning)
@@ -123,7 +117,7 @@ fn profiler_view(t: &morf_kit::Tokens, perf: &PerfSnapshot, fallback_voices: u32
             let sp = perf.stages.get(stage.index()).copied().unwrap_or_default();
             let w_pct = (sp.budget_pct.max(0.) / scale * 100.).clamp(0., 100.);
             (w_pct > 0.).then(|| {
-                flat_swatch(t, stage_color(stage))
+                ui::flat_swatch(stage_color(stage))
                     .w(Len::Pct(w_pct))
                     .h(Len::Pct(100.))
                     .tip(format!(
@@ -149,7 +143,7 @@ fn profiler_view(t: &morf_kit::Tokens, perf: &PerfSnapshot, fallback_voices: u32
         .map(|stage| {
             let sp = perf.stages.get(stage.index()).copied().unwrap_or_default();
             hstrip([
-                flat_swatch(t, stage_color(stage))
+                ui::flat_swatch(stage_color(stage))
                     .size(SPACE, SPACE)
                     .shrink(0),
                 ui::text(t, stage.name(), TextSize::Caption, TextTone::Primary)
@@ -568,8 +562,7 @@ fn parts_health_view(t: &morf_kit::Tokens, parts: &[Part]) -> Option<El> {
     )
 }
 
-pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
-    let t = app.look.kit();
+pub(super) fn view(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, out: &mut Vec<Action>) -> El {
     let mut tools = Vec::new();
     for (id, label_text, tone, tip, action) in [
         (
@@ -608,7 +601,7 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             Action::Refresh,
         ),
     ] {
-        let b = ui::press(ui, &t, id, None, label_text, tone);
+        let b = ui::press(ui, t, id, None, label_text, tone);
         if b.changed {
             out.push(action);
         }
@@ -622,7 +615,7 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     let mut dev_on = app.view.report_developer;
     let dev = ui::switch(
         ui,
-        &t,
+        t,
         "report-developer",
         SwitchKind::Plain,
         &dev_label,
@@ -638,7 +631,7 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         if entry.ends_with(", use it?") {
             let b = ui::press(
                 ui,
-                &t,
+                t,
                 format!("report-relink-{n}"),
                 None,
                 "Use the found folder",
@@ -653,7 +646,7 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     let v = &mut app.view;
     let search = super::search_entry(
         ui,
-        &t,
+        t,
         "report-search",
         "Filter the report",
         &mut v.report_search,
@@ -707,7 +700,7 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
                     false,
                 ),
                 glyph(Icon::Warning, TEXT, secondary(), false),
-                ui::text(&t, first.clone(), TextSize::Body, TextTone::Primary)
+                ui::text(t, first.clone(), TextSize::Body, TextTone::Primary)
                     .grow(1)
                     .tip(entry.clone()),
             ])
@@ -718,7 +711,7 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             lines.push(
                 row![
                     block(TEXT * 3., HAIR).shrink(0),
-                    label(&t, rest.join("\n"))
+                    label(t, rest.join("\n"))
                         .ty(Type::Caption)
                         .tone(Tone::Dim)
                         .el()
@@ -756,9 +749,9 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
                 TextTone::Secondary,
             )
         };
-        ui::text(&t, empty, TextSize::Caption, tone).pad(SPACE * 2.)
+        ui::text(t, empty, TextSize::Caption, tone).pad(SPACE * 2.)
     } else {
-        ui::down(&t, rows)
+        ui::down(t, rows)
             .w(Len::Pct(100.))
             .scroll()
             .id("report-list")
@@ -774,7 +767,7 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     let mut all_on = scope == HealthScope::All;
     let all_chip = ui::switch(
         ui,
-        &t,
+        t,
         "health-scope-all",
         SwitchKind::Plain,
         "All parts",
@@ -796,7 +789,7 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         };
         let chip = ui::switch(
             ui,
-            &t,
+            t,
             format!("health-scope-part-{idx}"),
             SwitchKind::Plain,
             &lbl,
@@ -812,11 +805,11 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
 
     let scope_bar = (!app.parts.is_empty()).then(|| {
         ui::head(
-            &t,
+            t,
             Plane::Panel,
             htight(scope_chips),
             ui::text(
-                &t,
+                t,
                 match scope {
                     HealthScope::All => "Global + all instruments",
                     HealthScope::Part(_) => "Part voices, memory, zones & groups",
@@ -831,10 +824,10 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     let scoped_part_readings = match scope {
         HealthScope::Part(idx) => app.parts.get(idx).map(|p| {
             let body = if let Some(snap) = p.editor.as_ref() {
-                profiler::part_readings(ui, &t, p, snap, idx)
+                profiler::part_readings(ui, t, p, snap, idx)
             } else {
                 ui::text(
-                    &t,
+                    t,
                     format!(
                         "{} — {} zones, loading detailed readings…",
                         if p.name.trim().is_empty() {
@@ -848,7 +841,7 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
                     TextTone::Secondary,
                 )
             };
-            ui::region(&t, Plane::Panel, body)
+            ui::region(t, Plane::Panel, body)
                 .w(Len::Pct(100.))
                 .shrink(0)
                 .id(format!("health-part-readings-{idx}"))
@@ -856,21 +849,21 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         HealthScope::All => None,
     };
 
-    let toolbar = ui::head(&t, Plane::Panel, htight(tools), spacer());
+    let toolbar = ui::head(t, Plane::Panel, htight(tools), spacer());
     let filter_bar = ui::region(
-        &t,
+        t,
         Plane::Panel,
         hstrip([
             search.el.w(TEXT * 24.).grow(0.),
-            ui::text(&t, summary_text, TextSize::Caption, TextTone::Secondary),
+            ui::text(t, summary_text, TextSize::Caption, TextTone::Secondary),
         ])
         .pad((SPACE, TIGHT)),
     )
     .shrink(0);
-    let mut sections = vec![profiler_view(&t, &app.perf, app.stats.voices), toolbar];
+    let mut sections = vec![profiler_view(t, &app.perf, app.stats.voices), toolbar];
     if let Some(notice) = &app.report_notice {
         sections.push(
-            ui::text(&t, notice.clone(), TextSize::Caption, TextTone::Secondary)
+            ui::text(t, notice.clone(), TextSize::Caption, TextTone::Secondary)
                 .wrap_text()
                 .w(Len::Pct(100.)),
         );
@@ -881,12 +874,12 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     if let Some(readings) = scoped_part_readings {
         sections.push(readings);
     }
-    if let Some(health_section) = parts_health_view(&t, &app.parts) {
+    if let Some(health_section) = parts_health_view(t, &app.parts) {
         sections.push(health_section);
     }
     sections.push(filter_bar);
     sections.push(list.min_h(0).grow(1));
-    ui::down(&t, sections).w(Len::Pct(100.))
+    ui::down(t, sections).w(Len::Pct(100.))
 }
 
 #[cfg(test)]

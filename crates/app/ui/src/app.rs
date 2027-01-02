@@ -1202,6 +1202,7 @@ fn view_inner(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
                 Plane::Sidebar,
                 browser::view_with(
                     ui,
+                    &t,
                     app,
                     browser::BrowserContext::docked(active_part),
                     &mut out,
@@ -1233,7 +1234,7 @@ fn view_inner(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
             app.view.selection = sel;
             active_part = app.view.selection.active_index(&app.parts);
         }
-        middle.push(morf_kit::rule(&t));
+        middle.push(ui::vseam(&t));
         parts_w
     } else {
         0.
@@ -1282,7 +1283,7 @@ fn view_inner(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
         .shrink(0);
         column.push(bar_head);
         column.push(morf_kit::rule(&t));
-        let (mix_body, extras) = mixer::workspace(ui, app, &mut out);
+        let (mix_body, extras) = mixer::workspace(ui, &t, app, &mut out);
         column.push(mix_body.grow(1).min_w(0).min_h(0));
         mixer_overlays = extras;
         // If user clicked the mixer close button, return cleanly to Perform.
@@ -1292,10 +1293,10 @@ fn view_inner(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
             app.view.selection = sel;
         }
     } else {
-        let work = main(ui, app, &mut out).grow(1).min_w(0).min_h(0);
+        let work = main(ui, &t, app, &mut out).grow(1).min_w(0).min_h(0);
         column.push(work);
         if app.view.selection.workspace != Workspace::Health
-            && let Some((edge, dock, extras)) = mixer::dock(ui, app, &mut out)
+            && let Some((edge, dock, extras)) = mixer::dock(ui, &t, app, &mut out)
         {
             column.push(edge);
             column.push(dock);
@@ -1306,7 +1307,7 @@ fn view_inner(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
     let fx_floating = if modal {
         None
     } else {
-        mixer::fx_popup(ui, app, fx_just_opened, had_menu, &mut out)
+        mixer::fx_popup(ui, &t, app, fx_just_opened, had_menu, &mut out)
     };
     let pinned_keyboard = app.single && app.single_keyboard;
     let show_keyboard = pinned_keyboard || (!app.single && !app.view.keyboard_hidden);
@@ -1351,18 +1352,18 @@ fn view_inner(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
     .when(modal, |e| e.disabled());
 
     let el = if let Some(pick) = app.pick.clone() {
-        let panel = pick::sheet(ui, app, pick, &mut out);
+        let panel = pick::sheet(ui, &t, app, pick, &mut out);
         stack![base, panel.overlay()]
             .w(Len::Pct(100.))
             .h(Len::Pct(100.))
     } else if let Some(s) = app.view.sheet {
-        let panel = settings::sheet(ui, app, s, &mut out);
+        let panel = settings::sheet(ui, &t, app, s, &mut out);
         stack![base, panel.overlay()]
             .w(Len::Pct(100.))
             .h(Len::Pct(100.))
     } else if surface {
         let over = (app.surfaces == Surfaces::Here)
-            .then(|| settings::surface(ui, app, &mut out))
+            .then(|| settings::surface(ui, &t, app, &mut out))
             .flatten();
         stack(std::iter::once(base).chain(over))
             .w(Len::Pct(100.))
@@ -1376,10 +1377,10 @@ fn view_inner(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
             }
         }
         layers.extend(mixer_overlays);
-        if let Some(menu) = browser::context_menu_overlay_with(ui, app, active_part, &mut out) {
+        if let Some(menu) = browser::context_menu_overlay_with(ui, &t, app, active_part, &mut out) {
             layers.push(menu);
         }
-        if let Some(menu) = part::header_context_menu(ui, app, &mut out) {
+        if let Some(menu) = part::header_context_menu(ui, &t, app, &mut out) {
             layers.push(menu);
         }
         if layers.len() == 1 {
@@ -1490,7 +1491,7 @@ pub(super) fn framed_menu(
     let place = MenuPlace::default()
         .columns(menu_columns(items))
         .max_height(TEXT * 38.0);
-    let (el, changed) = action_menu_at(ui, &ui::menu(t), anchor, place, &mut shown, rows);
+    let (el, changed) = action_menu_at(ui, t, anchor, place, &mut shown, rows);
     if was && !shown {
         *open = None;
     }
@@ -1627,18 +1628,19 @@ fn loading_bar(t: &morf_kit::Tokens, app: &App) -> El {
         .a11y(a11y_role("Loading", "progressbar", None))
 }
 
-fn main(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
+fn main(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, out: &mut Vec<Action>) -> El {
     if app.single {
-        return rack::view(ui, app, out).w(Len::Pct(100.)).h(Len::Pct(100.));
+        return rack::view(ui, t, app, out)
+            .w(Len::Pct(100.))
+            .h(Len::Pct(100.));
     }
     match app.view.selection.workspace {
-        Workspace::Perform | Workspace::Edit | Workspace::Mix => rack::view(ui, app, out),
+        Workspace::Perform | Workspace::Edit | Workspace::Mix => rack::view(ui, t, app, out),
         Workspace::Health => {
-            let t = app.look.kit();
             let back_label = format!("Back to {}", app.view.selection.previous_workspace.label());
             let back = ui::press(
                 ui,
-                &t,
+                t,
                 "health-back",
                 Some(Icon::Left),
                 &back_label,
@@ -1649,16 +1651,16 @@ fn main(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
                 app.view.tab = Tab::Rack;
             }
             let head = ui::head(
-                &t,
+                t,
                 Plane::Sidebar,
-                ui::text(&t, "Health & Report", TextSize::Caption, TextTone::Primary),
+                ui::text(t, "Health & Report", TextSize::Caption, TextTone::Primary),
                 back.el,
             )
             .shrink(0);
             col![
                 head,
-                morf_kit::rule(&t),
-                report::view(ui, app, out).grow(1).min_h(0),
+                morf_kit::rule(t),
+                report::view(ui, t, app, out).grow(1).min_h(0),
             ]
             .align(Align::Stretch)
         }
@@ -1684,7 +1686,13 @@ fn pages(ui: &mut Ui, app: &mut App) -> El {
 
 /// The playback-tempo readout/field: editable in the standalone runner, a
 /// read-only host tempo in a DAW.
-pub(crate) fn tempo(ui: &mut Ui, app: &mut App, id: &str, out: &mut Vec<Action>) -> El {
+pub(crate) fn tempo(
+    ui: &mut Ui,
+    t: &morf_kit::Tokens,
+    app: &mut App,
+    id: &str,
+    out: &mut Vec<Action>,
+) -> El {
     if !app.bpm_editable {
         return htight([
             glyph(Icon::Clock, TEXT, secondary(), false),
@@ -1704,8 +1712,7 @@ pub(crate) fn tempo(ui: &mut Ui, app: &mut App, id: &str, out: &mut Vec<Action>)
             app.bpm_text = text;
         }
     }
-    let t = app.look.kit();
-    let mut response = ui::entry(ui, &t, entry_id.as_str(), "120", &mut app.bpm_text);
+    let mut response = ui::entry(ui, t, entry_id.as_str(), "120", &mut app.bpm_text);
     let submitted = response.submitted;
     let wheel = ui.wheel_over(entry_id.as_str()).y;
     let wheel_step = if wheel < -0.5 {
@@ -1940,7 +1947,7 @@ fn header(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, out: &mut Vec<Action
     items.push(health_btn.el.tip(health_tip));
     items.push(
         fits![
-            hstrip([seam(), tempo(ui, app, "tempo", out)]).shrink(0),
+            hstrip([seam(), tempo(ui, t, app, "tempo", out)]).shrink(0),
             spacer(),
         ]
         .shrink(1)

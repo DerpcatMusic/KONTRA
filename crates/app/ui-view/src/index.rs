@@ -104,6 +104,10 @@ pub(crate) struct WidgetRenderCache {
     pub touched: Vec<WidgetRef>,
     /// Slots the pointer lit in the last frame.
     pub pointed: Vec<u32>,
+    /// Reusable scratch buffers for `IndexedPage::sync` (zero per-frame heap allocations).
+    pub prev_pointed: Vec<u32>,
+    pub look_at: Vec<u32>,
+    pub stale: Vec<usize>,
 }
 
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -450,6 +454,9 @@ impl PageIndex {
         cache.rev = None;
         cache.touched.clear();
         cache.pointed.clear();
+        cache.prev_pointed.clear();
+        cache.look_at.clear();
+        cache.stale.clear();
     }
 
     /// Splits the page, and every region too big to fold, into groups.

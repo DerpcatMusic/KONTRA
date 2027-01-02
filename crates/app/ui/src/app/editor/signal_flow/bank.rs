@@ -141,11 +141,11 @@ pub(super) fn modulators_band(
         ui::across(
             t,
             [
-                bank.w(clamp_len(CONTROL * 8.25, 32.0, CONTROL * 14.0))
+                bank.w(clamp_len(CONTROL * 7.75, 28.0, CONTROL * 13.5))
                     .shrink(0),
                 editor.flex(1.0).min_w(0),
                 routes
-                    .w(clamp_len(CONTROL * 6.5, 28.0, CONTROL * 12.5))
+                    .w(clamp_len(CONTROL * 5.5, 22.0, CONTROL * 11.5))
                     .shrink(0),
             ],
         )
@@ -171,7 +171,7 @@ fn sources(
         let label = row![ui::text(t, label, TextSize::Caption, TextTone::Secondary)]
             .align(Align::Center)
             .h(CONTROL)
-            .w(CONTROL * 1.5);
+            .w(CONTROL * 1.25);
         let cells = grid(columns, buttons).flex(1.0).min_w(0);
         rows.push(row![label, cells].align(Align::Start).shrink(0));
     };

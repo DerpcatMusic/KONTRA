@@ -24,7 +24,7 @@ pub(super) mod widgets;
 use std::borrow::Cow;
 
 use kontra_design::ui::{self, Plane, PressTone, SwitchKind, TextSize, TextTone};
-use kontra_design::{CONTROL, SPACE, kit};
+use kontra_design::{CONTROL, SPACE};
 use kontra_protocol::edit::{
     EditScope, EditorEffectSlot, EditorGroup, EditorModRoute, EditorRack, EditorScriptSlot,
     EditorSnapshot, EditorZone,
@@ -192,12 +192,12 @@ fn take_state(ui: &mut Ui, p: &Part, n: usize) -> WorkbenchUiState {
 /// `Plane::Sidebar` (`#1c1c1c`) via [`ui::head`].
 pub(super) fn strip(
     ui: &mut Ui,
+    t: &Tokens,
     p: &Part,
     n: usize,
     v: &mut View,
     out: &mut Vec<Action>,
 ) -> (El, El) {
-    let t: Tokens = kit();
     let mut state = take_state(ui, p, n);
     // The selection's pillar may have moved since: a tree jump, a restored tab, a test.
     if !state.initialized || v.editor_selection.pillar != state.last_pillar {
@@ -212,7 +212,7 @@ pub(super) fn strip(
         let mut active = at == i;
         let tab = ui::switch(
             ui,
-            &t,
+            t,
             format!("ed-{n}-tabs:{i}"),
             SwitchKind::Plain,
             name,
@@ -236,7 +236,7 @@ pub(super) fn strip(
     let mut step = |what: &str, name: &str, does: Option<&String>, act: Action| {
         let r = ui::press(
             ui,
-            &t,
+            t,
             format!("ed-{n}-{what}"),
             None,
             name,
@@ -256,7 +256,7 @@ pub(super) fn strip(
     let mut ab_on = snap.is_some_and(|s| s.ab_original);
     let ab = ui::switch(
         ui,
-        &t,
+        t,
         format!("ed-{n}-ab"),
         SwitchKind::Plain,
         "A/B",
@@ -269,7 +269,7 @@ pub(super) fn strip(
     let edits = snap.map_or(0, |s| s.delta_count);
     let save = ui::press(
         ui,
-        &t,
+        t,
         format!("ed-{n}-save-delta"),
         None,
         "Save",
@@ -282,13 +282,13 @@ pub(super) fn strip(
     if save.changed {
         out.push(Action::SaveDelta(n));
     }
-    let views = ui::head(&t, Plane::Sidebar, row(tabs), row([]));
+    let views = ui::head(t, Plane::Sidebar, row(tabs), row([]));
     let end = ui::head(
-        &t,
+        t,
         Plane::Sidebar,
         row([]),
         ui::across(
-            &t,
+            t,
             [
                 undo,
                 redo,
@@ -311,13 +311,13 @@ fn scroll_pane(t: &Tokens, part: usize, view: El, height: f32) -> El {
 #[allow(clippy::too_many_lines)]
 pub(super) fn view(
     ui: &mut Ui,
+    t: &Tokens,
     p: &Part,
     n: usize,
     room: f32,
     v: &mut View,
     out: &mut Vec<Action>,
 ) -> El {
-    let t: Tokens = kit();
     let snap = project_snapshot(p, n);
     let part_u8 = u8::try_from(n).unwrap_or(0);
     if matches!(v.editor_selection.scope, EditScope::Part(id) if id != part_u8) {
@@ -345,7 +345,7 @@ pub(super) fn view(
     if v.editor_selection.edit_all_groups {
         let exit_all = ui::press(
             ui,
-            &t,
+            t,
             format!("ed-{n}-edit-all-banner-exit"),
             None,
             "Single Group",
@@ -355,11 +355,11 @@ pub(super) fn view(
             v.editor_selection.edit_all_groups = false;
         }
         let warn = strip_nowrap(
-            &t,
+            t,
             [
-                dot(&t, Tone::Warning),
+                dot(t, Tone::Warning),
                 ui::text(
-                    &t,
+                    t,
                     format!("Editing all {} groups", snap.groups.len()),
                     TextSize::Body,
                     TextTone::Warning,
@@ -367,7 +367,7 @@ pub(super) fn view(
             ],
         );
         shell_items.push(
-            ui::head(&t, Plane::Panel, warn, exit_all.el).id(format!("ed-{n}-edit-all-banner")),
+            ui::head(t, Plane::Panel, warn, exit_all.el).id(format!("ed-{n}-edit-all-banner")),
         );
     }
 
@@ -397,7 +397,7 @@ pub(super) fn view(
     let tree_parts = if show_tree {
         let (_, split_handle) = splitter(
             ui,
-            &t,
+            t,
             &format!("ed-{n}-tree-split"),
             &mut state.tree_split,
             body_w,
@@ -406,11 +406,11 @@ pub(super) fn view(
         );
         state.tree_split = state.tree_split.clamp(0.14, 0.34);
         let tree_pane = ui::region(
-            &t,
+            t,
             Plane::Sidebar,
             tree::view(
                 ui,
-                &t,
+                t,
                 p,
                 &snap,
                 n,
@@ -435,9 +435,10 @@ pub(super) fn view(
     let main_view = match state.sub_tab {
         WorkbenchTab::Map => mapping_wave::view(
             ui,
-            &t,
+            t,
             &snap,
             n,
+            pane_h,
             v.playing,
             &mut v.editor_selection,
             &mut state,
@@ -445,7 +446,7 @@ pub(super) fn view(
         ),
         WorkbenchTab::Sound => signal_flow::view(
             ui,
-            &t,
+            t,
             &snap,
             n,
             &mut v.editor_selection,
@@ -454,19 +455,35 @@ pub(super) fn view(
             p,
             pane_h,
         ),
-        WorkbenchTab::MixInspector => fx_chain::view(ui, &t, &snap, p, v, n, &mut state, out),
-        WorkbenchTab::Mod => {
-            modulation::view(ui, &t, &snap, n, &mut v.editor_selection, &mut state, out)
+        WorkbenchTab::MixInspector => {
+            fx_chain::view(ui, t, &snap, p, v, n, pane_h, &mut state, out)
         }
-        WorkbenchTab::Script => {
-            scripting::view(ui, &t, &snap, n, &mut v.editor_selection, &mut state, out)
-        }
+        WorkbenchTab::Mod => modulation::view(
+            ui,
+            t,
+            &snap,
+            n,
+            pane_h,
+            &mut v.editor_selection,
+            &mut state,
+            out,
+        ),
+        WorkbenchTab::Script => scripting::view(
+            ui,
+            t,
+            &snap,
+            n,
+            pane_h,
+            &mut v.editor_selection,
+            &mut state,
+            out,
+        ),
     };
 
     let main_pane = if sound {
         main_view.h(pane_h)
     } else {
-        scroll_pane(&t, n, main_view, pane_h)
+        scroll_pane(t, n, main_view, pane_h)
     }
     .flex(1.0)
     .min_w(0);
@@ -485,7 +502,7 @@ pub(super) fn view(
         .align(Align::Stretch)
         .w(Len::Fill)
         .id(&body_id);
-    let cable = mod_link::cable(ui, &t, &body_id, &state.mod_link);
+    let cable = mod_link::cable(ui, t, &body_id, &state.mod_link);
     let split_body = stack([split_body, cable]);
 
     shell_items.push(split_body);
@@ -493,7 +510,7 @@ pub(super) fn view(
     // Put state back into `ui.local`
     *ui.local::<WorkbenchUiState>(state_id(n)) = state;
 
-    ui::region(&t, Plane::Stage, ui::down(&t, shell_items))
+    ui::region(t, Plane::Stage, ui::down(t, shell_items))
 }
 
 #[cfg(test)]
@@ -555,7 +572,9 @@ mod tests {
         let mut out = Vec::new();
         for _ in 0..2 {
             bench.frame(Input::default(), &mut |ui| {
-                view(ui, &p, 0, 760.0, &mut v, &mut out).w(1280.0).h(760.0)
+                view(ui, &t, &p, 0, 760.0, &mut v, &mut out)
+                    .w(1280.0)
+                    .h(760.0)
             });
         }
 

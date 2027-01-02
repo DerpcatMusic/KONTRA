@@ -111,7 +111,7 @@ pub(super) fn render_rack_stack(
     active.sort_by_key(|e| e.slot);
 
     let collapse_key = format!("ed-{part}-fx-collapsed");
-    let mut collapsed = ui.local::<HashSet<(EditorRack, u8)>>(&collapse_key).clone();
+    let mut collapsed = std::mem::take(ui.local::<HashSet<(EditorRack, u8)>>(&collapse_key));
 
     // Vertical drag-to-reorder across active module cards via shared `morf_kit::behavior::Reorder`.
     let card_ids: Vec<Id> = active

@@ -18,6 +18,7 @@ pub enum BrowserMode {
     Docked,
     /// Full-canvas / empty-rack two-column browse (Libraries left, Results right)
     /// sharing one search bar, one facet row, and one explicit action footer.
+    #[cfg_attr(not(test), allow(dead_code))]
     FullCanvas,
 }
 
@@ -50,6 +51,7 @@ impl BrowserContext {
     }
 
     /// Full-canvas two-column browser bound to an explicit `active_part` and canvas width.
+    #[cfg_attr(not(test), allow(dead_code))]
     #[must_use]
     pub const fn full_canvas(active_part: Option<usize>, width: f64) -> Self {
         Self {

@@ -28,8 +28,8 @@ use super::super::Action;
 use super::mod_dock::{self, DockCtx};
 use super::mod_link::{self, MAX_MOD_LFOS};
 use super::widgets::{
-    ModSelection, WorkbenchUiState, drag_tx_id, emit_edit, hash_val, resolve_group, source_color,
-    target_groups, target_key,
+    ModSelection, WorkbenchUiState, drag_tx_id, emit_edit, fact, hash_val, resolve_group,
+    source_color, target_groups, targets_match,
 };
 
 pub(super) const MOD_SOURCES: [&str; 10] = [
@@ -420,11 +420,13 @@ impl Default for MatrixLocal {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn view(
     ui: &mut Ui,
     t: &Tokens,
     snap: &EditorSnapshot,
     part: usize,
+    pane_h: f32,
     selection: &mut EditorSelection,
     state: &mut WorkbenchUiState,
     out: &mut Vec<Action>,
@@ -447,9 +449,7 @@ pub(super) fn view(
         snap,
     };
 
-    let pane = ui
-        .rect(format!("ed-{part}-main-scroll"))
-        .map_or(CONTROL * 22.0, |r| r.h);
+    let pane = pane_h;
 
     let (dock_el, editor_el, popups) =
         mod_dock::render_dock_and_editor(ui, t, cx, &env, selection, state, out);
@@ -658,10 +658,6 @@ pub(super) fn sample_mpe_5(model: &CurveModel) -> [f32; 5] {
     ]
 }
 
-fn fact(t: &Tokens, s: &str) -> El {
-    ui::text(t, s, TextSize::Caption, TextTone::Secondary)
-}
-
 fn add_route(cx: DockCtx<'_>, source: &str, target: &str, depth: f32, out: &mut Vec<Action>) {
     for &group in cx.targets {
         emit_edit(
@@ -774,7 +770,7 @@ fn routes_matrix(
                 .pad((SPACE, 0.0))
                 .h(CONTROL),
         );
-        let wrapped = mod_link::target(
+        let wrapped = mod_link::target_chip(
             ui,
             t,
             link_cx,
@@ -795,7 +791,7 @@ fn routes_matrix(
                 .pad((SPACE, 0.0))
                 .h(CONTROL),
         );
-        let wrapped = mod_link::target(
+        let wrapped = mod_link::target_chip(
             ui,
             t,
             link_cx,
@@ -810,8 +806,8 @@ fn routes_matrix(
         t,
         Plane::Panel,
         cells(t, dest_cells)
+            .wrap()
             .pad((SPACE, TIGHT))
-            .scroll_x()
             .id(format!("ed-{part}-mod-targets-scroll")),
     )
     .shrink(0);
@@ -930,11 +926,10 @@ fn routes_matrix(
             tgt_pairs.get(state.mod_add_tgt_idx),
         )
     {
-        let tgt_k = target_key(tgt);
         if let Some(existing) = cx
             .routes
             .iter()
-            .find(|r| r.source.eq_ignore_ascii_case(src) && target_key(&r.target) == tgt_k)
+            .find(|r| r.source.eq_ignore_ascii_case(src) && targets_match(&r.target, tgt))
         {
             state.selected_mod = ModSelection::Route {
                 group: cx.grp,
@@ -1041,10 +1036,9 @@ fn selected_route_bar(
     let src_refs: Vec<&str> = src_opts.iter().map(String::as_str).collect();
 
     let mut tgt_opts: Vec<(String, String)> = base_targets.to_vec();
-    let cur_tgt_key = target_key(&r.target);
     let mut tgt_idx = if let Some(pos) = tgt_opts
         .iter()
-        .position(|(_, raw)| target_key(raw) == cur_tgt_key)
+        .position(|(_, raw)| targets_match(raw, &r.target))
     {
         pos
     } else {
@@ -1140,7 +1134,7 @@ fn matrix_line(
         [
             source.flex(3.0).min_w(0),
             row![amount.flex(1.0).min_w(0)].flex(4.0).min_w(0),
-            target.flex(3.0).min_w(0),
+            target.pad((SPACE, 0.0)).flex(3.0).min_w(0),
         ],
     );
     let end = row![on.w(CONTROL * 1.5), del.w(CONTROL)];
@@ -1366,6 +1360,7 @@ mod tests {
                     &t,
                     snap,
                     0,
+                    CONTROL * 22.0,
                     &mut EditorSelection::default(),
                     state,
                     &mut out,

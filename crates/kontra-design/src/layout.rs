@@ -2,13 +2,14 @@
 //! helpers built purely from MORF 2 kit primitives and KONTRA tokens.
 
 use morf::prelude::*;
-use morf_kit::{
-    Face, Ring, Role, Skin, Space, Tone, Type, apply_ring, container, ink_text, label, plate,
-};
+use morf_kit::{Face, Ring, Role, Skin, Tone, Type, apply_ring, container, ink_text, label, plate};
 
 use crate::controls::icon_button;
 use crate::icons::Icon;
-use crate::tokens::{CONTROL, HAIR, INSET, SMALL, TEXT, WEIGHT_SEMIBOLD, card_scrim_gradient, kit};
+use crate::tokens::{
+    CONTROL, HAIR, INSET, SMALL, TEXT, WEIGHT_SEMIBOLD, card_scrim_gradient, with_kit,
+    with_kit_hair,
+};
 
 pub use morf_kit::activated;
 
@@ -28,47 +29,49 @@ impl<T> IntoEl for Response<T> {
 /// Body-sized primary-ink text (`TEXT`, `Tone::Ink`).
 #[must_use]
 pub fn txt(s: impl Into<String>) -> El {
-    label(&kit(), s).ty(Type::Label).tone(Tone::Ink).el()
+    with_kit(|t| label(t, s).ty(Type::Label).tone(Tone::Ink).el())
 }
 
 /// Caption-sized primary-ink text (`SMALL`, `Tone::Ink`).
 #[must_use]
 pub fn ink_cap(s: impl Into<String>) -> El {
-    label(&kit(), s).ty(Type::Caption).tone(Tone::Ink).el()
+    with_kit(|t| label(t, s).ty(Type::Caption).tone(Tone::Ink).el())
 }
 
 /// Caption-sized primary-ink tabular monospace readout (`SMALL`, `Face::Mono`, `Tone::Ink`).
 #[must_use]
 pub fn mono_cap(s: impl Into<String>) -> El {
-    label(&kit(), s)
-        .ty(Type::Caption)
-        .face(Face::Mono)
-        .tone(Tone::Ink)
-        .el()
+    with_kit(|t| {
+        label(t, s)
+            .ty(Type::Caption)
+            .face(Face::Mono)
+            .tone(Tone::Ink)
+            .el()
+    })
 }
 
 /// Caption-sized secondary/dim text (`SMALL`, `Tone::Dim`).
 #[must_use]
 pub fn dim(s: impl Into<String>) -> El {
-    label(&kit(), s).ty(Type::Caption).tone(Tone::Dim).el()
+    with_kit(|t| label(t, s).ty(Type::Caption).tone(Tone::Dim).el())
 }
 
 /// Body-sized secondary/dim text (`TEXT`, `Tone::Dim`).
 #[must_use]
 pub fn dim_body(s: impl Into<String>) -> El {
-    label(&kit(), s).ty(Type::Label).tone(Tone::Dim).el()
+    with_kit(|t| label(t, s).ty(Type::Label).tone(Tone::Dim).el())
 }
 
 /// Text in an explicit colour (data/status/search-hit ink) via `morf_kit::ink_text`.
 #[must_use]
 pub fn tinted(s: impl Into<String>, ty: Type, color: Color) -> El {
-    ink_text(&kit(), s, ty, Face::Body, color)
+    with_kit(|t| ink_text(t, s, ty, Face::Body, color))
 }
 
 /// Applies KONTRA's emit-time tonal plane (`Role::Canvas` / `Group` / `Inset` / `Control`).
 #[must_use]
 pub(crate) fn on_plane(role: Role, el: El) -> El {
-    Skin::new(role).apply(&kit(), el)
+    with_kit(|t| Skin::new(role).apply(t, el))
 }
 
 /// Translucent modal scrim backdrop wrapping `content`.
@@ -86,57 +89,52 @@ pub fn scrim_backdrop(content: El) -> El {
     .h(Len::Pct(100.))
 }
 
-fn tokens_hair() -> morf_kit::Tokens {
-    let mut t = kit();
-    t.space = Space::on(HAIR);
-    t
-}
-
 /// Vertical group spaced by `SPACE` (`morf_kit::container::group`).
 #[must_use]
 pub fn vgroup(items: impl IntoIterator<Item = El>) -> El {
-    container::group(&kit(), items)
+    with_kit(|t| container::group(t, items))
 }
 
 /// Vertical group spaced by `TIGHT` (`morf_kit::container::block_of`).
 #[must_use]
 pub fn vtight(items: impl IntoIterator<Item = El>) -> El {
-    container::block_of(&kit(), items).align(Align::Stretch)
+    with_kit(|t| container::block_of(t, items).align(Align::Stretch))
 }
 
 /// Vertical group spaced by `HAIR`.
 #[must_use]
 pub fn vhair(items: impl IntoIterator<Item = El>) -> El {
-    container::group(&tokens_hair(), items)
+    with_kit_hair(|t| container::group(t, items))
 }
 
 /// Non-wrapping horizontal strip spaced by `SPACE`.
 #[must_use]
 pub fn hstrip(items: impl IntoIterator<Item = El>) -> El {
-    container::strip_nowrap(&kit(), items)
+    with_kit(|t| container::strip_nowrap(t, items))
 }
 
 /// Non-wrapping horizontal strip spaced by `TIGHT` (`morf_kit::container::cells`).
 #[must_use]
 pub fn htight(items: impl IntoIterator<Item = El>) -> El {
-    container::cells(&kit(), items).align(Align::Center)
+    with_kit(|t| container::cells(t, items).align(Align::Center))
 }
 
 /// Non-wrapping horizontal strip spaced by `HAIR`.
 #[must_use]
 pub fn hhair(items: impl IntoIterator<Item = El>) -> El {
-    container::strip_nowrap(&tokens_hair(), items)
+    with_kit_hair(|t| container::strip_nowrap(t, items))
 }
 
 /// Horizontal hairline separator.
 fn rule() -> El {
-    morf_kit::rule(&kit())
+    with_kit(morf_kit::rule)
 }
 
 /// Vertical hairline seam filling the height of the strip it stands in.
 #[must_use]
 pub fn seam() -> El {
-    plate(kit().tone(Tone::Hairline), [])
+    let color = with_kit(|t| t.tone(Tone::Hairline));
+    plate(color, [])
         .w(HAIR)
         .align_self(Align::Stretch)
         .shrink(0)
@@ -146,29 +144,33 @@ pub fn seam() -> El {
 /// digits line up down a column and never move their neighbours.
 #[must_use]
 pub fn tally(s: impl Into<String>, widest: &str, tone: Tone) -> El {
-    label(&kit(), s)
-        .ty(Type::Caption)
-        .face(Face::Mono)
-        .tone(tone)
-        .el()
-        .lines(1)
-        .reserve(widest)
-        .text_align(TextAlign::End)
-        .shrink(0)
+    with_kit(|t| {
+        label(t, s)
+            .ty(Type::Caption)
+            .face(Face::Mono)
+            .tone(tone)
+            .el()
+            .lines(1)
+            .reserve(widest)
+            .text_align(TextAlign::End)
+            .shrink(0)
+    })
 }
 
 /// Small sentence-case section caption label.
 #[must_use]
 pub fn section(label_text: impl Into<String>) -> El {
-    label(&kit(), label_text)
-        .ty(Type::Caption)
-        .tone(Tone::Dim)
-        .weight(WEIGHT_SEMIBOLD)
-        .el()
-        .text_size(SMALL - HAIR)
-        .lines(1)
-        .min_w(0)
-        .shrink(0)
+    with_kit(|t| {
+        label(t, label_text)
+            .ty(Type::Caption)
+            .tone(Tone::Dim)
+            .weight(WEIGHT_SEMIBOLD)
+            .el()
+            .text_size(SMALL - HAIR)
+            .lines(1)
+            .min_w(0)
+            .shrink(0)
+    })
 }
 
 /// Applies KONTRA's keyboard focus ring using a zero-blur inset spread shadow
@@ -179,7 +181,7 @@ pub(crate) fn focus_ring(el: El, visible: bool) -> El {
     if !visible {
         return el;
     }
-    apply_ring(el, &kit(), Ring::Inset)
+    with_kit(|t| apply_ring(el, t, Ring::Inset))
 }
 
 /// Smooth 180° vertical dark scrim gradient rising from a library card's foot.
@@ -196,13 +198,15 @@ pub fn sheet(ui: &mut Ui, id: &str, title_text: &str, content: El) -> Response<b
         .align(Align::Center)
         .align_self(Align::Stretch)
         .shrink(0);
-    let card = container::popover(&kit(), [header, rule(), content.grow(1.0).min_h(0)])
-        .pad(INSET * 1.5)
-        .w(TEXT * 36.0)
-        .max_w(CONTROL * 26.0)
-        .max_h(CONTROL * 24.0)
-        .clip()
-        .id(id);
+    let card = with_kit(|t| {
+        container::popover(t, [header, rule(), content.grow(1.0).min_h(0)])
+            .pad(INSET * 1.5)
+            .w(TEXT * 36.0)
+            .max_w(CONTROL * 26.0)
+            .max_h(CONTROL * 24.0)
+            .clip()
+            .id(id)
+    });
     Response {
         changed: dismissed,
         el: card,

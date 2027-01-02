@@ -314,13 +314,27 @@ struct CachedPathSheet {
 /// or re-hashing raw compressed bytes.
 #[derive(Default)]
 struct PathSheetCache {
-    entries: HashMap<(String, bool), (u64, CachedPathSheet)>,
+    entries_1x: HashMap<String, (u64, CachedPathSheet)>,
+    entries_2x: HashMap<String, (u64, CachedPathSheet)>,
     clock: u64,
 }
 
 impl PathSheetCache {
+    fn bucket_mut(&mut self, want_2x: bool) -> &mut HashMap<String, (u64, CachedPathSheet)> {
+        if want_2x {
+            &mut self.entries_2x
+        } else {
+            &mut self.entries_1x
+        }
+    }
+
     fn get(&mut self, path: &str, want_2x: bool) -> Option<CachedPathSheet> {
-        let entry = self.entries.get_mut(&(path.to_owned(), want_2x))?;
+        let map = if want_2x {
+            &mut self.entries_2x
+        } else {
+            &mut self.entries_1x
+        };
+        let entry = map.get_mut(path)?;
         self.clock = self.clock.wrapping_add(1);
         entry.0 = self.clock;
         Some(entry.1.clone())
@@ -329,27 +343,31 @@ impl PathSheetCache {
     fn insert(&mut self, path: String, want_2x: bool, item: CachedPathSheet) {
         self.clock = self.clock.wrapping_add(1);
         let tick = self.clock;
-        let key = (path, want_2x);
-        if let Some(entry) = self.entries.get_mut(&key) {
+        if let Some(entry) = self.bucket_mut(want_2x).get_mut(&path) {
             *entry = (tick, item);
             return;
         }
-        while self.entries.len() >= PATH_SHEET_CAP {
-            let Some(oldest) = self
-                .entries
+        while self.entries_1x.len() + self.entries_2x.len() >= PATH_SHEET_CAP {
+            let oldest = self
+                .entries_1x
                 .iter()
-                .min_by_key(|(_, (t, _))| *t)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            self.entries.remove(&oldest);
+                .map(|(k, (t, _))| (*t, false, k))
+                .chain(self.entries_2x.iter().map(|(k, (t, _))| (*t, true, k)))
+                .min_by_key(|(t, _, _)| *t)
+                .map(|(_, is_2x, k)| (is_2x, k.clone()));
+            match oldest {
+                Some((is_2x, k)) => {
+                    self.bucket_mut(is_2x).remove(&k);
+                }
+                None => break,
+            }
         }
-        self.entries.insert(key, (tick, item));
+        self.bucket_mut(want_2x).insert(path, (tick, item));
     }
 
     fn invalidate_path(&mut self, path: &str) {
-        self.entries.retain(|(p, _), _| p != path);
+        self.entries_1x.remove(path);
+        self.entries_2x.remove(path);
     }
 }
 
@@ -981,10 +999,13 @@ impl Pictures {
             })
             .map(|(img, _)| img)
             .or_else(|| {
-                self.ready
-                    .iter()
-                    .find(|((a, f, _), img)| *a == asset && *f == frame && img.is_some())
-                    .and_then(|(_, img)| img.as_ref().map(|(i, _)| i))
+                (1..=MAX_SMALL_QUARTERS).find_map(|step| {
+                    let bits = (f32::from(step) * 0.25).to_bits();
+                    self.ready
+                        .get(&(asset, frame, bits))
+                        .and_then(Option::as_ref)
+                        .map(|(i, _)| i)
+                })
             })
             .or_else(|| {
                 self.sized

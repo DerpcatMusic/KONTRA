@@ -9,7 +9,7 @@ use morf_kit_overlay::{
 
 use crate::controls::{control_chrome, control_emph, control_tone};
 use crate::layout::{Response, a11y_button, activated};
-use crate::tokens::{CONTROL, INSET, SPACE, TEXT, TIGHT, edges, kit};
+use crate::tokens::{CONTROL, INSET, SPACE, TEXT, TIGHT, edges, with_kit};
 use crate::ui::{Plane, TextSize, TextTone, down, entry, item as list_item, region, text};
 
 /// Opens or closes the menu `id` on a `hit` of its trigger.
@@ -31,10 +31,12 @@ pub fn toggle_popup(ui: &Ui, open: &mut Option<String>, id: &str, hit: bool) -> 
 /// Anchors `content` as an overlay popover below `anchor` using MORF 2's `Pin`.
 #[must_use]
 pub fn popup(anchor: &str, content: El) -> El {
-    container::popover(&kit(), [content])
-        .pad(TIGHT)
-        .pin(Pin::to(anchor).below())
-        .id(format!("{anchor}-popup"))
+    with_kit(|t| {
+        container::popover(t, [content])
+            .pad(TIGHT)
+            .pin(Pin::to(anchor).below())
+            .id(format!("{anchor}-popup"))
+    })
 }
 
 fn columns(items: &[&str]) -> usize {
@@ -44,14 +46,14 @@ fn columns(items: &[&str]) -> usize {
 
 fn row_face(ui: &mut Ui, id: Id, name: &str, selected: bool, centered: bool) -> El {
     let tone = control_tone(ui, id.as_str(), selected);
-    let face = row![
-        label(&kit(), name)
+    let face = row![with_kit(|t| {
+        label(t, name)
             .ty(Type::Label)
             .tone(tone)
             .el()
             .lines(1)
             .min_w(0)
-    ]
+    })]
     .align(Align::Center)
     .h(CONTROL)
     .when(centered, |e| {
@@ -96,7 +98,7 @@ pub fn menu(
     let place = MenuPlace::default()
         .columns(columns(items))
         .max_height(TEXT * 38.0);
-    let (el, changed) = action_menu_at(ui, &kit(), anchor, place, open, rows);
+    let (el, changed) = with_kit(|t| action_menu_at(ui, t, anchor, place, open, rows));
     Response { changed, el }
 }
 

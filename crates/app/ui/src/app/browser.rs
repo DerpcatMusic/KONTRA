@@ -83,46 +83,48 @@ const BROWSER_STATE_KEY: &str = "kontra-browser-ui-state";
 
 /// Accesses the browser's UI-local state (search scope chip, result filter,
 /// load intent preference, and request-bound loading target).
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn state(ui: &mut Ui) -> &mut BrowserUiState {
     ui.local::<BrowserUiState>(BROWSER_STATE_KEY)
 }
 
 /// Sets or clears the explicit removable library search scope (`In <Library> ×`).
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn set_search_scope(ui: &mut Ui, library: Option<usize>) {
     state(ui).scope_library = library;
 }
 
 /// Sets the active result filter (`All`, `Instruments`, `Snapshots`, `UserPresets`, `Issues`).
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn set_result_filter(ui: &mut Ui, filter: ResultFilter) {
     state(ui).result_filter = filter;
 }
 
 /// Sets the explicit load preference (`Auto`, `Add`, `Replace`).
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn set_load_preference(ui: &mut Ui, preference: LoadPreference) {
     state(ui).load_preference = preference;
 }
 
 /// Pins the active loading indicator to a specific `(library, preset, path)` request.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn set_loading_target(ui: &mut Ui, target: Option<LoadingTarget>) {
     state(ui).loading_target = target;
 }
 
 /// Full-canvas / empty-rack two-column browser helper for W1 `app.rs` integration.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn view_full(
     ui: &mut Ui,
     app: &mut App,
     active_part: Option<usize>,
     out: &mut Vec<Action>,
 ) -> El {
+    let t = app.look.kit();
     let width = if app.width > 0.0 { app.width } else { 1180.0 };
     view_with(
         ui,
+        &t,
         app,
         BrowserContext::full_canvas(active_part, width),
         out,
@@ -133,12 +135,11 @@ pub(crate) fn view_full(
 /// (`Docked` rail vs `FullCanvas` two-column + explicit `active_part`).
 pub(crate) fn view_with(
     ui: &mut Ui,
+    t: &morf_kit::Tokens,
     app: &mut App,
     ctx: BrowserContext,
     out: &mut Vec<Action>,
 ) -> El {
-    let t = app.look.kit();
-
     // Fold any legacy programmatic `preset_search` into the single unified `search`
     // string so there is strictly one search bar and explicit scope.
     if !app.view.preset_search.trim().is_empty() {
@@ -151,8 +152,8 @@ pub(crate) fn view_with(
         }
     }
 
-    // Pull a working copy of UI-local browser state and clear stale references.
-    let mut local = ui.local::<BrowserUiState>(BROWSER_STATE_KEY).clone();
+    // Take UI-local browser state without cloning and write it back after building the tree.
+    let mut local = std::mem::take(ui.local::<BrowserUiState>(BROWSER_STATE_KEY));
     if app.loading.is_none() {
         local.loading_target = None;
     }
@@ -194,19 +195,19 @@ pub(crate) fn view_with(
         }
     }
 
-    let top = top_chrome(ui, &t, app, ctx, &mut local, cleared_search_by_escape, out);
+    let top = top_chrome(ui, t, app, ctx, &mut local, cleared_search_by_escape, out);
     let body = match ctx.mode {
-        BrowserMode::Docked => docked_body(ui, &t, app, ctx, &mut local, out),
-        BrowserMode::FullCanvas => full_canvas_body(ui, &t, app, ctx, &mut local, out),
+        BrowserMode::Docked => docked_body(ui, t, app, ctx, &mut local, out),
+        BrowserMode::FullCanvas => full_canvas_body(ui, t, app, ctx, &mut local, out),
     };
-    let footer = action_footer(ui, &t, app, ctx, &mut local, out);
+    let footer = action_footer(ui, t, app, ctx, &mut local, out);
 
     *ui.local::<BrowserUiState>(BROWSER_STATE_KEY) = local;
 
     col![
         top,
         body.grow(1).min_h(0),
-        morf_kit::rule(&t).shrink(0),
+        morf_kit::rule(t).shrink(0),
         footer,
     ]
     .h(Len::Pct(100.))
@@ -395,7 +396,7 @@ struct GlobalSearchCache {
 #[derive(Default)]
 struct LibOrderCache {
     key: u64,
-    items: Vec<usize>,
+    items: Arc<[usize]>,
 }
 
 type SubfolderCounts = Arc<Vec<(String, usize)>>;
@@ -671,6 +672,7 @@ pub(super) fn folder_disk_path(
 /// Unclipped right-click context menu honoring explicit `active_part` from W1 `selection.rs`.
 pub(crate) fn context_menu_overlay_with(
     ui: &mut Ui,
+    t: &morf_kit::Tokens,
     app: &mut App,
     active_part: Option<usize>,
     out: &mut Vec<Action>,
@@ -812,8 +814,7 @@ pub(crate) fn context_menu_overlay_with(
         }
     };
 
-    let t = app.look.kit();
-    let (el, picked) = context_menu(ui, &ui::menu(&t), "browser-ctx-menu", pos, &mut open, items);
+    let (el, picked) = context_menu(ui, t, "browser-ctx-menu", pos, &mut open, items);
     if let Some(action) = picked {
         match action {
             BrowserCtxAction::Reveal(path) => out.push(Action::RevealPath(path)),
@@ -916,7 +917,7 @@ pub(crate) fn context_menu_overlay_with(
         state.target = None;
         return None;
     }
-    Some(ui::frame_menu(&t, el))
+    Some(ui::frame_menu(t, el))
 }
 
 // ---------------------------------------------------------------------------
@@ -1053,7 +1054,7 @@ fn framed_sectioned_menu(
     }
     let mut shown = true;
     let place = MenuPlace::default().max_height(TEXT * 24.0);
-    let (menu_el, changed) = action_menu_at(ui, &ui::menu(t), id, place, &mut shown, rows);
+    let (menu_el, changed) = action_menu_at(ui, t, id, place, &mut shown, rows);
     if !shown {
         *open = None;
     }
@@ -2782,7 +2783,7 @@ fn library_grid_content(
         starred_only,
         query.as_str(),
     ));
-    let ordered: Vec<usize> = {
+    let ordered: Arc<[usize]> = {
         let cache = ui.local::<LibOrderCache>("library-order-cache");
         if cache.key != order_key {
             let prepared = PreparedQuery::new(&query);
@@ -2827,7 +2828,7 @@ fn library_grid_content(
             cache.key = order_key;
             cache.items = matched.into_iter().map(|(i, _, _)| i).collect();
         }
-        cache.items.clone()
+        Arc::clone(&cache.items)
     };
     if ordered.is_empty() {
         return None;
@@ -3624,8 +3625,9 @@ mod tests {
         input: Input,
     ) -> Vec<super::Action> {
         let mut actions = Vec::new();
+        let t = app.look.kit();
         ui.begin_frame(input, size, 1. / 60.);
-        let el = view_with(ui, app, ctx, &mut actions);
+        let el = view_with(ui, &t, app, ctx, &mut actions);
         let _ = ui.end_frame(el);
         actions
     }
@@ -3663,7 +3665,8 @@ mod tests {
                 ViewSize::new(1180., 780.),
                 1. / 60.,
             );
-            let el = view_with(ui, app, ctx, &mut actions);
+            let t = app.look.kit();
+            let el = view_with(ui, &t, app, ctx, &mut actions);
             let _ = ui.end_frame(el);
         }
         actions

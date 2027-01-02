@@ -826,12 +826,13 @@ fn scroll_line_into_view(
     next
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) fn view(
     ui: &mut Ui,
     t: &Tokens,
     snap: &EditorSnapshot,
     part: usize,
+    pane_h: f32,
     selection: &mut EditorSelection,
     state: &mut WorkbenchUiState,
     out: &mut Vec<Action>,
@@ -1055,9 +1056,9 @@ pub(super) fn view(
         local.editing = None;
     }
 
-    // Toolbar `Insert ▾` popup menu (replaces the permanent 144px left snippet rail).
+    // Toolbar `Insert` popup menu (replaces the permanent 144px left snippet rail).
     let insert_anchor = format!("ed-{part}-scr-insert");
-    let insert_btn = press(ui, t, &insert_anchor, None, "Insert ▾", PressTone::Quiet);
+    let insert_btn = ui::menu_button(ui, t, &insert_anchor, "Insert", state.script_insert_open);
     if insert_btn.changed {
         state.script_insert_open = !state.script_insert_open;
     }
@@ -1083,10 +1084,9 @@ pub(super) fn view(
             InsertSnippetAction::Api(i),
         ));
     }
-    let menu_t = ui::menu(t);
     let (insert_menu_raw, picked_snippet) = action_menu(
         ui,
-        &menu_t,
+        t,
         &insert_anchor,
         &mut state.script_insert_open,
         insert_items,
@@ -1289,11 +1289,7 @@ pub(super) fn view(
         scroll_to_active = true;
     }
 
-    let body_h = ui
-        .rect(format!("ed-{part}-main-scroll"))
-        .map_or(CONTROL * 22.0, |r| r.h)
-        - CONTROL
-        - HAIR;
+    let body_h = pane_h - CONTROL - HAIR;
     let code_h = (body_h - CONTROL - HAIR).max(CONTROL * 6.0);
     let src_id = format!("ed-{part}-scr-{slot_u8}-src");
     let row_h = CONTROL;
@@ -1674,8 +1670,8 @@ pub(super) fn view(
             stat(t, "CPU", format!("{cpu_us:.1} µs"), Tone::Ink),
             head(
                 t,
-                Plane::Sidebar,
-                text(t, "Console", TextSize::Caption, TextTone::Secondary),
+                Plane::Panel,
+                text(t, "Console", TextSize::Caption, TextTone::Primary),
                 row![],
             ),
         ];
@@ -1684,8 +1680,8 @@ pub(super) fn view(
         }
         right.push(head(
             t,
-            Plane::Sidebar,
-            text(t, "Watch", TextSize::Caption, TextTone::Secondary),
+            Plane::Panel,
+            text(t, "Watch", TextSize::Caption, TextTone::Primary),
             row![],
         ));
         if !watch_rows.is_empty() {
@@ -1851,9 +1847,18 @@ mod tests {
             let mut bench = Bench::new(size);
             Look::GRAPHITE.sync(&mut bench.ui);
             let mut build = |ui: &mut Ui| {
-                view(ui, &t, &snap, 0, &mut sel, &mut state, &mut out)
-                    .w(size.0)
-                    .h(size.1)
+                view(
+                    ui,
+                    &t,
+                    &snap,
+                    0,
+                    CONTROL * 22.0,
+                    &mut sel,
+                    &mut state,
+                    &mut out,
+                )
+                .w(size.0)
+                .h(size.1)
             };
             bench.frame(Input::default(), &mut build);
             bench.frame(Input::default(), &mut build);
@@ -1985,9 +1990,18 @@ end on";
             let mut bench = Bench::new(size);
             Look::GRAPHITE.sync(&mut bench.ui);
             let mut build = |ui: &mut Ui| {
-                view(ui, &t, &snap, 0, &mut sel, &mut state, &mut out)
-                    .w(size.0)
-                    .h(size.1)
+                view(
+                    ui,
+                    &t,
+                    &snap,
+                    0,
+                    CONTROL * 22.0,
+                    &mut sel,
+                    &mut state,
+                    &mut out,
+                )
+                .w(size.0)
+                .h(size.1)
             };
             bench.frame(Input::default(), &mut build);
             bench.frame(Input::default(), &mut build);
@@ -2017,14 +2031,32 @@ end on";
         // Start empty so the first source update advances the cached generation.
         let empty = EditorSnapshot::default();
         bench.frame(Input::default(), &mut |ui| {
-            view(ui, &t, &empty, 0, &mut sel, &mut state, &mut out)
+            view(
+                ui,
+                &t,
+                &empty,
+                0,
+                CONTROL * 22.0,
+                &mut sel,
+                &mut state,
+                &mut out,
+            )
         });
         let mut build = |ui: &mut Ui| {
             // Simulate unrelated workbench edits during scrolling.
             snap.revision += 1;
-            view(ui, &t, &snap, 0, &mut sel, &mut state, &mut out)
-                .w(size.0)
-                .h(size.1)
+            view(
+                ui,
+                &t,
+                &snap,
+                0,
+                CONTROL * 22.0,
+                &mut sel,
+                &mut state,
+                &mut out,
+            )
+            .w(size.0)
+            .h(size.1)
         };
 
         // Cold open + settle.
@@ -2130,7 +2162,16 @@ end on";
         snap.revision += 1;
         snap.scripts[0].source = "on init\nend on".into();
         bench.frame(Input::default(), &mut |ui| {
-            view(ui, &t, &snap, 0, &mut sel, &mut state, &mut out)
+            view(
+                ui,
+                &t,
+                &snap,
+                0,
+                CONTROL * 22.0,
+                &mut sel,
+                &mut state,
+                &mut out,
+            )
         });
         let local = bench
             .ui
@@ -2146,7 +2187,16 @@ end on";
         state.script_drafts.remove(&0);
         state.script_dirty.insert(0, true);
         bench.frame(Input::default(), &mut |ui| {
-            view(ui, &t, &snap, 0, &mut sel, &mut state, &mut out)
+            view(
+                ui,
+                &t,
+                &snap,
+                0,
+                CONTROL * 22.0,
+                &mut sel,
+                &mut state,
+                &mut out,
+            )
         });
         assert_eq!(state.script_drafts[&0], snap.scripts[0].source);
     }
@@ -2173,9 +2223,18 @@ end on";
         Look::GRAPHITE.sync(&mut bench.ui);
         {
             let mut build = |ui: &mut Ui| {
-                view(ui, &t, &snap, 0, &mut sel, &mut state, &mut out)
-                    .w(size.0)
-                    .h(size.1)
+                view(
+                    ui,
+                    &t,
+                    &snap,
+                    0,
+                    CONTROL * 22.0,
+                    &mut sel,
+                    &mut state,
+                    &mut out,
+                )
+                .w(size.0)
+                .h(size.1)
             };
             bench.frame(Input::default(), &mut build);
             for id in ["ed-0-scr-insert", "ed-0-scr-insert:0", "ed-0-scr-2-compile"] {
@@ -2216,9 +2275,18 @@ end on";
         let mut bench = Bench::new(size);
         Look::GRAPHITE.sync(&mut bench.ui);
         let mut build = |ui: &mut Ui| {
-            view(ui, &t, &snap, 0, &mut sel, &mut state, &mut out)
-                .w(size.0)
-                .h(size.1)
+            view(
+                ui,
+                &t,
+                &snap,
+                0,
+                CONTROL * 22.0,
+                &mut sel,
+                &mut state,
+                &mut out,
+            )
+            .w(size.0)
+            .h(size.1)
         };
         bench.frame(Input::default(), &mut build);
         bench.frame(Input::default(), &mut build);
@@ -2240,7 +2308,18 @@ end on";
             Some(marker_line),
             "case-insensitive search must jump active line to marker_line"
         );
-        let mut build = |ui: &mut Ui| view(ui, &t, &snap, 0, &mut sel, &mut state, &mut out);
+        let mut build = |ui: &mut Ui| {
+            view(
+                ui,
+                &t,
+                &snap,
+                0,
+                CONTROL * 22.0,
+                &mut sel,
+                &mut state,
+                &mut out,
+            )
+        };
         let marker_id = format!("ed-0-scr-0-line-{marker_line}");
         let marker_rect = bench.rect(&marker_id);
         assert!(

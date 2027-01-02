@@ -29,8 +29,8 @@ use super::modulation::{
     typed,
 };
 use super::widgets::{
-    LfoCurveState, ModSelection, WorkbenchUiState, drag_tx_id, emit_edit, hash_val, resolve_group,
-    source_color, target_groups,
+    LfoCurveState, ModSelection, WorkbenchUiState, drag_tx_id, emit_edit, fact, hash_val,
+    source_color,
 };
 
 /// Compact tile dimensions (token-scaled, never raw pixels).
@@ -123,7 +123,7 @@ impl<'a> DockCtx<'a> {
                 .align(Align::Stretch)
                 .justify(Justify::Center)
                 .full_h();
-            let body = ui::rail(t, CONTROL * 4.5, rail, canvas.pad(TIGHT))
+            let body = ui::rail(t, CONTROL * 5.75, rail, canvas.pad(TIGHT))
                 .flex(1.0)
                 .min_h(0);
             return ui::down(t, [header, body]).full_h();
@@ -140,54 +140,6 @@ impl<'a> DockCtx<'a> {
             groups: self.targets,
             snap: self.snap,
         }
-    }
-}
-
-/// Reusable standalone view of the Modulator Dock + Selected Editor.
-#[allow(dead_code)]
-pub(super) fn view(
-    ui: &mut Ui,
-    t: &Tokens,
-    snap: &EditorSnapshot,
-    part: usize,
-    selection: &mut EditorSelection,
-    state: &mut WorkbenchUiState,
-    out: &mut Vec<Action>,
-) -> El {
-    let Some(grp) = resolve_group(snap, selection, state) else {
-        return row![ui::text(
-            t,
-            "Select a group",
-            TextSize::Caption,
-            TextTone::Secondary
-        )]
-        .center()
-        .h(CONTROL);
-    };
-    let targets = target_groups(snap, selection.edit_all_groups, grp);
-    let routes: Vec<&EditorModRoute> = snap.mod_routes.iter().filter(|r| r.group == grp).collect();
-    let group = snap.groups.iter().find(|g| g.index == grp);
-    let env = group.map(|g| g.envelope).unwrap_or_default();
-    let cx = DockCtx {
-        compact: false,
-        part,
-        grp,
-        targets: &targets,
-        routes: &routes,
-        lfos: group.map_or(&[], |g| g.lfos.as_slice()),
-        mod_envelopes: group.map_or(&[], |g| g.mod_envelopes.as_slice()),
-        snap,
-    };
-
-    let (dock_el, editor_el, popups) =
-        render_dock_and_editor(ui, t, cx, &env, selection, state, out);
-    let body = ui::down(t, [dock_el, editor_el]);
-    if popups.is_empty() {
-        body
-    } else {
-        let mut layers = vec![body];
-        layers.extend(popups);
-        stack(layers)
     }
 }
 
@@ -249,10 +201,6 @@ pub(super) fn render_dock_and_editor(
 
     *ui.local::<ModDockLocal>(&local_id) = local;
     (dock_el, editor_el, popups)
-}
-
-fn fact(t: &Tokens, s: &str) -> El {
-    ui::text(t, s, TextSize::Caption, TextTone::Secondary)
 }
 
 pub(super) fn add_lfo(cx: DockCtx<'_>, wave: u8, out: &mut Vec<Action>) {
@@ -476,37 +424,40 @@ fn dock_band(
     );
 
     let mut nav_items = Vec::with_capacity(5);
-    let mut bank =
-        |heading: &str, prefix: &str, key: &str, indices: &mut dyn Iterator<Item = usize>| {
-            let mut chips = Vec::with_capacity(indices.size_hint().0);
-            for at in indices {
-                let number = (at + 1).to_string();
-                let name = format!("{prefix} {number}");
-                let id = format!("ed-{part}-mod-tile-{key}-{at}");
-                if activated(ui, &id) {
-                    state.selected_mod = ModSelection::Source(name.clone());
-                }
-                let grip = mod_link::source(
-                    ui,
-                    t,
-                    link_cx,
-                    (&handle_id(part, &name), &name),
-                    SourceFace::Numbered,
-                );
-                let selected = active.eq_ignore_ascii_case(&name);
-                let ink = source_color(t, &name);
-                let label = ui::text(t, number, TextSize::Caption, TextTone::Primary);
-                // Separate hit boxes: selecting a number must never arm a drag.
-                let select = ui::item(t, &id, selected, selected.then_some(ink), label, row([]))
-                    .w(CONTROL * 1.75)
-                    .tip(&name)
-                    .control(a11y_button(format!("Edit {name}")));
-                chips.push(row![select, grip].align(Align::Center).shrink(0));
+    let mut bank = |heading: &str,
+                    prefix: &str,
+                    key: &str,
+                    leading_seam: bool,
+                    indices: &mut dyn Iterator<Item = usize>| {
+        let mut chips = Vec::with_capacity(indices.size_hint().0);
+        for at in indices {
+            let number = (at + 1).to_string();
+            let name = format!("{prefix} {number}");
+            let id = format!("ed-{part}-mod-tile-{key}-{at}");
+            if activated(ui, &id) {
+                state.selected_mod = ModSelection::Source(name.clone());
             }
-            chip_group_cluster(t, heading, chips)
-        };
+            let grip = mod_link::source(
+                ui,
+                t,
+                link_cx,
+                (&handle_id(part, &name), &name),
+                SourceFace::Numbered,
+            );
+            let selected = active.eq_ignore_ascii_case(&name);
+            let ink = source_color(t, &name);
+            let label = ui::text(t, number, TextSize::Caption, TextTone::Primary);
+            // Separate hit boxes: selecting a number must never arm a drag.
+            let select = ui::item(t, &id, selected, selected.then_some(ink), label, row([]))
+                .w(CONTROL * 1.75)
+                .tip(&name)
+                .control(a11y_button(format!("Edit {name}")));
+            chips.push(row![select, grip].align(Align::Center).shrink(0));
+        }
+        chip_group_cluster(t, heading, chips, 4, leading_seam)
+    };
     if lfo_count > 0 {
-        nav_items.push(bank("LFO", "LFO", "lfo", &mut (0..lfo_count)));
+        nav_items.push(bank("LFO", "LFO", "lfo", false, &mut (0..lfo_count)));
     }
     let mut envs = cx
         .mod_envelopes
@@ -518,7 +469,7 @@ fn dock_band(
     let envelopes = envs
         .peek()
         .is_some()
-        .then(|| bank("Env", "Envelope", "modenv", &mut envs));
+        .then(|| bank("Env", "Envelope", "modenv", true, &mut envs));
 
     // Amp Envelope tile (always present).
     {
@@ -571,7 +522,7 @@ fn dock_band(
             );
             played_chips.push(played_chip(t, &chip_id, &name, selected, grip));
         }
-        nav_items.push(chip_group_cluster(t, "Played", played_chips));
+        nav_items.push(chip_group_cluster(t, "Played", played_chips, 4, true));
     }
 
     // Group 3: Macros packed in a compact 2-row cluster aligned to `TILE_H`.
@@ -593,16 +544,16 @@ fn dock_band(
             let val_badge = ui::num(t, format!("{:.0}%", m.value * 100.0), "100%");
             macro_chips.push(played_chip(t, &chip_id, &label, selected, val_badge));
         }
-        nav_items.push(chip_group_cluster(t, "Macros", macro_chips));
+        nav_items.push(chip_group_cluster(t, "Macros", macro_chips, 2, true));
     }
 
     let nav_strip = ui::region(
         t,
         Plane::Panel,
         cells(t, nav_items)
+            .wrap()
             .align(Align::Stretch)
             .pad((SPACE, TIGHT))
-            .scroll_x()
             .id(format!("ed-{part}-mod-dock-scroll")),
     )
     .shrink(0);
@@ -611,8 +562,14 @@ fn dock_band(
 }
 
 /// Packs compact chips into a two-row cluster matching `TILE_H` height inside the single navigator.
-fn chip_group_cluster(t: &Tokens, heading_text: &str, chips: Vec<El>) -> El {
-    let mid = if chips.len() <= 4 {
+fn chip_group_cluster(
+    t: &Tokens,
+    heading_text: &str,
+    chips: Vec<El>,
+    max_single_row: usize,
+    leading_seam: bool,
+) -> El {
+    let mid = if chips.len() <= max_single_row {
         chips.len()
     } else {
         chips.len().div_ceil(2)
@@ -628,9 +585,13 @@ fn chip_group_cluster(t: &Tokens, heading_text: &str, chips: Vec<El>) -> El {
         rows.push(cells(t, row_b).align(Align::Center));
     }
     let body = col(rows).align(Align::Start).shrink(0);
-    row![ui::vseam(t), body.pad((SPACE, 0.0))]
-        .align(Align::Stretch)
-        .shrink(0)
+    if leading_seam {
+        row![ui::vseam(t), body.pad((SPACE, 0.0))]
+            .align(Align::Stretch)
+            .shrink(0)
+    } else {
+        body
+    }
 }
 
 /// One compact live-thumbnail tile in the Modulator Dock.
@@ -864,14 +825,8 @@ fn shape_picker(
     } else {
         Vec::new()
     };
-    let (menu, picked) = action_menu_at(
-        ui,
-        &ui::menu(t),
-        id,
-        MenuPlace::default().columns(2),
-        &mut open,
-        rows,
-    );
+    let (menu, picked) =
+        action_menu_at(ui, t, id, MenuPlace::default().columns(2), &mut open, rows);
     if local.lfo_preset_menu == Some(at) && !open {
         local.lfo_preset_menu = None;
     }
@@ -1325,35 +1280,49 @@ fn curve_to_env(model: &CurveModel, base: &EditorEnvelope) -> EditorEnvelope {
     }
 }
 
-fn env_editor(
+/// Unified interactive AHDSR precision editor shared between the group Amp Envelope (`mod_idx = None`)
+/// and extra modulation envelopes (`mod_idx = Some(idx)`).
+#[allow(clippy::too_many_arguments)]
+fn ahdsr_editor(
     ui: &mut Ui,
     t: &Tokens,
     cx: DockCtx<'_>,
     env: &EditorEnvelope,
+    mod_idx: Option<usize>,
+    title: &str,
+    head_end: El,
+    ink: Color,
+    surface: &mut CurveSurface,
+    model: &mut CurveModel,
+    model_hash: &mut u64,
     state: &mut WorkbenchUiState,
-    local: &mut ModDockLocal,
     out: &mut Vec<Action>,
 ) -> El {
     let part = cx.part;
+    let id_prefix = match mod_idx {
+        None => format!("ed-{part}-mod-env"),
+        Some(idx) => format!("ed-{part}-mod-modenv-{idx}"),
+    };
     let env_hash = hash_val(&(
         cx.grp,
+        mod_idx,
         env.attack_ms.to_bits(),
         env.hold_ms.to_bits(),
         env.decay_ms.to_bits(),
         env.sustain.to_bits(),
         env.release_ms.to_bits(),
     ));
-    if local.env_hash != env_hash && !local.env_surface.state.is_dragging() {
-        local.env_model = env_to_curve(env);
-        local.env_hash = env_hash;
+    if *model_hash != env_hash && !surface.state.is_dragging() {
+        *model = env_to_curve(env);
+        *model_hash = env_hash;
     }
 
-    let curve_id = format!("ed-{part}-mod-env-curve");
+    let curve_id = format!("{id_prefix}-curve");
     let place = pointer_in(ui, &curve_id);
-    let curve_edit = local.env_surface.points(
+    let curve_edit = surface.points(
         ui,
         &curve_id,
-        &mut local.env_model,
+        model,
         place,
         morf_kit_curve::PointSpec {
             mode: SegmentMode::Smooth,
@@ -1363,23 +1332,24 @@ fn env_editor(
     );
 
     let mut next = if curve_edit.changed {
-        curve_to_env(&local.env_model, env)
+        curve_to_env(model, env)
     } else {
         *env
     };
     let mut changed = curve_edit.changed;
 
     let link_cx = cx.link_cx();
+    let is_amp = mod_idx.is_none();
     let mut cells_out = Vec::with_capacity(5);
     for (key, name, mod_tgt, kind, value, max, default) in [
         (
             "a",
             "Attack",
-            Some("Attack Time"),
+            is_amp.then_some("Attack Time"),
             ParamKind::Box,
             &mut next.attack_ms,
             5000.0,
-            0.0,
+            if is_amp { 0.0 } else { 10.0 },
         ),
         (
             "h",
@@ -1393,11 +1363,11 @@ fn env_editor(
         (
             "d",
             "Decay",
-            Some("Decay Time"),
+            is_amp.then_some("Decay Time"),
             ParamKind::Box,
             &mut next.decay_ms,
             8000.0,
-            250.0,
+            if is_amp { 250.0 } else { 300.0 },
         ),
         (
             "s",
@@ -1406,19 +1376,19 @@ fn env_editor(
             ParamKind::Level,
             &mut next.sustain,
             1.0,
-            1.0,
+            if is_amp { 1.0 } else { 0.0 },
         ),
         (
             "r",
             "Release",
-            Some("Release Time"),
+            is_amp.then_some("Release Time"),
             ParamKind::Box,
             &mut next.release_ms,
             8000.0,
-            150.0,
+            if is_amp { 150.0 } else { 200.0 },
         ),
     ] {
-        let id = format!("ed-{part}-mod-env-{key}");
+        let id = format!("{id_prefix}-{key}");
         let mut now = f64::from(*value);
         let v = if key == "s" {
             ScalarValue::new(&id, &mut now, 0.0..=max)
@@ -1455,51 +1425,90 @@ fn env_editor(
 
     if changed {
         for &group in cx.targets {
-            emit_edit(
-                out,
-                part,
-                drag_tx_id(part, 4, group, 0),
-                EditOp::SetGroupEnvelope {
-                    group,
-                    attack_ms: next.attack_ms,
-                    hold_ms: next.hold_ms,
-                    decay_ms: next.decay_ms,
-                    sustain: next.sustain,
-                    release_ms: next.release_ms,
-                },
-            );
+            match mod_idx {
+                None => emit_edit(
+                    out,
+                    part,
+                    drag_tx_id(part, 4, group, 0),
+                    EditOp::SetGroupEnvelope {
+                        group,
+                        attack_ms: next.attack_ms,
+                        hold_ms: next.hold_ms,
+                        decay_ms: next.decay_ms,
+                        sustain: next.sustain,
+                        release_ms: next.release_ms,
+                    },
+                ),
+                Some(idx) => emit_edit(
+                    out,
+                    part,
+                    drag_tx_id(part, 36, group, idx),
+                    EditOp::SetModEnvelope {
+                        group,
+                        envelope: idx,
+                        attack_ms: next.attack_ms,
+                        hold_ms: next.hold_ms,
+                        decay_ms: next.decay_ms,
+                        sustain: next.sustain,
+                        release_ms: next.release_ms,
+                    },
+                ),
+            }
         }
     }
 
-    let ink = source_color(t, MOD_SOURCES[2]);
     let quarters = vec![0.25, 0.5, 0.75];
     let plot_el = plot(t, ink)
-        .curve(model_points(&local.env_model, PLOT_STEPS))
+        .curve(model_points(model, PLOT_STEPS))
         .grid(quarters.clone(), quarters)
         .zero(0.96)
         .el()
         .id(&curve_id)
         .cursor(Cursor::Crosshair)
         .tip("Drag envelope knots to sculpt Attack, Hold, Decay, Sustain and Release")
-        .control(A11y::new("Amp Envelope AHDSR curve", "slider"));
-    let lit = local
-        .env_surface
+        .control(A11y::new(format!("{title} AHDSR curve"), "slider"));
+    let lit = surface
         .state
         .selected
         .first()
         .copied()
-        .or(local.env_surface.state.hot_knot);
-    let canvas = stack![plot_el, model_nodes(t, &local.env_model, lit)];
+        .or(surface.state.hot_knot);
+    let canvas = stack![plot_el, model_nodes(t, model, lit)];
+    cx.curve_editor(t, title, head_end, canvas, CONTROL * 4.25, cells_out)
+}
+
+fn env_editor(
+    ui: &mut Ui,
+    t: &Tokens,
+    cx: DockCtx<'_>,
+    env: &EditorEnvelope,
+    state: &mut WorkbenchUiState,
+    local: &mut ModDockLocal,
+    out: &mut Vec<Action>,
+) -> El {
     let end = if cx.compact {
-        let id = format!("ed-{part}-sf-modsrc-{}-0", cx.grp);
-        mod_link::source(ui, t, link_cx, (&id, MOD_SOURCES[2]), SourceFace::Plus)
+        let id = format!("ed-{}-sf-modsrc-{}-0", cx.part, cx.grp);
+        mod_link::source(ui, t, cx.link_cx(), (&id, MOD_SOURCES[2]), SourceFace::Plus)
     } else {
         fact(t, "AHDSR")
     };
-    cx.curve_editor(t, "Amp Envelope", end, canvas, CONTROL * 4.25, cells_out)
+    ahdsr_editor(
+        ui,
+        t,
+        cx,
+        env,
+        None,
+        "Amp Envelope",
+        end,
+        source_color(t, MOD_SOURCES[2]),
+        &mut local.env_surface,
+        &mut local.env_model,
+        &mut local.env_hash,
+        state,
+        out,
+    )
 }
 
-#[allow(clippy::too_many_lines)]
 fn mod_env_editor(
     ui: &mut Ui,
     t: &Tokens,
@@ -1553,7 +1562,6 @@ fn mod_env_editor(
         fact(t, kind_text)
     };
     let head_end = strip_nowrap(t, [kind, del.el]).align(Align::Center);
-    let curve_id = format!("ed-{part}-mod-modenv-{idx}-curve");
 
     if !mod_env.editable_ahdsr {
         let quarters = vec![0.25, 0.5, 0.75];
@@ -1562,7 +1570,7 @@ fn mod_env_editor(
             .grid(quarters.clone(), quarters)
             .zero(0.96)
             .el()
-            .id(&curve_id);
+            .id(format!("ed-{part}-mod-modenv-{idx}-curve"));
         let well = cx.well(t, plot_el);
         let note = ui::fields(
             t,
@@ -1577,135 +1585,21 @@ fn mod_env_editor(
         return ui::section(t, &title, head_end, ui::down(t, [well, note]));
     }
 
-    let env_hash = hash_val(&(
-        cx.grp,
-        idx,
-        env.attack_ms.to_bits(),
-        env.hold_ms.to_bits(),
-        env.decay_ms.to_bits(),
-        env.sustain.to_bits(),
-        env.release_ms.to_bits(),
-    ));
-    if local.mod_env_hash != env_hash && !local.mod_env_surface.state.is_dragging() {
-        local.mod_env_model = env_to_curve(env);
-        local.mod_env_hash = env_hash;
-    }
-
-    let place = pointer_in(ui, &curve_id);
-    let curve_edit = local.mod_env_surface.points(
+    ahdsr_editor(
         ui,
-        &curve_id,
+        t,
+        cx,
+        env,
+        Some(idx),
+        &title,
+        head_end,
+        ink,
+        &mut local.mod_env_surface,
         &mut local.mod_env_model,
-        place,
-        morf_kit_curve::PointSpec {
-            mode: SegmentMode::Smooth,
-            step: [0.02, 0.02],
-            next_mode: None,
-        },
-    );
-
-    let mut next = if curve_edit.changed {
-        curve_to_env(&local.mod_env_model, env)
-    } else {
-        *env
-    };
-    let mut changed = curve_edit.changed;
-
-    let mut cells_out = Vec::with_capacity(5);
-    for (key, name, kind, value, max, default) in [
-        (
-            "a",
-            "Attack",
-            ParamKind::Box,
-            &mut next.attack_ms,
-            5000.0,
-            10.0,
-        ),
-        ("h", "Hold", ParamKind::Box, &mut next.hold_ms, 5000.0, 0.0),
-        (
-            "d",
-            "Decay",
-            ParamKind::Box,
-            &mut next.decay_ms,
-            8000.0,
-            300.0,
-        ),
-        (
-            "s",
-            "Sustain",
-            ParamKind::Level,
-            &mut next.sustain,
-            1.0,
-            0.0,
-        ),
-        (
-            "r",
-            "Release",
-            ParamKind::Box,
-            &mut next.release_ms,
-            8000.0,
-            200.0,
-        ),
-    ] {
-        let id = format!("ed-{part}-mod-modenv-{idx}-{key}");
-        let mut now = f64::from(*value);
-        let v = if key == "s" {
-            ScalarValue::new(&id, &mut now, 0.0..=max)
-                .default(default)
-                .format(|v| format!("{:.0}%", v * 100.0))
-                .parse(|s| typed(s, 100.0))
-                .widest_text("100%")
-        } else {
-            time(id.clone(), &mut now, max, default)
-        };
-        let mut v = v.label(name).description(name);
-        let cell = ui::param(ui, t, kind, &mut v, None);
-        drop(v);
-        if cell.changed {
-            *value = now as f32;
-            changed = true;
-        }
-        cells_out.push(cell.el);
-    }
-
-    if changed {
-        for &group in cx.targets {
-            emit_edit(
-                out,
-                part,
-                drag_tx_id(part, 36, group, idx),
-                EditOp::SetModEnvelope {
-                    group,
-                    envelope: idx,
-                    attack_ms: next.attack_ms,
-                    hold_ms: next.hold_ms,
-                    decay_ms: next.decay_ms,
-                    sustain: next.sustain,
-                    release_ms: next.release_ms,
-                },
-            );
-        }
-    }
-
-    let quarters = vec![0.25, 0.5, 0.75];
-    let plot_el = plot(t, ink)
-        .curve(model_points(&local.mod_env_model, PLOT_STEPS))
-        .grid(quarters.clone(), quarters)
-        .zero(0.96)
-        .el()
-        .id(&curve_id)
-        .cursor(Cursor::Crosshair)
-        .tip("Drag envelope knots to sculpt Attack, Hold, Decay, Sustain and Release")
-        .control(A11y::new(format!("{title} AHDSR curve"), "slider"));
-    let lit = local
-        .mod_env_surface
-        .state
-        .selected
-        .first()
-        .copied()
-        .or(local.mod_env_surface.state.hot_knot);
-    let canvas = stack![plot_el, model_nodes(t, &local.mod_env_model, lit)];
-    cx.curve_editor(t, &title, head_end, canvas, CONTROL * 4.25, cells_out)
+        &mut local.mod_env_hash,
+        state,
+        out,
+    )
 }
 
 // --- Played Source & Macro Precision Editors ---
@@ -1851,7 +1745,14 @@ fn played_editor(
         CONTROL * 6.0,
         vec![
             fact(t, desc),
-            fact(t, &format!("{count} active route(s) in this group")),
+            fact(
+                t,
+                &if count == 1 {
+                    "1 active route in this group".to_owned()
+                } else {
+                    format!("{count} active routes in this group")
+                },
+            ),
         ],
     );
     ui::section(t, source, fact(t, kind_tag), ui::down(t, [well, info]))
@@ -1921,10 +1822,10 @@ fn macro_editor(
         .well(t, stack![plot_el, marker])
         .id(format!("ed-{}-mod-macro-curve-{macro_index}", cx.part));
 
-    let bound_text = if m.bindings.is_empty() {
-        "No bindings yet — pick a target below".to_owned()
-    } else {
-        format!("{} binding(s) linked", m.bindings.len())
+    let bound_text = match m.bindings.len() {
+        0 => "No bindings yet — pick a target below".to_owned(),
+        1 => "1 binding linked".to_owned(),
+        n => format!("{n} bindings linked"),
     };
     let del = ui::press(
         ui,

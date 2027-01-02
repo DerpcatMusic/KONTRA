@@ -858,19 +858,24 @@ impl Live {
             self.page = page;
             page
         });
-        let (keybed, names) = (keybed::keybed(engine.keys()), keybed::names(engine.keys()));
-        let pressed = keybed::pressed(engine.keys(), engine.pressed_support());
+        let engine_keys = engine.keys();
+        let support = engine.pressed_support();
         let message = engine.message() != self.tree.message;
         if message {
             self.tree.message = engine.message().to_owned();
         }
-        let keys = message
-            || keybed != self.tree.keybed
-            || names != self.tree.key_names
-            || pressed != self.tree.key_pressed;
-        if keys {
-            (self.tree.keybed, self.tree.key_names, self.tree.key_pressed) =
-                (keybed, names, pressed);
+        let mut keys = message;
+        if !keybed::keybed_eq(engine_keys, &self.tree.keybed) {
+            self.tree.keybed = keybed::keybed(engine_keys);
+            keys = true;
+        }
+        if !keybed::names_eq(engine_keys, &self.tree.key_names) {
+            self.tree.key_names = keybed::names(engine_keys);
+            keys = true;
+        }
+        if !keybed::pressed_eq(engine_keys, support, self.tree.key_pressed.as_deref()) {
+            self.tree.key_pressed = keybed::pressed(engine_keys, support);
+            keys = true;
         }
         let mut changed = Vec::new();
         for (n, (&key, seen)) in self.keys.iter().zip(&mut self.seen).enumerate() {

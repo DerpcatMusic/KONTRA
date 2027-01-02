@@ -250,7 +250,7 @@ fn zones_by_group<'a>(snap: &'a EditorSnapshot, filter: &str) -> HashMap<usize, 
 }
 
 fn zone_matches(z: &EditorZone, filter: &str) -> bool {
-    filter.is_empty() || z.sample_name.to_ascii_lowercase().contains(filter)
+    super::widgets::contains_ascii_ci(&z.sample_name, filter)
 }
 
 /// What the plan of the rows depends on and a press in one of them can change.
@@ -260,8 +260,26 @@ fn plan_key(selection: &EditorSelection, state: &WorkbenchUiState, folds: TreeFo
         all.sort_unstable();
         all
     };
+    let scope_key = match selection.scope {
+        EditScope::Part(p) => (0u8, usize::from(p), 0usize),
+        EditScope::Group { part, group } => (1, usize::from(part), group),
+        EditScope::Zone { part, group, zone } => (2, (usize::from(part) << 16) | group, zone),
+        EditScope::Rack { part, rack } => {
+            let rack_id = match rack {
+                EditorRack::Inserts => 0,
+                EditorRack::Sends => 1,
+                EditorRack::Main => 2,
+                EditorRack::Bus(b) => 3 + b * 2,
+                EditorRack::Group(g) => 4 + g * 2,
+            };
+            (3, usize::from(part), rack_id)
+        }
+        EditScope::Script { part, slot } => (4, usize::from(part), usize::from(slot)),
+        EditScope::Bus { part, bus } => (5, usize::from(part), bus),
+        EditScope::GraphNode { part, node } => (6, usize::from(part), usize::from(node)),
+    };
     hash_val(&(
-        format!("{:?}", selection.scope),
+        scope_key,
         folded,
         (folds.buses, folds.groups, state.tree_art_filter),
         state.renaming_group,
@@ -402,11 +420,11 @@ pub(super) fn view(
         strip_nowrap(t, [filter_r.el.grow(1.0), clr.el])
     };
 
-    // --- Right-click menu (`Plane::Popup` framed via `ui::menu` + `ui::framed`) ---
+    // --- Right-click menu (`Plane::Popup` framed via `ui::frame_menu`) ---
     let menu_items = build_context_menu_items(p, snap, state.tree_menu_target);
     let (menu_el, picked_action) = context_menu(
         ui,
-        &ui::menu(t),
+        t,
         format!("ed-{part}-tree-ctx"),
         state.tree_menu_pos,
         &mut state.tree_menu_open,

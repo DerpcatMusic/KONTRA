@@ -1265,13 +1265,15 @@ fn text_el_with_font_axes(
     font: Option<&kontra_ui_pictures::Font>,
     wdth: Option<f32>,
 ) -> El {
-    let el = morf_kit::ink_text(
-        &kontra_design::kit(),
-        t.to_owned(),
-        morf_kit::Type::Caption,
-        morf_kit::Face::Body,
-        ink,
-    )
+    let el = kontra_design::with_kit(|kit| {
+        morf_kit::ink_text(
+            kit,
+            t.to_owned(),
+            morf_kit::Type::Caption,
+            morf_kit::Face::Body,
+            ink,
+        )
+    })
     .text_size(size)
     .lines(1)
     .min_w(0.);
@@ -1556,13 +1558,14 @@ fn minimal_knob(
     };
 
     let t = (f64::from(turn) / 1000.).clamp(0., 1.) as f32;
-    let kit = kontra_design::kit();
     // Use KONTRA's canonical machined graphite knob style (cylinder cap, recessed moat,
     // indicator groove, crisp outer ring) without solid bright hue fills.
-    let dial = knob_face(&kit, t)
-        .style(kontra_design::KNOB_STYLE)
-        .size(side as f32)
-        .el();
+    let dial = kontra_design::with_kit(|kit| {
+        knob_face(kit, t)
+            .style(kontra_design::KNOB_STYLE)
+            .size(side as f32)
+            .el()
+    });
     let mut parts = vec![place_at(dial, dial_x as f32, dial_y as f32)];
 
     if show_title {
@@ -1617,13 +1620,16 @@ pub(super) fn face(
                 height > width
             };
             if !bare && background.is_none() && bar.is_none() && w.colors.on.is_none() {
-                let kit = kontra_design::kit();
                 let across = if vertical { width } else { height };
-                let mut face = slider_face(&kit, t as f32).thickness(across as f32);
-                if vertical {
-                    face = face.vertical();
-                }
-                return face.el().w(width).h(height);
+                return kontra_design::with_kit(|kit| {
+                    let mut face = slider_face(kit, t as f32).thickness(across as f32);
+                    if vertical {
+                        face = face.vertical();
+                    }
+                    face.el()
+                })
+                .w(width)
+                .h(height);
             }
             let (len, across) = if vertical {
                 (height, width)
