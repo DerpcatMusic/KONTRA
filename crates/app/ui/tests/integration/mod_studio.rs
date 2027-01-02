@@ -1,6 +1,6 @@
 //! Headless MORF `Bench` integration tests for Wave 12 lane W12-3:
 //! Vital / Serum 2 / Modulith live-thumbnail Modulator Dock, single Precision Editor,
-//! KURV drag-to-modulate with 24 px magnetic Smart Snap, depth badge drag/inspect/remove,
+//! drag-to-modulate with 24 px magnetic Smart Snap, depth badge drag/inspect/remove,
 //! and FX parameter modulation targets (`fx:<slot>:<param>`).
 
 use kontra_protocol::edit::{
@@ -246,7 +246,7 @@ fn dock_displays_sixteen_lfos_without_crowding_and_switches_single_precision_edi
 }
 
 #[test]
-fn kurv_drag_smart_snap_and_depth_badge_emit_real_edit_ops() {
+fn mod_drag_smart_snap_and_depth_badge_emit_real_edit_ops() {
     let mut bench = Bench::new((1280.0, 820.0));
     let mut app = mod_studio_app(
         4,

@@ -423,7 +423,7 @@ fn setup_view_three_stage_flow_reusable_output_strip_level_fill_and_mod_link() {
             "{size:?}: ParamKind::Level Volume unfilled right edge must be Well ({well_rgba:?}), got {right_px:?}"
         );
 
-        // Existing route LFO 1 -> Cutoff paints KURV right-edge depth badge via `mod_link::target`.
+        // Existing route LFO 1 -> Cutoff paints a right-edge depth badge via `mod_link::target`.
         assert!(
             bench.ui.rect("ed-0-sf-grpfx-0-s-0-p-0-mod-mod-0").is_some(),
             "{size:?}: modulated Cutoff must render mod_link right-edge depth badge"

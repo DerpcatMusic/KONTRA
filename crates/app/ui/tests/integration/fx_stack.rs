@@ -2,7 +2,7 @@
 //! - Edit → FX Phase Plant / Falcon stacked active FX modules (only active slots, no 8-slot void)
 //! - Signal-hierarchy breadcrumb (`Group → Bus → Main | Inserts Sends | + Bus`)
 //! - Reusable `mixer::strip::render_channel_strip` with ZERO fake voice-count meters
-//! - KURV `mod_link::target` modulation badge on Group FX parameters
+//! - `mod_link::target` modulation badge on Group FX parameters
 //! - Shared searchable/writable `ui::effect_picker` in both Edit → FX and Console Mixer (`+ FX`)
 //! - 8/8 slots-full guard (never silently overwrites slot 8)
 
@@ -348,7 +348,7 @@ fn edit_fx_renders_stacked_active_cards_breadcrumb_and_reusable_strip_at_both_si
             );
         }
 
-        // Group FX Cutoff has KURV mod_link drop target and depth badge for the LFO 1 route.
+        // Group FX Cutoff has a `mod_link` drop target and depth badge for the LFO 1 route.
         assert!(bench.ui.rect("ed-0-fxc-rack-s-0-p-0-mod").is_some());
         assert!(bench.ui.rect("ed-0-fxc-rack-s-0-p-0-mod-mod-0").is_some());
 
