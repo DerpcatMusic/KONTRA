@@ -182,28 +182,6 @@ fn effective_region_start(region: &Region, loops: &[Loop]) -> u64 {
         .map(|l| l.start)
         .fold(region.start, u64::min)
 }
-/// Calls `f(offset, first, frames)` for the source frames a cursor moving
-/// forward from `low` reads over the next `len` frames, through the loop it
-/// plays; `offset` counts from `low`.
-pub(crate) fn forward_runs(
-    region: &Region,
-    loops: &[Loop],
-    released: bool,
-    (low, len): (u64, u64),
-    mut f: impl FnMut(u64, u64, u64),
-) {
-    let looped = active_loop_entry(loops, released).map(|(_, l)| l);
-    let end = looped.map_or(region.end, |l| l.end);
-    let first = end.saturating_sub(low).min(len);
-    if first > 0 {
-        f(0, low, first);
-    }
-    if let Some(l) = looped.filter(|_| first < len) {
-        // The crossfade at the loop's end reads the frames before its start.
-        let from = l.start.saturating_sub(l.crossfade);
-        f(first, from, (len - first).min(l.end - from));
-    }
-}
 #[inline]
 fn wrap_in(p: f64, ls: f64, le: f64) -> f64 {
     ls + (p - ls).rem_euclid(le - ls)
@@ -222,15 +200,20 @@ fn active_loop_entry(loops: &[Loop], released: bool) -> Option<(usize, &Loop)> {
         .find(|(_, l)| l.end > l.start && l.count != 1 && !(l.until_release && released))
 }
 impl LoopState {
+    /// The loop being played and how often it still wraps, if it does.
+    fn wraps_left<'a>(&self, loops: &'a [Loop], released: bool) -> Option<(&'a Loop, u64)> {
+        let (idx, l) = active_loop_entry(loops, released)?;
+        let done = self.repeats * u32::from(self.idx == Some(idx));
+        let left = match l.count {
+            0 => u32::MAX,
+            count => (count - 1).saturating_sub(done),
+        };
+        (left > 0).then_some((l, u64::from(left)))
+    }
     #[inline]
     fn active_bounds(&self, loops: &[Loop], released: bool) -> Option<(f64, f64)> {
-        let (idx, l) = active_loop_entry(loops, released)?;
-        let r = if self.idx == Some(idx) {
-            self.repeats
-        } else {
-            0
-        };
-        (l.count == 0 || r + 1 < l.count).then_some((l.start as f64, l.end as f64))
+        let (l, _) = self.wraps_left(loops, released)?;
+        Some((l.start as f64, l.end as f64))
     }
     #[inline]
     fn wrap_pos(&mut self, pos: &mut f64, loops: &[Loop], released: bool) -> bool {
@@ -259,6 +242,73 @@ impl LoopState {
         self.repeats = self.repeats.saturating_add(wraps.max(1));
         *pos = wrap_in(*pos, ls, le);
         true
+    }
+}
+/// What a stretching source mode reads next, for the disk stream.
+pub(crate) struct StretchReads {
+    /// (first frame, frames) around the cursor, then each grain: the mode may
+    /// read them at once.
+    near: [(u64, u64); 3],
+    /// Source frames the cursor moves per output frame.
+    pub(crate) moves: f64,
+    loop_state: LoopState,
+}
+impl StretchReads {
+    /// Calls `f(first, frames, due, pace)` for what to fetch now: what the mode
+    /// may read at once, then `ahead` frames past the cursor's. `due` is the
+    /// output frame from now that needs `first`, `pace` the source frames
+    /// needed per output frame from there.
+    pub(crate) fn requests(
+        &self,
+        (region, loops, released): (&Region, &[Loop], bool),
+        ahead: u64,
+        mut f: impl FnMut(u64, u64, u64, f64),
+    ) {
+        let [(low, len), ..] = self.near;
+        let near = self.near.map(|range| (range, f64::INFINITY));
+        for (range, pace) in near.into_iter().chain([((low + len, ahead), self.moves)]) {
+            self.runs(region, loops, released, range, |offset, first, frames| {
+                f(first, frames, (offset as f64 / pace) as u64, pace);
+            });
+        }
+    }
+    /// Calls `f(offset, first, frames)` for the source frames under
+    /// `from..from + len` as the mode moves through its loop: to the loop's end,
+    /// through the passes left, then on to the region's end.
+    fn runs(
+        &self,
+        region: &Region,
+        loops: &[Loop],
+        released: bool,
+        (from, len): (u64, u64),
+        mut f: impl FnMut(u64, u64, u64),
+    ) {
+        let stop = from + len;
+        let mut run = |at: u64, first: u64, frames: u64| {
+            if frames > 0 {
+                // The kernel around the last frame reads past it, a loop's end too.
+                let frames = frames + 2 * crate::resample::MAX_SINC_HALF as u64;
+                f(
+                    at - from,
+                    first,
+                    frames.min(region.end.saturating_sub(first)),
+                );
+            }
+        };
+        let Some((l, wraps)) = self.loop_state.wraps_left(loops, released) else {
+            return run(from, from, len);
+        };
+        let size = l.end - l.start;
+        let looped = wraps.saturating_mul(size);
+        let (wrap, exit) = (from.max(l.end), l.end.saturating_add(looped));
+        run(from, from, stop.min(l.end).saturating_sub(from));
+        let passes = stop.min(exit).saturating_sub(wrap);
+        let into = (wrap - l.start) % size;
+        let first = passes.min(size - into);
+        run(wrap, l.start + into, first);
+        run(wrap + first, l.start, (passes - first).min(size));
+        let tail = from.max(exit);
+        run(tail, tail - looped, stop.saturating_sub(tail));
     }
 }
 #[derive(Clone, Copy)]
@@ -1500,39 +1550,59 @@ impl SourceModeEngine {
             _ => 1.0,
         }
     }
-    /// The source frames a time-stretching mode reads around its own cursor:
-    /// (lowest frame, frames from there it may read before it moves, source
-    /// frames it moves per output frame). `None` for the modes that keep to
-    /// the voice's cursor.
+    /// What a time-stretching mode reads from its own cursor on, at the voice's
+    /// (step, speed, rate ratio). `None` for the modes that keep to the voice's
+    /// cursor.
     pub(crate) fn stretch_reads(
         &self,
         start: u64,
         (step, speed, rate_ratio): (f64, f64, f64),
-    ) -> Option<(u64, f64, f64)> {
-        let start = start as f64;
+    ) -> Option<StretchReads> {
         let moves = |own: f64| (own * speed).clamp(0.05, 8.0) * rate_ratio;
+        let range = |at: f64, before: f64, after: f64| {
+            let low = (at - before).max(0.0);
+            (low as u64, (at + after - low).ceil() as u64)
+        };
         let grain = self.ola_grain_len() * step;
-        // (cursors, own speed, frames read before them, frames read after them)
-        let (ola, own, before, after) = match &self.inner {
+        // (cursors, own speed, frames a grain may start from its cursor, its frames)
+        let (ola, own, search, grain) = match &self.inner {
             ModeInner::TimeMachinePro(s) => {
                 let half = STFT_HALF as f64 * step.max(rate_ratio);
-                let low = (s.read_pos.max(start) - half).max(0.0);
-                return Some((low as u64, 2.0 * half, moves(s.spec.speed)));
+                let at = if s.started {
+                    s.read_pos
+                } else {
+                    s.read_pos.max(start as f64)
+                };
+                return Some(StretchReads {
+                    near: [range(at, half, half), (0, 0), (0, 0)],
+                    moves: moves(s.spec.speed),
+                    loop_state: s.loop_state,
+                });
             }
             ModeInner::TimeMachine1(s) => (&s.ola, s.spec.speed, 0.0, grain),
-            // A grain restarts up to this far either side of the cursor.
             ModeInner::TimeMachine2(s) => {
                 let search = (WSOLA_SEARCH * WSOLA_MAX_SCALE) as f64 * step;
-                (&s.ola, s.spec.speed, search, grain + search)
+                (&s.ola, s.spec.speed, search, grain)
             }
             // At most 2048 steps, at up to four times the formant.
             ModeInner::ToneMachine(s) => (&s.ola, s.spec.speed, 0.0, 8192.0 * rate_ratio),
             ModeInner::None | ModeInner::BeatMachine(_) | ModeInner::Vintage(_) => return None,
         };
-        let (cursor, [a, b]) = (ola.cursor.max(start), ola.grain_pos.map(|g| g.max(start)));
-        let low = (cursor.min(a).min(b) - before).max(0.0);
-        let high = cursor.max(a).max(b) + after;
-        Some((low as u64, high - low, moves(own)))
+        let (cursor, [a, b]) = if ola.init {
+            (ola.cursor, ola.grain_pos)
+        } else {
+            (start as f64, [start as f64; 2])
+        };
+        let near = [
+            range(cursor, search, search + grain),
+            range(a, 0.0, grain),
+            range(b, 0.0, grain),
+        ];
+        Some(StretchReads {
+            near,
+            moves: moves(own),
+            loop_state: ola.loop_state,
+        })
     }
     #[must_use]
     pub fn grain_phase(&self) -> f64 {
@@ -1703,6 +1773,39 @@ mod tests {
             mix: None,
             table: None,
         }
+    }
+
+    /// Every page of the window a hop reads is due now, however slowly the
+    /// window moves; the frames after it are due as it gets there.
+    #[test]
+    fn what_a_stretching_mode_reads_at_once_is_due_at_once() {
+        let mut store = Store::new(StoreConfig::DEFAULT).expect("store");
+        let region = make_sine_region(&mut store, 96_000, 220.0, 48_000);
+        let eng = SourceModeEngine::new(SourceModeSpec::TimeMachinePro(TimeMachineProSpec {
+            speed: 0.05,
+            keep_formants: true,
+            formant_shift: 0.0,
+            envelope_order: 0.5,
+            out_rate: 48_000,
+        }));
+        let reads = eng.stretch_reads(48_000, (8.0, 1.0, 1.0)).expect("reads");
+        // When frame `n` is first due, as the stream counts it along a run.
+        let due = |n: u64| {
+            let mut due = None::<u64>;
+            reads.requests((&region, &[], false), 4_096, |first, frames, at, pace| {
+                if (first..first + frames).contains(&n) {
+                    let here = at + ((n - first) as f64 / pace) as u64;
+                    due = Some(due.map_or(here, |d| d.min(here)));
+                }
+            });
+            due
+        };
+        // 512 frames at a step of 8, around the start.
+        for n in [46_000, 48_000, 50_000] {
+            assert_eq!(due(n), Some(0), "frame {n}");
+        }
+        assert_eq!(due(50_048 + 1_000), Some(20_000));
+        assert_eq!(due(60_000), None);
     }
 
     #[test]

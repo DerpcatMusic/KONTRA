@@ -1640,33 +1640,39 @@ fn time_machine_pro_close_loop_spanning_window_preserves_exit_history_and_next_l
     );
 }
 
+const SECOND: u64 = RATE as u64;
+
+fn time_machines(speed: f64, grain_ms: f32) -> [SourceModeSpec; 3] {
+    [
+        SourceModeSpec::TimeMachine1(TimeMachine1Spec {
+            speed,
+            grain_ms,
+            out_rate: RATE,
+            ..Default::default()
+        }),
+        SourceModeSpec::TimeMachine2(TimeMachine2Spec {
+            speed,
+            grain_ms,
+            out_rate: RATE,
+            ..Default::default()
+        }),
+        SourceModeSpec::TimeMachinePro(TimeMachineProSpec {
+            speed,
+            keep_formants: true,
+            formant_shift: 0.0,
+            envelope_order: 0.5,
+            out_rate: RATE,
+        }),
+    ]
+}
+
 /// A Time Machine voice moves through its sample at its own speed, and the
 /// disk stream follows it: nothing is missing far past the pinned head, in
 /// a loop or out of one.
 #[test]
 fn a_streamed_time_machine_voice_finds_its_sample_at_any_speed() {
-    const SECOND: u64 = RATE as u64;
-    let engines = |speed| {
-        [
-            SourceModeSpec::TimeMachine1(TimeMachine1Spec {
-                speed,
-                ..Default::default()
-            }),
-            SourceModeSpec::TimeMachine2(TimeMachine2Spec {
-                speed,
-                ..Default::default()
-            }),
-            SourceModeSpec::TimeMachinePro(TimeMachineProSpec {
-                speed,
-                keep_formants: true,
-                formant_shift: 0.0,
-                envelope_order: 0.5,
-                out_rate: RATE,
-            }),
-        ]
-    };
     for (speed, loops) in [(2.0, false), (1.4, true), (0.5, false)] {
-        for (i, spec) in engines(speed).into_iter().enumerate() {
+        for (i, spec) in time_machines(speed, 0.0).into_iter().enumerate() {
             let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
             let client = store.client();
             let name = format!("streamed-tm{i}-{speed}");
@@ -1698,5 +1704,130 @@ fn a_streamed_time_machine_voice_finds_its_sample_at_any_speed() {
             assert!(voice.is_active(), "{name}: ended early");
             assert_eq!(voice.missing_frames(), 0, "{name}: missing frames");
         }
+    }
+}
+
+/// Streams each Time Machine, with short and long grains, for `seconds` through
+/// a 20 s sample from `start_at`, and hands `check` the frames missing once the
+/// start has loaded and the pages read.
+fn stream_time_machines(
+    (speed, step): (f64, f64),
+    start_at: u64,
+    looped: Loop,
+    seconds: u64,
+    check: impl Fn(usize, u64, u64),
+) {
+    for (i, spec) in time_machines(speed, 4.0)
+        .into_iter()
+        .chain(time_machines(speed, 100.0))
+        .enumerate()
+    {
+        let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let client = store.client();
+        let mut region = region_fn(&mut store, "streamed", 20 * SECOND, 1024, |n| {
+            0.5 * noise(n)
+        })
+        .unwrap();
+        region.start = start_at;
+        region.loops = Region::pack_loops([looped]);
+        let mut voice = Voice::allocate();
+        voice.start(start(region, step, Ahdsr::GATE));
+        voice.configure_source_mode(Some(&spec));
+        let mut scratch = Scratch::allocate();
+        let mut at_start = 0;
+        for block in 0..seconds * SECOND / 512 {
+            let mut out = [[0.0; 2]; 512];
+            voice.render(&mut scratch, &client, block * 512, &mut out);
+            assert!(client.settle(std::time::Duration::from_secs(5)));
+            if block == 0 {
+                at_start = voice.missing_frames();
+            }
+        }
+        assert!(voice.is_active(), "engine {i}: ended early");
+        check(
+            i,
+            voice.missing_frames() - at_start,
+            client.stats().pages_read,
+        );
+    }
+}
+
+/// After a loop's last pass the voice plays on to the sample's end, and the
+/// disk stream goes there with it. The loop ends with a page.
+#[test]
+fn a_streamed_time_machine_voice_finds_what_follows_a_counted_loop() {
+    for count in [1, 2, 3] {
+        let looped = Loop {
+            start: 30 * 1024,
+            end: 80 * 1024,
+            count,
+            ..Loop::default()
+        };
+        stream_time_machines((1.4, 1.2), 0, looped, 6, |i, missing, _| {
+            assert_eq!(missing, 0, "engine {i}, {count} passes: missing frames");
+        });
+    }
+}
+
+/// A note may start inside its loop: later passes play the part before the
+/// start, from the loop's own start whatever its crossfade.
+#[test]
+fn a_streamed_time_machine_voice_finds_a_loop_it_started_inside() {
+    for crossfade in [0, 2 * SECOND] {
+        let looped = Loop {
+            start: 3 * SECOND,
+            end: 8 * SECOND,
+            crossfade,
+            ..Loop::default()
+        };
+        stream_time_machines((1.0, 1.2), 7 * SECOND, looped, 7, |i, missing, _| {
+            assert_eq!(
+                missing, 0,
+                "engine {i}, crossfade {crossfade}: missing frames"
+            );
+        });
+    }
+}
+
+/// A grain still finishing at a loop's end does not make the voice fetch all
+/// of the loop it has wrapped back into.
+#[test]
+fn a_streamed_time_machine_voice_wraps_without_fetching_its_whole_loop() {
+    let looped = Loop {
+        start: SECOND,
+        end: 19 * SECOND,
+        ..Loop::default()
+    };
+    stream_time_machines((2.0, 1.0), 18 * SECOND, looped, 1, |i, _, pages| {
+        // Two seconds of sample are about 94 pages of the loop's 844.
+        assert!(pages < 200, "engine {i}: read {pages} pages");
+    });
+}
+
+/// A voice that speeds up is fetched for at its new speed from that block on.
+#[test]
+fn a_streamed_time_machine_voice_that_speeds_up_is_fetched_for_at_once() {
+    for (i, spec) in time_machines(1.0, 0.0).into_iter().enumerate() {
+        let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let client = store.client();
+        let region =
+            region_fn(&mut store, "faster", 20 * SECOND, 1024, |n| 0.5 * noise(n)).unwrap();
+        let mut voice = Voice::allocate();
+        voice.start(start(region, 1.0, Ahdsr::GATE));
+        voice.configure_source_mode(Some(&spec));
+        voice.set_speed(0.05);
+        let mut scratch = Scratch::allocate();
+        let mut missing = Vec::new();
+        for block in 0..40 {
+            if block == 8 {
+                voice.set_speed(8.0);
+            }
+            let mut out = [[0.0; 2]; 512];
+            voice.render(&mut scratch, &client, block * 512, &mut out);
+            assert!(client.settle(std::time::Duration::from_secs(5)));
+            missing.push(voice.missing_frames());
+        }
+        // The block that speeds up may read what is not loaded yet, no other.
+        assert_eq!(missing[39], missing[8], "engine {i}: {missing:?}");
     }
 }
