@@ -1015,6 +1015,12 @@ pub enum Source {
     /// The group's [`Group::followers`](crate::Group::followers) entry,
     /// tracking audio amplitude in `0..=1`.
     EnvelopeFollower(u8),
+    /// Deterministic per-note voice step `(ordinal % steps + 1) / steps` in `(0..=1]`.
+    /// When `legato` is true, the step resets when no other notes are held.
+    VoiceStep {
+        steps: u8,
+        legato: bool,
+    },
 }
 
 impl Source {
@@ -1045,6 +1051,7 @@ impl Source {
                 | Self::Key
                 | Self::Constant
                 | Self::Random { .. }
+                | Self::VoiceStep { .. }
         )
     }
 

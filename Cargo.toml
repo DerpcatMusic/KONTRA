@@ -1,8 +1,57 @@
 [profile.release]
 panic = "unwind"
 lto = "thin"
-codegen-units = 1
+codegen-units = 16
 strip = "symbols"
+
+# Keep DSP kernels and the realtime render path in one codegen unit per crate.
+[profile.release.package.kontra-behaviour]
+codegen-units = 1
+
+[profile.release.package.kontra-dsp]
+codegen-units = 1
+
+[profile.release.package.kontra-dsp-core]
+codegen-units = 1
+
+[profile.release.package.kontra-dsp-delay]
+codegen-units = 1
+
+[profile.release.package.kontra-dsp-drive]
+codegen-units = 1
+
+[profile.release.package.kontra-dsp-dynamics]
+codegen-units = 1
+
+[profile.release.package.kontra-dsp-filter]
+codegen-units = 1
+
+[profile.release.package.kontra-dsp-reverb]
+codegen-units = 1
+
+[profile.release.package.kontra-dsp-spatial]
+codegen-units = 1
+
+[profile.release.package.kontra-effects]
+codegen-units = 1
+
+[profile.release.package.kontra-engine]
+codegen-units = 1
+
+[profile.release.package.kontra-ledger]
+codegen-units = 1
+
+[profile.release.package.kontra-racks]
+codegen-units = 1
+
+[profile.release.package.kontra-stream]
+codegen-units = 1
+
+[profile.release.package.kontra-vm]
+codegen-units = 1
+
+[profile.release.package.kontra-voice]
+codegen-units = 1
 
 # The corpus-health scoreboard: release code, with function names kept so a
 # panic is recorded as crate::module::fn (cargo build --profile corpus).

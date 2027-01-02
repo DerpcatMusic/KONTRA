@@ -100,6 +100,8 @@ pub struct Behaviour {
     cc: [[u8; 128]; CHANNELS],
     /// Per channel, the controllers a message has set (bit `cc`).
     cc_set: [u128; CHANNELS],
+    /// Monotonic epoch bumped whenever any CC/pressure/group-mod state changes.
+    cc_epoch: u64,
     /// Pitch bend per channel, −1..=1.
     bend: [f32; CHANNELS],
     /// Channel pressure per channel, 0..=127: an MPE member channel's is
@@ -112,6 +114,9 @@ pub struct Behaviour {
     keys: [Counter; 128],
     /// Dense group IDs index counters directly, including groups with no zones yet.
     groups: Vec<Counter>,
+    /// Pre-allocated dirty lists for O(touched) `advance()` on every note-on.
+    dirty_keys: Vec<u8>,
+    dirty_groups: Vec<u32>,
     /// Per group, the microseconds its last two distinct starts came at
     /// (latest first; `u64::MAX`: none), for [`Atom::Recent`].
     started: Vec<[u64; 2]>,
@@ -169,11 +174,14 @@ impl Behaviour {
             switches: vec![false; plan.switches.len()],
             cc,
             cc_set: [0; CHANNELS],
+            cc_epoch: 0,
             bend: [0.0; CHANNELS],
             pressure: [0; CHANNELS],
             channel: 0,
             global: Counter::default(),
             keys: [Counter::default(); 128],
+            dirty_keys: Vec::with_capacity(128),
+            dirty_groups: Vec::with_capacity(groups.len()),
             groups,
             started,
             rng: 0x9E37_79B9_7F4A_7C15,
@@ -394,9 +402,23 @@ impl Behaviour {
         f32::from(v.unwrap_or(0)) / 127.0
     }
 
+    #[must_use]
+    #[inline]
+    pub fn cc_epoch(&self) -> u64 {
+        self.cc_epoch
+    }
+
+    #[inline]
+    pub fn bump_cc_epoch(&mut self) {
+        self.cc_epoch = self.cc_epoch.wrapping_add(1);
+    }
+
     pub fn set_pressure(&mut self, channel: u8, value: u8) {
-        if let Some(v) = self.pressure.get_mut(usize::from(channel & 63)) {
+        if let Some(v) = self.pressure.get_mut(usize::from(channel & 63))
+            && *v != value
+        {
             *v = value;
+            self.bump_cc_epoch();
         }
     }
 
@@ -406,17 +428,33 @@ impl Behaviour {
         }
     }
 
-    pub fn set_cc(&mut self, channel: u8, controller: u8, value: u8) {
-        if let Some(v) = self
-            .cc
-            .get_mut(usize::from(channel & 63))
-            .and_then(|c| c.get_mut(usize::from(controller & 127)))
+    /// Updates `controller` on `channel`, returning `true` when either the stored
+    /// value or arrival flag changed.
+    #[inline]
+    pub fn set_cc_checked(&mut self, channel: u8, controller: u8, value: u8) -> bool {
+        let (ch, ctrl) = (usize::from(channel & 63), usize::from(controller & 127));
+        let mut changed = false;
+        if let Some(v) = self.cc.get_mut(ch).and_then(|c| c.get_mut(ctrl))
+            && *v != value
         {
             *v = value;
+            changed = true;
         }
-        if let Some(bits) = self.cc_set.get_mut(usize::from(channel & 63)) {
-            *bits |= 1 << (controller & 127);
+        if let Some(bits) = self.cc_set.get_mut(ch) {
+            let bit = 1u128 << ctrl;
+            if (*bits & bit) == 0 {
+                *bits |= bit;
+                changed = true;
+            }
         }
+        if changed {
+            self.bump_cc_epoch();
+        }
+        changed
+    }
+
+    pub fn set_cc(&mut self, channel: u8, controller: u8, value: u8) {
+        let _ = self.set_cc_checked(channel, controller, value);
     }
 
     /// Resets controllers on `channel` per MIDI RP-015 (CC 121): resets pitch
@@ -446,6 +484,7 @@ impl Behaviour {
         if let Some(pressure) = self.pressure.get_mut(ch) {
             *pressure = 0;
         }
+        self.bump_cc_epoch();
     }
 
     /// One draw per note-on: the counters it reads and a fresh random value.
@@ -464,14 +503,6 @@ impl Behaviour {
         self.rng ^= self.rng << 25;
         self.rng ^= self.rng >> 27;
         (self.rng.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 32) as u32
-    }
-
-    fn counter(&mut self, rr: &RoundRobin, group: u32, key: u8) -> Option<&mut Counter> {
-        match rr.counter {
-            RrCounter::Global => Some(&mut self.global),
-            RrCounter::Key => self.keys.get_mut(usize::from(key)),
-            RrCounter::Group => self.groups.get_mut(group as usize),
-        }
     }
 
     fn counter_ref(&self, rr: &RoundRobin, group: u32, key: u8) -> Option<&Counter> {
@@ -519,10 +550,34 @@ impl Behaviour {
     /// Marks `rr`'s counter to step once after this note-on.
     fn mark(&mut self, rr: &RoundRobin, group: u32, key: u8, draw: RrDraw) {
         let chosen = self.round_robin_step(rr, group, key, draw, Step::Advance);
-        if let Some(counter) = self.counter(rr, group, key) {
-            counter.used = true;
-            if rr.random && rr.no_repeat {
-                counter.pending = chosen;
+        match rr.counter {
+            RrCounter::Global => {
+                self.global.used = true;
+                if rr.random && rr.no_repeat {
+                    self.global.pending = chosen;
+                }
+            }
+            RrCounter::Key => {
+                if let Some(counter) = self.keys.get_mut(usize::from(key)) {
+                    if !counter.used && self.dirty_keys.len() < self.dirty_keys.capacity() {
+                        self.dirty_keys.push(key);
+                    }
+                    counter.used = true;
+                    if rr.random && rr.no_repeat {
+                        counter.pending = chosen;
+                    }
+                }
+            }
+            RrCounter::Group => {
+                if let Some(counter) = self.groups.get_mut(group as usize) {
+                    if !counter.used && self.dirty_groups.len() < self.dirty_groups.capacity() {
+                        self.dirty_groups.push(group);
+                    }
+                    counter.used = true;
+                    if rr.random && rr.no_repeat {
+                        counter.pending = chosen;
+                    }
+                }
             }
         }
     }
@@ -530,15 +585,26 @@ impl Behaviour {
     /// Steps every counter a note-on read, once. The global counter is
     /// Kontakt's: it steps on every note-on, matched or not.
     pub fn advance(&mut self) {
-        self.global.used = true;
-        let all = std::iter::once(&mut self.global)
-            .chain(self.keys.iter_mut())
-            .chain(&mut self.groups);
-        for counter in all.filter(|c| c.used) {
+        let step = |counter: &mut Counter| {
             counter.used = false;
             counter.count = counter.count.wrapping_add(1);
-            if let Some(step) = counter.pending.take() {
-                counter.last_random = Some(step);
+            if let Some(s) = counter.pending.take() {
+                counter.last_random = Some(s);
+            }
+        };
+        step(&mut self.global);
+        for k in self.dirty_keys.drain(..) {
+            if let Some(counter) = self.keys.get_mut(usize::from(k))
+                && counter.used
+            {
+                step(counter);
+            }
+        }
+        for g in self.dirty_groups.drain(..) {
+            if let Some(counter) = self.groups.get_mut(g as usize)
+                && counter.used
+            {
+                step(counter);
             }
         }
     }

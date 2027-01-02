@@ -42,16 +42,27 @@ impl BlockHeader {
     pub fn read<R: Read>(reader: &mut R) -> Result<BlockHeader, Error> {
         let mut buf = [0; BLOCK_HEADER_SIZE];
         reader.read_exact(&mut buf)?;
-        let mut reader = buf.as_slice();
+        Self::parse(&buf)
+    }
 
-        if reader.read_u32_be()? != BLOCK_MAGIC {
+    #[inline]
+    pub(crate) fn from_slice(bytes: &[u8]) -> Result<(BlockHeader, &[u8]), Error> {
+        let (head, rest) = bytes
+            .split_at_checked(BLOCK_HEADER_SIZE)
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))?;
+        let head: &[u8; BLOCK_HEADER_SIZE] = head.try_into().expect("header length checked");
+        Ok((Self::parse(head)?, rest))
+    }
+
+    #[inline]
+    fn parse(buf: &[u8; BLOCK_HEADER_SIZE]) -> Result<BlockHeader, Error> {
+        if u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) != BLOCK_MAGIC {
             return Err(Error::InvalidBlockSignature);
         }
-
         Ok(BlockHeader {
-            base_value: reader.read_i32_le()?,
-            bits: reader.read_i16_le()?,
-            flags: reader.read_u16_le()?,
+            base_value: i32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
+            bits: i16::from_le_bytes([buf[8], buf[9]]),
+            flags: u16::from_le_bytes([buf[10], buf[11]]),
         })
     }
 
@@ -87,8 +98,9 @@ pub(crate) fn read_block<R: Read>(
 
     match block.bits.cmp(&0) {
         std::cmp::Ordering::Greater | std::cmp::Ordering::Less => {
+            let len = bits * SAMPLES_PER_BLOCK / 8;
             let mut data = [0; BLOCK_BYTES];
-            reader.read_exact(&mut data[..bits * SAMPLES_PER_BLOCK / 8])?;
+            reader.read_exact(&mut data[..len])?;
             // Unpacked straight into the end of `out`.
             let start = out.len();
             out.resize(start + SAMPLES_PER_BLOCK, 0);
@@ -98,7 +110,7 @@ pub(crate) fn read_block<R: Read>(
             // Positive: delta encoded, each value the difference to the next
             // sample. Negative: bit truncated, raw samples at `bits` bits each.
             let base = (block.bits > 0).then_some(block.base_value);
-            unpack_block(&data, bits, base, values);
+            unpack_block(&data[..len], bits, base, values);
         }
         std::cmp::Ordering::Equal => {
             // Legacy zero-width interpretation. Synthetic tests only: Kontakt
@@ -121,17 +133,19 @@ pub(crate) fn read_block<R: Read>(
 /// `mid + side` and right is `mid - side`. The same arithmetic applies to PCM
 /// and float files.
 pub(crate) fn decode_mid_side(mid: &mut [i32], side: &mut [i32], format: SampleFormat) {
-    for (m, s) in mid.iter_mut().zip(side.iter_mut()) {
-        match format {
-            SampleFormat::Pcm => {
+    match format {
+        SampleFormat::Pcm => {
+            for (m, s) in mid.iter_mut().zip(side.iter_mut()) {
                 let (left, right) = (m.wrapping_add(*s), m.wrapping_sub(*s));
                 *m = left;
                 *s = right;
             }
-            SampleFormat::Float => {
-                let (mid, side) = (f32::from_bits(*m as u32), f32::from_bits(*s as u32));
-                *m = (mid + side).to_bits() as i32;
-                *s = (mid - side).to_bits() as i32;
+        }
+        SampleFormat::Float => {
+            for (m, s) in mid.iter_mut().zip(side.iter_mut()) {
+                let (mid_f, side_f) = (f32::from_bits(*m as u32), f32::from_bits(*s as u32));
+                *m = (mid_f + side_f).to_bits() as i32;
+                *s = (mid_f - side_f).to_bits() as i32;
             }
         }
     }

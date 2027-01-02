@@ -68,6 +68,20 @@ pub(crate) struct SincBank {
 }
 
 impl SincBank {
+    /// [`Self::of`] a step clearly above unity; slower reads need no bank.
+    pub(crate) fn above_unity(step: f64) -> Option<&'static Self> {
+        (step > 1.0 + 1e-6).then(|| Self::of(step)).flatten()
+    }
+
+    /// The frame at window position `x`, if the window holds all its taps.
+    #[inline]
+    pub(crate) fn read_at(&self, win: &[[f32; 2]], x: f64) -> Option<[f32; 2]> {
+        let centre = x.round();
+        let from = usize::try_from(centre as i64 - self.half as i64).ok()?;
+        let taps = win.get(from..from + self.padded_frames)?;
+        self.read(taps, x - centre)
+    }
+
     fn new(min_step: f64, max_step: f64) -> Self {
         let (half, scale) = sinc_params(max_step);
         let inv_i0 = 1.0 / moose_dsp::window::bessel_i0(KAISER_BETA);
@@ -110,19 +124,24 @@ impl SincBank {
         if !step.is_finite() || step <= 1.0 || step > MAX_STEP + 1e-6 {
             return None;
         }
+        let banks: &'static [Self] = &SINC_BANKS;
         let mut m = ((kontra_dsp_core::math::fast_log2_f32(step as f32) * BANKS_PER_OCTAVE as f32)
             .ceil() as isize)
             .clamp(0, MAX_M as isize) as usize;
         let scaled = step * INV_EDGE_SCALE;
-        while m < MAX_M && SINC_BANKS.get(m).is_some_and(|b| scaled > b.max_step) {
-            m += 1;
+        let mut bank = banks.get(m)?;
+        if scaled > bank.max_step {
+            while m < MAX_M && scaled > bank.max_step {
+                m += 1;
+                bank = banks.get(m)?;
+            }
+        } else if scaled <= bank.min_step {
+            while m > 0 && scaled <= bank.min_step {
+                m -= 1;
+                bank = banks.get(m)?;
+            }
         }
-        while m > 0 && SINC_BANKS.get(m).is_some_and(|b| scaled <= b.min_step) {
-            m -= 1;
-        }
-        SINC_BANKS
-            .get(m)
-            .filter(|b| m < MAX_M || scaled <= b.max_step)
+        (m < MAX_M || scaled <= bank.max_step).then_some(bank)
     }
 
     /// The frame at read offset `frac` in [-½, ½] from the centre of `taps`

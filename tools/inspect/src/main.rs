@@ -60,7 +60,13 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("kontra-inspect: {e:#}");
-            ExitCode::from(if timed_out(&e) { 124 } else { 2 })
+            ExitCode::from(if timed_out(&e) {
+                124
+            } else if e.is::<Crashed>() {
+                101
+            } else {
+                2
+            })
         }
     }
 }
@@ -193,6 +199,8 @@ fn run() -> Result<()> {
             if let Some(dest) = json.as_deref() {
                 let status = if timed_out(&error) {
                     "timeout"
+                } else if error.is::<Crashed>() {
+                    "crashed"
                 } else {
                     "failed"
                 };
@@ -250,6 +258,38 @@ fn run() -> Result<()> {
     Ok(())
 }
 
+/// A panic inside the engine, with its message and code location.
+#[derive(Debug)]
+struct Crashed(String);
+
+impl std::fmt::Display for Crashed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "crashed: {}", self.0)
+    }
+}
+
+impl std::error::Error for Crashed {}
+
+/// Runs `inspect` so that a panic becomes a report instead of no output.
+fn survive<T>(inspect: impl FnOnce() -> Result<T>) -> Result<T> {
+    use std::cell::RefCell;
+    thread_local! {
+        static PANIC: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            PANIC.set(Some(info.to_string()));
+            previous(info);
+        }));
+    });
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(inspect)).unwrap_or_else(|_| {
+        let what = PANIC.take().unwrap_or_else(|| "unknown panic".into());
+        Err(Crashed(what).into())
+    })
+}
+
 fn timed_out(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<std::io::Error>()
@@ -299,14 +339,14 @@ fn with_deadline<T: Send + 'static>(
     inspect: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
     let Some(seconds) = seconds else {
-        return inspect();
+        return survive(inspect);
     };
     let duration = std::time::Duration::try_from_secs_f64(seconds)?;
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
         .stack_size(8 << 20)
         .spawn(move || {
-            let _ = tx.send(inspect());
+            let _ = tx.send(survive(inspect));
         })?;
     match rx.recv_timeout(duration) {
         Ok(result) => result,
@@ -482,6 +522,16 @@ fn emit_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panic_keeps_its_message_and_place_with_or_without_a_deadline() {
+        for seconds in [None, Some(30.0)] {
+            let error = with_deadline::<()>(seconds, || panic!("reader broke")).unwrap_err();
+            let text = error.downcast_ref::<Crashed>().unwrap().to_string();
+            assert!(text.contains("reader broke"), "{text}");
+            assert!(text.contains("main.rs:"), "{text}");
+        }
+    }
 
     #[test]
     fn timeout_is_distinct_from_an_incomplete_render_or_move_error() {

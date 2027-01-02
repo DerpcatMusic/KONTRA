@@ -110,7 +110,7 @@ pub(crate) fn external(
             notes.add(
                 ir::Impact::Cosmetic,
                 "unassigned external modulator",
-                &p.name,
+                external_mod_detail(group_index, &out.name, n, &p.name, None),
             );
             continue;
         }
@@ -121,7 +121,8 @@ pub(crate) fn external(
                 None => ir::Source::Controller(cc),
             }),
             ModSource::PitchBend => Some(ir::Source::PitchBend),
-            ModSource::PolyAftertouch | ModSource::MonoAftertouch => Some(ir::Source::Pressure),
+            ModSource::PolyAftertouch => Some(ir::Source::PolyPressure),
+            ModSource::MonoAftertouch => Some(ir::Source::ChannelPressure),
             ModSource::KeyPosition => Some(ir::Source::Key),
             ModSource::ReleaseVelocity => Some(ir::Source::ReleaseVelocity),
             ModSource::Constant => Some(ir::Source::Constant),
@@ -295,12 +296,36 @@ pub(crate) fn external(
                 notes.add(
                     ir::Impact::Audible,
                     &format!("external modulator {:?} -> {to}{}", p.source, t.param),
-                    &p.name,
+                    external_mod_detail(group_index, &out.name, n, &p.name, t.slot),
                 );
             }
         }
     }
     Ok(())
+}
+
+fn external_mod_detail(
+    group_index: usize,
+    group_name: &str,
+    mod_slot: usize,
+    mod_name: &str,
+    target_slot: Option<u8>,
+) -> String {
+    use std::fmt::Write;
+    let mut detail = if group_name.is_empty() {
+        format!("group {group_index}")
+    } else {
+        format!("group {group_index} ({group_name})")
+    };
+    if let Some(at) = target_slot {
+        let _ = write!(detail, " target slot {at}");
+    }
+    if mod_name.is_empty() {
+        let _ = write!(detail, " mod slot {mod_slot}");
+    } else {
+        let _ = write!(detail, " mod slot {mod_slot} ({mod_name})");
+    }
+    detail
 }
 
 fn key_bipolar(shapers: &mut Vec<ir::Transfer>) -> Option<ir::Source> {
@@ -392,6 +417,14 @@ pub(crate) fn common_route(
                 output: format!("{result:?}"),
             });
             result?
+        }
+        (param, Some(insert)) if param.starts_with("sendLevel") => {
+            // The summed rack follows MIDI changes at span boundaries. Do not
+            // silently accept routes that additionally require a smoothing ramp.
+            if t.lag_ms > 0 {
+                return None;
+            }
+            crate::modulation::group_send_route(source, raw_source, insert, param, intensity)?
         }
         (param, Some(insert)) => crate::drive::route(source, insert, param, intensity)?,
         (param, None) => crate::modulation::bus_route(source, param, intensity)?,
@@ -973,5 +1006,255 @@ mod tests {
             );
         }
         assert_eq!(poly_expression_source(99), None);
+    }
+
+    #[test]
+    fn group_send_levels_preserve_the_insert_cc_depth_and_rerouted_send_numbers() {
+        use ni_file::kontakt::{Chunk, StructuredObject};
+        // Native external modulation array, including both CC orders seen in
+        // user reports. The insert number must not become the send number.
+        for order in [[1, 2, 3, 4], [2, 3, 0, 1]] {
+            let mut array = vec![0, 0x12, 0];
+            for (cc, send) in (100u8..).zip(order) {
+                let name = format!("sendLevel{send}");
+                let mut fields = 1u32.to_le_bytes().to_vec();
+                fields.extend((name.len() as u32).to_le_bytes());
+                fields.extend(name.bytes());
+                fields.extend(0.75f32.to_le_bytes());
+                fields.extend((-1i16).to_le_bytes());
+                fields.push(0x12); // Negative depth.
+                fields.extend(0i16.to_le_bytes()); // No lag.
+                fields.extend(0u32.to_le_bytes()); // No target name.
+                fields.extend([6, 0]); // Insert 6, table closed.
+                if cc == 103 {
+                    fields.extend([1, 1]); // Enabled 128-point shaper.
+                    for step in 0..128 {
+                        fields.extend((step as f32 / 127.).powi(2).to_le_bytes());
+                    }
+                } else {
+                    fields.push(0);
+                }
+                fields.extend(0u32.to_le_bytes()); // No assignment name.
+                fields.extend(1u32.to_le_bytes());
+                fields.extend(4u32.to_le_bytes()); // MIDI CC.
+                fields.extend([cc, 80, 0, 0, 0]); // Starts at 80, enabled.
+                fields.extend(0u32.to_le_bytes());
+                let mut data = vec![1, 0, 1];
+                data.extend((fields.len() as u32).to_le_bytes());
+                data.extend(fields);
+                data.extend([0; 8]);
+                array.push(1);
+                Chunk { id: 0x0c, data }
+                    .write(&mut array)
+                    .expect("assignment");
+            }
+            array.extend([0; 28]);
+            let group = Group(StructuredObject {
+                version: 0x90,
+                private_data: vec![],
+                public_data: vec![],
+                children: vec![Chunk {
+                    id: EXTERNAL_MODS,
+                    data: array,
+                }],
+            });
+            let mut out = ir::Group::DEFAULT;
+            let mut notes = Notes::default();
+            external(&group, 0, &[], ir::Source::Constant, &mut out, &mut notes).expect("group");
+            assert!(notes.finish().is_empty());
+            assert_eq!(out.mods.len(), 4);
+            for ((cc, send), m) in (100u8..).zip(order).zip(&out.mods) {
+                let raw = ir::Source::ControllerFrom { cc, start: 80 };
+                if cc == 103 {
+                    assert_eq!(m.route.source, ir::Source::Shaped(0));
+                    assert_eq!(out.shapers[0].source, raw);
+                    let x = 80.0f32 / 127.;
+                    assert!((out.shapers[0].apply(x) - x * x).abs() < 1e-5);
+                } else {
+                    assert_eq!(m.route.source, raw);
+                }
+                assert_eq!(
+                    m.route.target,
+                    ir::ParamAddr::EffectParam {
+                        insert: 6,
+                        param: ir::EffectParam::SendLevel(send),
+                    }
+                );
+                assert_eq!(m.route.depth, -0.75);
+                assert_eq!(
+                    m.route.law,
+                    ir::RouteLaw::Gain(ir::Curve::Depth { power: 1 })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn missing_external_modulator_target_reports_group_and_target_slot_context() {
+        let xml = r#"<?xml version="1.0"?>
+<K2_Container index="0" type="single_program" version="0.50"><Programs>
+<K2_Program index="0" name="ModDiag" version="0.80">
+<Parameters/><Scripts/><Polyphony/><ProgramInsertFX/><ProgramSendFX/>
+<Groups>
+<K2_Group index="0" name="Brass" version="0.90">
+<Parameters/><GroupStart/><PlaybackMode version="1.0"><V name="type" value="sampler"/></PlaybackMode>
+<GroupInsertFX/><IntModulators/>
+<ExtModulators>
+<K2_ExtMod index="0" version="1.0">
+<Targets>
+<Target index="0"><V name="target" value="frequency"/><V name="targetObjIdx" value="3"/><V name="intensity" value="0.5"/></Target>
+</Targets>
+<V name="type" value="extMod"/><V name="source" value="midiCC"/><V name="ccNumber" value="1"/><V name="name" value="CC1_MOD"/>
+</K2_ExtMod>
+<K2_ExtMod index="1" version="1.0">
+<Targets>
+<Target index="0"><V name="target" value="loopStart"/><V name="intensity" value="0.5"/></Target>
+</Targets>
+<V name="type" value="extMod"/><V name="source" value="rlsTrigCounter"/><V name="name" value="REL_LOOP"/>
+</K2_ExtMod>
+</ExtModulators>
+</K2_Group>
+</Groups>
+<Zones/>
+</K2_Program></Programs></K2_Container>"#;
+        let bytes = crate::legacy_xml::chunk_stream(xml).expect("xml chunks");
+        let chunks = ni_file::kontakt::KontaktChunks::read(std::io::Cursor::new(bytes))
+            .expect("kontakt chunks");
+        let program = chunks.program().unwrap().expect("program");
+        let groups = ni_file::kontakt::objects::GroupList::try_from(
+            program.0.find_first(0x33).expect("group list"),
+        )
+        .expect("group list");
+
+        let mut notes = Notes::default();
+        let mut out = ir::Group {
+            name: "Brass".into(),
+            ..ir::Group::DEFAULT
+        };
+        external(
+            &groups.groups[0],
+            2,
+            &[],
+            ir::Source::HeldTime { span_ms: 1000 },
+            &mut out,
+            &mut notes,
+        )
+        .expect("external mods");
+
+        let diags = notes.finish();
+        let find = |feature: &str| {
+            diags
+                .iter()
+                .find(|d| d.feature == feature)
+                .unwrap_or_else(|| panic!("missing diagnostic {feature}: {diags:?}"))
+        };
+        let slot_diag = find("external modulator MidiCc(1) -> module frequency");
+        assert_eq!(slot_diag.impact, ir::Impact::Audible);
+        assert!(
+            slot_diag.detail.contains("group 2 (Brass)"),
+            "{slot_diag:?}"
+        );
+        assert!(slot_diag.detail.contains("target slot 3"), "{slot_diag:?}");
+        assert!(
+            slot_diag.detail.contains("mod slot 16 (CC1_MOD)"),
+            "{slot_diag:?}"
+        );
+
+        let param_diag = find("external modulator ReleaseTriggerCounter -> loopStart");
+        assert_eq!(param_diag.impact, ir::Impact::Audible);
+        assert!(
+            param_diag.detail.contains("group 2 (Brass)"),
+            "{param_diag:?}"
+        );
+        assert!(!param_diag.detail.contains("target slot"), "{param_diag:?}");
+        assert!(
+            param_diag.detail.contains("mod slot 17 (REL_LOOP)"),
+            "{param_diag:?}"
+        );
+    }
+
+    #[test]
+    fn poly_and_channel_aftertouch_emit_distinct_sources_directly() {
+        use ni_file::kontakt::{Chunk, StructuredObject};
+        assert_eq!(
+            laws::volume(ir::Source::PolyPressure),
+            ir::Curve::Depth { power: 1 }
+        );
+        assert_eq!(
+            laws::volume(ir::Source::ChannelPressure),
+            ir::Curve::Depth { power: 1 }
+        );
+        for pressure in [ir::Source::PolyPressure, ir::Source::ChannelPressure] {
+            assert_eq!(
+                laws::time_scale(pressure, false),
+                ir::TimeScale::LogKnob {
+                    floor_ms: 2.0,
+                    power: 1
+                }
+            );
+        }
+
+        let mut array = vec![0, 0x12, 0];
+        for (source_code, target_name, target_slot) in
+            [(2u32, "volume", None), (3u32, "intensity", Some(0u8))]
+        {
+            let mut fields = 1u32.to_le_bytes().to_vec();
+            fields.extend((target_name.len() as u32).to_le_bytes());
+            fields.extend(target_name.bytes());
+            fields.extend(0.5f32.to_le_bytes());
+            fields.extend((-1i16).to_le_bytes());
+            fields.push(0x10); // Positive depth.
+            fields.extend(0i16.to_le_bytes());
+            fields.extend(0u32.to_le_bytes());
+            match target_slot {
+                Some(slot) => fields.extend([slot, 0]),
+                None => fields.push(0),
+            }
+            fields.push(0); // No shaper.
+            fields.extend(0u32.to_le_bytes());
+            fields.extend(1u32.to_le_bytes());
+            fields.extend(source_code.to_le_bytes());
+            fields.extend([0, 0, 0, 0]);
+            fields.extend(0u32.to_le_bytes());
+            let mut data = vec![1, 0, 1];
+            data.extend((fields.len() as u32).to_le_bytes());
+            data.extend(fields);
+            data.extend([0; 8]);
+            array.push(1);
+            Chunk { id: 0x0c, data }
+                .write(&mut array)
+                .expect("assignment");
+        }
+        array.extend([0; 30]);
+        let group = Group(StructuredObject {
+            version: 0x90,
+            private_data: vec![],
+            public_data: vec![],
+            children: vec![Chunk {
+                id: EXTERNAL_MODS,
+                data: array,
+            }],
+        });
+        let mut out = ir::Group::DEFAULT;
+        let mut notes = Notes::default();
+        let lfo = ir::Source::Lfo(0);
+        external(
+            &group,
+            0,
+            &[(0, lfo)],
+            ir::Source::Constant,
+            &mut out,
+            &mut notes,
+        )
+        .expect("external mods");
+        assert!(notes.finish().is_empty());
+        assert_eq!(out.mods.len(), 2);
+        assert_eq!(out.mods[0].route.source, ir::Source::PolyPressure);
+        assert_eq!(out.mods[0].route.target, ir::ParamAddr::Volume);
+        assert_eq!(out.mods[1].route.source, ir::Source::ChannelPressure);
+        assert_eq!(
+            out.mods[1].route.target,
+            ir::ParamAddr::RouteIntensity { of: lfo }
+        );
     }
 }

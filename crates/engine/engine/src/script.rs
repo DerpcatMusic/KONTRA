@@ -10,7 +10,7 @@ use kontra_voice::{FadeCurve, FadeTarget};
 
 use crate::ledger::{Note, NoteRef, Origin, Releases};
 use crate::queue::{Exit, Work};
-use crate::{Engine, EnginePar};
+use crate::{Engine, EnginePar, ParGapKind};
 
 pub(crate) use kontra_ledger::running::{CallbackContext, CallbackFrame, Kind, Running};
 pub use kontra_plan::{
@@ -266,6 +266,16 @@ impl Engine {
 
     fn play_note(&mut self, key: i32, velocity: i32, offset: i32, duration: i32) -> i32 {
         let parent = self.running.event();
+        if duration == -1
+            && self.running.is(Kind::Note)
+            && parent.is_none_or(|p| {
+                self.notes
+                    .get(p)
+                    .is_none_or(|n| n.released || (n.key_up && !n.pedal_held && !n.sostenuto_held))
+            })
+        {
+            return 0;
+        }
         let key = key.clamp(0, 127) as u8;
         let host = parent.and_then(|p| self.notes.get(p)).map_or(
             HostNote {
@@ -566,6 +576,29 @@ impl Engine {
         self.script_mod(index) as f32 / 1_000_000.0
     }
 
+    fn dispatch_array_file(
+        &mut self,
+        name: Text,
+        at: (u32, u32),
+        kind: i64,
+        save: bool,
+        cells: (&mut [i64], &mut [Text]),
+    ) -> i32 {
+        let slot = self.running.slot;
+        let request = self
+            .script()
+            .map(|s| s.file_request(slot, name, at, kind, save));
+        if let Some(request) = request.filter(|_| save || !self.building) {
+            self.request_file(request)
+        } else {
+            let loaded = self
+                .script()
+                .zip(request)
+                .is_some_and(|(s, r)| s.load(&r, cells));
+            self.start_async(Exit::from(loaded))
+        }
+    }
+
     fn random(&mut self, low: i32, high: i32) -> i32 {
         let (low, high) = (low.min(high), low.max(high));
         let span = (i64::from(high) - i64::from(low) + 1) as u64;
@@ -582,7 +615,7 @@ impl Engine {
             .flatten();
         if set {
             if par.is_some_and(|p| p.role() == crate::ir::ParRole::HeldOnly) {
-                self.count_par([int(0), int(2), int(3), int(4)]);
+                self.count_par([int(0), int(2), int(3), int(4)], ParGapKind::HeldOnly);
             }
         } else if loaded.is_none()
             && !self
@@ -591,7 +624,7 @@ impl Engine {
             && !self.absent(int(0), int(2), int(3), int(4))
         {
             self.count_unhandled(Action::SetEnginePar);
-            self.count_par([int(0), int(2), int(3), int(4)]);
+            self.count_par([int(0), int(2), int(3), int(4)], ParGapKind::Unanswered);
         }
         match loaded {
             Some(answer) => answer,
@@ -675,23 +708,17 @@ impl Engine {
 
     /// Counts a call the engine does not carry.
     pub(crate) fn count_unhandled(&mut self, action: Action) {
-        self.stats.actions_unhandled += 1;
-        if let Some(n) = self.unhandled.get_mut(usize::from(action.id())) {
-            *n += 1;
-        }
+        self.stats.actions_unhandled = self.stats.actions_unhandled.saturating_add(1);
+        self.diagnostics
+            .unhandled(action, self.running.context.map(|_| self.running.slot));
     }
 
-    /// Counts an engine-parameter address left unanswered (par, group, slot,
-    /// generic), in the first free entry when it is new; none when full.
-    fn count_par(&mut self, address: [i32; 4]) {
-        let entry = self
-            .unanswered_pars
-            .iter()
-            .position(|(a, n)| *n == 0 || *a == address);
-        if let Some((a, n)) = entry.and_then(|i| self.unanswered_pars.get_mut(i)) {
-            *a = address;
-            *n += 1;
-        }
+    fn count_par(&mut self, address: [i32; 4], kind: ParGapKind) {
+        self.diagnostics.parameter(
+            address,
+            kind,
+            self.running.context.map(|_| self.running.slot),
+        );
     }
 }
 
@@ -850,9 +877,7 @@ impl Engine {
             }
             _ => return None,
         };
-        if let Some(n) = self.called.get_mut(usize::from(action.id())) {
-            *n += 1;
-        }
+        self.diagnostics.called(action, 1);
         Some(value)
     }
 }
@@ -912,13 +937,9 @@ impl HostApi for EngineHost<'_, '_, '_> {
         if self.engine.notes.get(note).is_none() {
             return false;
         }
-        if let Some(n) = self
-            .engine
-            .called
-            .get_mut(usize::from(Action::SetEventParArr.id()))
-        {
-            *n += u32::from(count);
-        }
+        self.engine
+            .diagnostics
+            .called(Action::SetEventParArr, u32::from(count));
         self.engine
             .masks
             .set_run(note.slot(), first as usize, usize::from(count), allow);
@@ -1069,9 +1090,7 @@ impl Engine {
                 trace.text(call_id, index, value.as_str());
             }
         }
-        if let Some(n) = self.called.get_mut(usize::from(call.action.id())) {
-            *n += 1;
-        }
+        self.diagnostics.called(call.action, 1);
         // Direct dispatch in frequency order (avoids indirect fn-pointer calls).
         if let Some(value) = self
             .ui_call(&mut call)
@@ -1414,6 +1433,10 @@ impl Engine {
                 Some(value) => HostValue::Int(value),
                 None => {
                     self.count_unhandled(Action::GetEnginePar);
+                    self.count_par(
+                        [int(0), int(1), int(2), int(3)],
+                        ParGapKind::Unanswered,
+                    );
                     HostValue::Nothing
                 }
             },
@@ -1600,11 +1623,11 @@ impl Engine {
             action @ (Action::LoadArray | Action::SaveArray) if int(2) == 1 => {
                 // Mode 1: direct NKI / Data folder load/save using the array's own name (`<name>.nka`).
                 let save = action == Action::SaveArray;
-                let (slot, at) = (self.running.slot, (int(0) as u32, int(1) as u32));
+                let at = (int(0) as u32, int(1) as u32);
                 let kind = i64::from(int(3));
                 let is_text = kind == 2;
-                let script = self.script();
-                let name = script
+                let name = self
+                    .script()
                     .and_then(|s| {
                         s.arrays
                             .iter()
@@ -1620,14 +1643,7 @@ impl Engine {
                         t
                     })
                     .unwrap_or(Text::EMPTY);
-                let request = script.map(|s| s.file_request(slot, name, at, kind, save));
-                if let Some(request) = request.filter(|_| save || !self.building) {
-                    self.request_file(request)
-                } else {
-                    let cells = (call.cells, call.text_cells);
-                    let loaded = script.zip(request).is_some_and(|(s, r)| s.load(&r, cells));
-                    self.start_async(Exit::from(loaded))
-                }
+                self.dispatch_array_file(name, at, kind, save, (call.cells, call.text_cells))
             },
             Action::LoadArray | Action::SaveArray if int(2) < 1 => {
                 self.start_async(Exit::Failed)
@@ -1646,16 +1662,7 @@ impl Engine {
             action @ (Action::LoadArrayStr | Action::SaveArrayStr) => {
                 let (at, kind) = ((int(0) as u32, int(1) as u32), i64::from(int(2)));
                 let save = action == Action::SaveArrayStr;
-                let slot = self.running.slot;
-                let script = self.script();
-                let request = script.map(|s| s.file_request(slot, text0(), at, kind, save));
-                if let Some(request) = request.filter(|_| save || !self.building) {
-                    self.request_file(request)
-                } else {
-                    let cells = (call.cells, call.text_cells);
-                    let loaded = script.zip(request).is_some_and(|(s, r)| s.load(&r, cells));
-                    self.start_async(Exit::from(loaded))
-                }
+                self.dispatch_array_file(text0(), at, kind, save, (call.cells, call.text_cells))
             },
             Action::PickFile => {
                 let request = FileRequest {
@@ -1697,8 +1704,14 @@ impl Engine {
             other => {
                 self.count_unhandled(other);
                 match other {
-                    Action::GetEngineParDisp => self.count_par([int(0), int(1), int(2), int(3)]),
-                    Action::GetEngineParDispExt => self.count_par([int(0), int(2), int(3), int(4)]),
+                    Action::GetEngineParDisp => self.count_par(
+                        [int(0), int(1), int(2), int(3)],
+                        ParGapKind::Unanswered,
+                    ),
+                    Action::GetEngineParDispExt => self.count_par(
+                        [int(0), int(2), int(3), int(4)],
+                        ParGapKind::Unanswered,
+                    ),
                     _ => {}
                 }
             },

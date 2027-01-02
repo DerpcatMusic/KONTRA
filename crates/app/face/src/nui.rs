@@ -380,8 +380,11 @@ pub(super) fn face(
     }
     let rendered = nui::load(&native.modules, &native.entry).and_then(|mut page| {
         page.set_controls(&read)?;
-        let root = page.render(&values)?;
-        Ok((page, root))
+        let root = page.render(&values);
+        for warning in page.take_new_warnings() {
+            report(bld, &warning);
+        }
+        Ok((page, root?))
     });
     let (mut page, root) = match rendered {
         Ok((page, Some(root))) => (page, root),
@@ -581,6 +584,9 @@ impl Shown {
         bld: &mut Builder<'_>,
         out: Vec<(String, Option<nui::Node>)>,
     ) -> Vec<ui::WidgetRef> {
+        for warning in self.page.take_new_warnings() {
+            report(bld, &warning);
+        }
         if out.is_empty() {
             return Vec::new();
         }

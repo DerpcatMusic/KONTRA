@@ -57,7 +57,7 @@ pub(in crate::program) fn parametric_eq_chunks(node: Node, keep_both: bool) -> R
         let (n, en) = (idx + 1, flag(node, &format!("Enable{}", idx + 1)));
         upper |= idx >= 4 && en;
         let def_hz = f64::from(PEQ_BAND_DEFAULTS.get(idx).map_or(1000.0, |&(_, hz)| hz));
-        *dst = peq_bell(idx, f32::from(u8::from(en)), num(node, &format!("Freq{n}"), def_hz)? as f32, num(node, &format!("Gain{n}"), 0.0)? as f32, num(node, &format!("Q{n}"), 1.0)? as f32);
+        *dst = peq_bell(idx, kontra_format::math::bool_to_f32(en), num(node, &format!("Freq{n}"), def_hz)? as f32, num(node, &format!("Gain{n}"), 0.0)? as f32, num(node, &format!("Q{n}"), 1.0)? as f32);
     }
     let mut out = vec![ir::Effect { kind: ir::EffectKind::Eq([all[0], all[1], all[2], all[3]]), bypass, output: 1.0, dry: 0.0 }];
     if upper || keep_both {
@@ -76,7 +76,7 @@ pub(super) fn decode_parametric_eq_model(node: Node, eq_chunk: usize) -> Option<
         let (bi, o) = (eq_chunk * 4 + i, 1 + i * 4);
         let (n, def_hz) = (bi + 1, f64::from(PEQ_BAND_DEFAULTS.get(bi).map_or(1000.0, |&(_, hz)| hz)));
         if let Some([en, hz, gain, q]) = saved.get_mut(o..o + 4) {
-            *en = f32::from(u8::from(flag(node, &format!("Enable{n}"))));
+            *en = kontra_format::math::bool_to_f32(flag(node, &format!("Enable{n}")));
             *hz = num(node, &format!("Freq{n}"), def_hz).unwrap_or(def_hz) as f32;
             *gain = num(node, &format!("Gain{n}"), 0.0).unwrap_or(0.0) as f32;
             *q = num(node, &format!("Q{n}"), 1.0).unwrap_or(1.0) as f32;

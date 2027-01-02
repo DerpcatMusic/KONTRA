@@ -189,6 +189,37 @@ pub fn fast_sin_cycles_f32(cycles: f32) -> f32 {
     x * (s_lo + x4 * (s_mid + x4 * s_hi))
 }
 
+/// Branchless [5/4] Padé `tan(x)` for `x in [0, 0.49 * pi]` (`max_err < 1e-8`, zero `libm` calls).
+#[inline(always)]
+#[must_use]
+pub fn fast_tan_f64(x: f64) -> f64 {
+    let x = x.clamp(0.0, 0.49 * std::f64::consts::PI);
+    let (u, recip) = if x > std::f64::consts::FRAC_PI_4 {
+        (std::f64::consts::FRAC_PI_2 - x, true)
+    } else {
+        (x, false)
+    };
+    let u2 = u * u;
+    let u4 = u2 * u2;
+    let num = u * (945.0 - 105.0 * u2 + u4);
+    let den = 945.0 - 420.0 * u2 + 15.0 * u4;
+    if recip { den / num } else { num / den }
+}
+
+/// Branchless Estrin `sin(pi/2 * t)` for `t in [0, 1]` (`max_err < 2e-7`, zero `libm` calls).
+/// Auto-vectorizes cleanly in fade/window loops.
+#[inline(always)]
+#[must_use]
+pub fn fast_quarter_sine_f32(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2;
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    let s_lo = (-1.0 / 6.0) * x2 + 1.0;
+    let s_mid = (-1.0 / 5_040.0) * x2 + (1.0 / 120.0);
+    let s_hi = (-1.0 / 39_916_800.0) * x2 + (1.0 / 362_880.0);
+    (x * (s_lo + x4 * (s_mid + x4 * s_hi))).min(1.0)
+}
+
 /// Keeps `LN_2` available for callers converting between natural and base-2 exponents.
 pub const INV_LN_2: f32 = LOG2_E;
 pub const LN_2_F32: f32 = LN_2;
@@ -196,6 +227,33 @@ pub const LN_2_F32: f32 = LN_2;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_tan_and_quarter_sine_match_f64_reference() {
+        let mut max_tan_rel = 0.0f64;
+        for i in 0..=4900 {
+            let x = (i as f64 / 10_000.0) * std::f64::consts::PI;
+            let got = fast_tan_f64(x);
+            let want = x.tan();
+            let rel = (got - want).abs() / want.abs().max(1.0);
+            max_tan_rel = max_tan_rel.max(rel);
+        }
+        assert!(
+            max_tan_rel < 2e-8,
+            "fast_tan_f64 max rel err {max_tan_rel:e}"
+        );
+
+        let mut max_qs = 0.0f64;
+        for i in 0..=1000 {
+            let t = i as f32 / 1000.0;
+            let got = f64::from(fast_quarter_sine_f32(t));
+            let want = (std::f64::consts::FRAC_PI_2 * f64::from(t)).sin();
+            max_qs = max_qs.max((got - want).abs());
+        }
+        assert!(max_qs < 2e-7, "fast_quarter_sine_f32 max err {max_qs:e}");
+        assert_eq!(fast_quarter_sine_f32(0.0), 0.0);
+        assert!((fast_quarter_sine_f32(1.0) - 1.0).abs() < 1e-6);
+    }
 
     #[test]
     fn fast_exp2_matches_f64_reference_below_120db() {

@@ -18,15 +18,19 @@ pub struct HatCurve {
     pub high_is_closed: bool,
 }
 
+impl HatCurve {
+    pub const DEFAULT: Self = Self {
+        lo: 0,
+        hi: 127,
+        lim: 127,
+        gamma: 1.0,
+        high_is_closed: true,
+    };
+}
+
 impl Default for HatCurve {
     fn default() -> Self {
-        Self {
-            lo: 0,
-            hi: 127,
-            lim: 127,
-            gamma: 1.0,
-            high_is_closed: true,
-        }
+        Self::DEFAULT
     }
 }
 
@@ -71,23 +75,27 @@ pub struct HatConfig {
     pub held_grab_threshold: u8,
 }
 
+impl HatConfig {
+    pub const DEFAULT: Self = Self {
+        cc: 4,
+        curve: HatCurve::DEFAULT,
+        transmute_enabled: false,
+        transmute_crossfade_ms: 35.0,
+        transmute_loss_db: 3.0,
+        transmute_match_phase: true,
+        chick_enabled: false,
+        chick_key: 44,
+        closed_threshold: 105,
+        splash_enabled: false,
+        splash_key: 46,
+        splash_sensitivity: 0.65,
+        held_grab_threshold: 64,
+    };
+}
+
 impl Default for HatConfig {
     fn default() -> Self {
-        Self {
-            cc: 4,
-            curve: HatCurve::default(),
-            transmute_enabled: false,
-            transmute_crossfade_ms: 35.0,
-            transmute_loss_db: 3.0,
-            transmute_match_phase: true,
-            chick_enabled: false,
-            chick_key: 44,
-            closed_threshold: 105,
-            splash_enabled: false,
-            splash_key: 46,
-            splash_sensitivity: 0.65,
-            held_grab_threshold: 64,
-        }
+        Self::DEFAULT
     }
 }
 
@@ -126,27 +134,7 @@ impl DrumLaws {
     pub const fn new() -> Self {
         Self {
             last_note_on: [u64::MAX; 128],
-            hat: HatConfig {
-                cc: 4,
-                curve: HatCurve {
-                    lo: 0,
-                    hi: 127,
-                    lim: 127,
-                    gamma: 1.0,
-                    high_is_closed: true,
-                },
-                transmute_enabled: false,
-                transmute_crossfade_ms: 35.0,
-                transmute_loss_db: 3.0,
-                transmute_match_phase: true,
-                chick_enabled: false,
-                chick_key: 44,
-                closed_threshold: 105,
-                splash_enabled: false,
-                splash_key: 46,
-                splash_sensitivity: 0.65,
-                held_grab_threshold: 64,
-            },
+            hat: HatConfig::DEFAULT,
             last_raw_cc: 0,
             last_shaped_cc: 0,
             last_cc_frame: 0,

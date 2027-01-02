@@ -471,13 +471,15 @@ pub(super) fn uvi_overlay(
             );
         }
         els.push(place_at(
-            morf_kit::ink_text(
-                &kontra_design::kit(),
-                label.to_owned(),
-                morf_kit::Type::Caption,
-                morf_kit::Face::Body,
-                super::color(fg),
-            )
+            kontra_design::with_kit(|kit| {
+                morf_kit::ink_text(
+                    kit,
+                    label.to_owned(),
+                    morf_kit::Type::Caption,
+                    morf_kit::Face::Body,
+                    super::color(fg),
+                )
+            })
             .text_size((10.0 * scale).max(7.0))
             .lines(1),
             (4.0 * scale) as f32,

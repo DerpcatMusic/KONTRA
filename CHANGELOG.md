@@ -7,15 +7,88 @@ About box shows this file, embedded when the plugin is built.
 - **Versions** follow SemVer (`MAJOR.MINOR.PATCH`). Every release raises PATCH;
   MINOR rises for major features; MAJOR marks milestone releases. "v3" names
   the engine architecture, not the version.
-- **Releases are cut** via `matari release cut kontra` from the monorepo root
-  (consuming `.changes/kontra/*.toml` fragments), which raises the version in
-  `plugin/Cargo.toml` and writes the release's user-facing section here.
-  `tools/version.py current` and `tools/version.py notes` read the version and
-  its section for GitHub releases.
 
-How a change gets from a pull request into the notes:
-[CONTRIBUTING.md](CONTRIBUTING.md#pull-requests-commits-and-releases).
+See [how changes reach the release notes](CONTRIBUTING.md#pull-requests-commits-and-releases).
 The hand-written notes of the 0.3 series (the previous engine) live in git history (`docs/history/CHANGELOG-0.3.md`).
+
+## 1.6.2 (2027-01-02)
+
+> Major release delivering a 50%+ audio-thread CPU overhaul (sub-1 ms worst-case callbacks), a unified Perform/Sound/Mod/FX redesign, signed in-app auto-updates, custom Luau UI layers, and broad format parity fixes.
+
+### Features
+- feat: **Signed in-app auto-updates** — KONTRA now checks its own DerpcatMusic releases with embedded Ed25519 signature verification (open Settings or About -> Updates).
+- feat: **Native instruments & Luau UI** — Tagged recording rules with mic trims and MIDI-controlled dynamic blends, plus custom Luau controls with vector layers alongside native maps.
+- feat: **Signal graph, mixer rail & Health** — Trace groups to mixer channels, compare bus effects side-by-side, inspect 1-minute CPU history, and separate dormant samples from real load errors.
+
+### Performance
+- optimization: **Polyphonic playback & latency tails** — Cut audio-thread median time up to 54% and worst-case callback spikes by 88–93% across dense multi-mic, brass, wavetable, and voice-steal workloads.
+- optimization: **Voice & filter engine** — Accelerated unity-pitch playback, sine oscillators, granular clouds, wavetables, envelopes, fades, and resonant/ladder/one-pole filters across portable x86-64 and AVX2/AVX-512 CPUs.
+- optimization: **Compressed samples & streaming** — Over 2× faster NCW decoding, up to 4.8× faster 24-bit PCM mixdown, direct cross-block cache hits, and 1.5× faster wavetable prep.
+- optimization: **Scripted instruments** — Over 2× faster Luau callbacks with zero audio-thread allocations, plus faster KSP execution, event handling, and host queries.
+- optimization: **Effect racks & editor speed** — Skip silent buses, effect chains, and idle meters during playback; partial UI redraws and cached styling cut per-frame rendering overhead.
+
+### Interface & Workflow
+- improvement: **Unified bottom Modulators dock** — Persistent LFO, Env, Play, and Macro bank shared across Sound and Mod with high-contrast active keycaps across all 16 slots and dim vacant positions.
+- improvement: **Welded Perform & Sound layout** — Replaced floating cards with hairline-welded bands, thinned Macros into a top strip, and tucked Amp Env and filter titles inside their curve plots.
+- improvement: **Compact horizontal FX chains** — Redesigned group and bus inserts into wrapping ~1/3-size cards with aligned signal arrows and horizontal drag-reordering.
+- improvement: **Mod indicators, Browser & Settings** — Compact top-half mod depth pies, vector script menu chevrons, folder-scoped browsing with direct snapshot loading, and crisp fractional-scale alignment.
+
+### Format Compatibility & Fixes
+- fix: **Kontakt effects & modulation** — Fixed tempo-sync decoding and unsyncing (EP Preamps, Reverb Delight, Ring Mod), live compressor retention, 3-band EQ scripting, and poly/channel aftertouch separation.
+- fix: **Kontakt libraries & scripts** — Added support for older wavetable presets, large archived wallpapers (up to 48 MiB), `_pgs_changed` callbacks, trailing-point reals, and reliable Time Machine / array recall.
+- fix: **Toontrack effects** — Fixed silent 0%-repeat slapback and stereo balance on delays, plus accurate rate scaling, tempo-sync divisions, and color range on chorus, vibrato, and flanger.
+- fix: **UVI instruments** — Full static and live Digital EQ support (overall gain, transpose, band-pass, notch), stacked oscillator layer settings, and accurate control-to-insert routing.
+- fix: **Ample instruments & portable builds** — Wired explicit play modes (Instrument/Keyboard/Solo), envelope decay/sustain, pedal tone stack, multi-tap stereo delay, and portable x86-64 release compilation.
+
+## 1.6.1 (2027-01-02)
+
+> Massive audio-thread CPU overhaul (50%+ faster polyphonic playback, sub-1 ms worst-case callbacks), principled UI redesign across Perform/Sound/Mod/FX, and broad Kontakt, UVI, Toontrack, and Ample format parity fixes.
+
+### Performance
+- optimization: **Polyphonic playback & latency tails** — Cut audio-thread median time up to 54% and worst-case callback spikes by 88–93% across dense multi-mic, brass, wavetable, and voice-steal workloads.
+- optimization: **Voice & filter engine** — Accelerated unity-pitch playback, sine oscillators, granular clouds, wavetables, envelopes, fades, and resonant/ladder/one-pole filters for lower CPU at high voice counts.
+- optimization: **Compressed samples & streaming** — Over 2× faster NCW sample decoding, up to 4.8× faster 24-bit PCM streaming mixdown, direct cross-block streaming cache hits, and 1.5× faster wavetable prep.
+- optimization: **Scripted instruments** — Over 2× faster Luau script callbacks with zero audio-thread allocations, plus faster KSP script execution, event handling, and host queries.
+- optimization: **Effect racks & idle playback** — Skip silent buses, effect chains, and idle meter updates during playback while cutting UI snapshot and host editing overhead.
+- optimization: **Editor responsiveness** — Cut per-frame editor rendering overhead and repeated layout work across complex instruments.
+
+### Interface & Workflow
+- improvement: **Unified bottom Modulators dock** — Persistent LFO, Env, Play, and Macro bank shared across Sound and Mod with high-contrast active keycaps across all 16 slots and quiet dim empty positions.
+- improvement: **Welded Perform & Sound layout** — Replaced heavy cards with hairline-welded bands, thinned Macros into a top strip, and tucked Amp Env and filter titles neatly inside their curve plots.
+- improvement: **Compact horizontal FX chains** — Redesigned group and bus insert chains into space-efficient wrapping cards (~1/3 size) with aligned signal arrows and horizontal drag-reordering.
+- improvement: **Cleaner modulation indicators & controls** — Shrunk modulation depth pies to compact top-half indicators, replaced broken script menu glyphs with vector chevrons, and fixed tight-window clipping.
+- improvement: **Signed in-app updates & release notes** — Embedded KONTRA's independent personal update verification key and upgraded release notes to clean, grouped changelogs.
+
+### Format Compatibility & Fixes
+- fix: **Kontakt effects & modulation** — Fixed tempo-sync decoding and unsyncing on EP Preamps, Reverb Delight, and Ring Mod, live compressor parameter retention, 3-band EQ scripting, and poly/channel aftertouch separation.
+- fix: **Kontakt libraries & scripts** — Imported community fixes for older wavetable presets, large archived wallpapers (up to 48 MiB), `_pgs_changed` script callbacks, and trailing-point real numbers.
+- fix: **Toontrack effects** — Fixed silent 0%-repeat slapback and stereo balance on delays, plus accurate rate scaling, tempo-sync divisions, and color range on chorus, vibrato, and flanger.
+- fix: **UVI Digital EQ** — Added full static and live script support for overall output gain, frequency transpose, band-pass, and notch band modes.
+- fix: **Ample instruments** — Wired explicit play modes (Instrument/Keyboard/Solo), envelope decay and sustain, overdrive pedal tone stack, and stereo multi-tap delay routing.
+
+## 1.6.0 (2027-01-02)
+
+- feat: Write one rule for a collection of tagged recordings, with microphone trims and live MIDI-controlled dynamic blends in native instruments.
+- feat: Build custom Luau controls with vector layers and use performance scripts alongside native instrument maps.
+- feat: Trace a group to its mixer channel, compare bus effects in a grid and edit numbered modulators alongside the sample. Load reports identify interrupted imports, missing material and skipped controls.
+- improvement: Browse only selected folders, scroll through every format, and open snapshots directly. Edit modulation routes, add or remove LFOs and envelopes, scroll large scripts, and review a minute of CPU use in Health.
+- improvement: Health reports now distinguish dormant samples from loading failures and include script locations, unsupported operations and affected mappings.
+- improvement: Improve rapid-note playback, script editing across formats, Kontakt sample playback and delay feedback, UVI event routing, and instrument artwork.
+- improvement: Serve self-hosted body and display fonts with OpenType pair interlocks on the KONTRA website.
+- improvement: KONTRA checks its own releases and offers signed plug-in updates from DerpcatMusic. Check manually in Settings or open Updates in About.
+- fix: Keep knob modulation connected after script edits, update the intended Kontakt array element and route UVI controls to the correct oscillators and inserts.
+- fix: Repair failed imported scripts, keep new script values after reopening, and refresh dependent scripts together. Improve dense-note playback and include host and renderer details in diagnostics.
+- fix: Restore saved Time Machine speeds and tempo divisions, apply layer settings to every waveform in stacked UVI oscillators and keep file-loaded KSP arrays fresh on reload.
+- optimization: Large instrument interfaces respond faster: turning, hovering, showing or hiding one control redraws only the part of the page around it, in every format.
+- optimization: Make large scripts scroll more smoothly while instrument settings change and reduce repeated work during playback.
+
+## 1.5.1 (2026-12-30)
+
+- improvement: Streamlined Settings with top tabs, aligned preference rows, a single Library scroll view, About/Diagnostics links, clickable wordmark, and automatic theme contrast.
+- fix: Keep the editor aligned with the host window at fractional display scales.
+- fix: Fix UVI VoiceModulator per-voice stepping and consistent script array out-of-bounds reporting.
+- fix: Keep Editor structure tree group names legible on compact windows while preserving full-width mapping canvas spacing.
+- fix: Fixed root Samples drive scans, linked script loading, Time Machine Pro loops, quiet-gap release cutoffs, runtime group reload, KSP parity edge cases, and UVI script bypass.
 
 ## 1.5.0 (2026-12-28)
 
@@ -178,7 +251,7 @@ The hand-written notes of the 0.3 series (the previous engine) live in git histo
 
 ## 0.7.1 — 2026-12-11
 
-- Unified MORF 1 and MORF 2 dependency resolution onto the single `Matari-Audio/MORF` repository (`v1`/`v2` branches)
+- Unified MORF 1 and MORF 2 dependency resolution onto a single repository (`v1`/`v2` branches)
 - Faster parity-board identifier indexing (46.8s -> 9.3s, 5.0x speedup)
 - Updated release and verification workflows to Rust 1.100.1 for MORF 2 compatibility
 
@@ -280,7 +353,6 @@ The hand-written notes of the 0.3 series (the previous engine) live in git histo
 
 ## 0.6.23 — 2026-11-24
 
-- matari: unified compiler/workflow guards, matari build/doctor, rt-paranoid gate & agent verification (#141)
 - kontra: Kontakt StepMod/GroupDynamics translation, ni-file hardening, and #132/L4 parity (Wave 1B) (#144)
 - kontra: unified library UI IR (U1-U3), protection lock badge, and Conflux UX fixes (#145)
 - ci,docs: move mirrors & moose-conformance to self-hosted runner, sync stack plan (#136)
@@ -294,8 +366,6 @@ The hand-written notes of the 0.3 series (the previous engine) live in git histo
 
 ## 0.6.21 — 2026-11-22
 
-- matari: index both plans, define done; keep Gemini's blueprint and fundamentals audits verbatim (#118)
-- matari: per-project branches, PR titles and plans; kontra plan is IR vNext (#117)
 - fix(kontra-decentsampler): carry every documented effect type with its documented defaults (#116)
 - kontra: audit and fix Kontakt translation stack (ni-file, effects, translator) (#115)
 - feat(kontra-host): multi-stem AudioGraph output routing in RackAudio and lock-free Rack::set_param(ParamAddr) (#114)

@@ -117,6 +117,12 @@ impl Running {
         mask_slot: usize::MAX,
     };
 
+    /// The script slot, and whether one of its callbacks runs.
+    #[must_use]
+    pub const fn caller(&self) -> (u8, bool) {
+        (self.slot, self.context.is_some())
+    }
+
     #[must_use]
     pub const fn new(context: CallbackContext) -> Self {
         Self {

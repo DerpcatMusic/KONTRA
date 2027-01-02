@@ -174,14 +174,16 @@ impl Engine {
         if self.run_controllers(controller) != Heard::Passed {
             return;
         }
-        self.behaviour.set_cc(channel, controller, value);
+        let mut cc_changed = self.behaviour.set_cc_checked(channel, controller, value);
         if controller == self.behaviour.sd3.hat.cc {
             let (shaped_cc, delta_closed, pedal_action) = self
                 .behaviour
                 .sd3
                 .process_hat_cc(value, self.now.0, self.rate);
             if shaped_cc != value {
-                self.behaviour.set_cc(channel, controller, shaped_cc);
+                cc_changed |= self
+                    .behaviour
+                    .set_cc_checked(channel, controller, shaped_cc);
             }
             if delta_closed > 0.005 && self.behaviour.sd3.hat.transmute_enabled {
                 self.apply_hat_transmute(channel, shaped_cc, delta_closed);
@@ -360,16 +362,18 @@ impl Engine {
             _ => {}
         }
         self.hits = hits;
-        if !self.is_tracing()
-            && self.in_dispatch
-            && controller < 128
-            && ch < kontra_behaviour::CHANNELS
-            && let Some(mask) = self.deferred_ch_cc.get_mut(ch)
-        {
-            *mask |= 1u128 << controller;
-            self.deferred_ch_dirty |= 1u64 << ch;
-        } else {
-            self.refresh_channel_voices(channel, Some(controller));
+        if cc_changed || self.is_tracing() {
+            if !self.is_tracing()
+                && self.in_dispatch
+                && controller < 128
+                && ch < kontra_behaviour::CHANNELS
+                && let Some(mask) = self.deferred_ch_cc.get_mut(ch)
+            {
+                *mask |= 1u128 << controller;
+                self.deferred_ch_dirty |= 1u64 << ch;
+            } else {
+                self.refresh_channel_voices(channel, Some(controller));
+            }
         }
         self.cc_relays(channel, controller, before, value);
     }

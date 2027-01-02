@@ -18,7 +18,7 @@ use kontra_ir as ir;
 
 use crate::Error;
 use crate::effects_schema::{EffectKindSpec, EffectSpec};
-use crate::folder::{normalize_rel_str, read_folder};
+use crate::folder::{normalize_rel_str, read_manifest};
 use crate::mods_schema::{ModRouteSpec, ParamAddrSpec, SourceSpec};
 use crate::schema::{GraphNodeSpec, InstrumentSpec, NativeUiSpec};
 use crate::sha256::Sha256;
@@ -34,6 +34,7 @@ pub enum LintSeverity {
 /// Stable machine-readable diagnostic code emitted by [`lint_patch`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LintCode {
+    InvalidBuilder,
     MissingSampleFile,
     UnusedSampleFile,
     CaseSensitivityMismatch,
@@ -209,6 +210,20 @@ fn collect_audio_files(root: &Path, out: &mut Vec<PathBuf>) {
 #[must_use]
 pub fn lint_patch(spec: &InstrumentSpec, ui: Option<&NativeUiSpec>, base_dir: &Path) -> LintReport {
     let mut report = LintReport::default();
+
+    let resolved = match crate::builder::resolve(spec) {
+        Ok(value) => value,
+        Err(err) => {
+            report.push(
+                LintSeverity::Error,
+                LintCode::InvalidBuilder,
+                "builder",
+                err.to_string(),
+            );
+            return report;
+        }
+    };
+    let spec = resolved.as_ref();
 
     // Track referenced sample files (raw_ref -> Vec<location>) to check presence,
     // case sensitivity, duplicate hashes, and probed frame counts.
@@ -656,8 +671,8 @@ pub fn lint_patch(spec: &InstrumentSpec, ui: Option<&NativeUiSpec>, base_dir: &P
 
 /// Runs [`lint_patch`] on an unpacked `*.kontra.d/` folder on disk.
 pub fn lint_folder(folder_dir: &Path) -> Result<LintReport, Error> {
-    let loaded = read_folder(folder_dir)?;
-    Ok(lint_patch(&loaded.spec, loaded.ui.as_ref(), folder_dir))
+    let (spec, ui) = read_manifest(folder_dir)?;
+    Ok(lint_patch(&spec, ui.as_ref(), folder_dir))
 }
 
 fn max_rack_len(slots: &[crate::effects_schema::EffectSlotSpec], explicit: Option<usize>) -> usize {

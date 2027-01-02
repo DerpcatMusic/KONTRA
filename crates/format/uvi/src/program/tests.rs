@@ -2714,6 +2714,235 @@ fn a_layers_custom_polyphony_and_mono_play_mode_limit_its_notes() {
 }
 
 #[test]
+fn split_keygroup_tuning_and_script_routes_follow_their_owners() {
+    let xml = r#"<Program>
+      <ControlSignalSources>
+        <ScriptEventModulation Name="All" EventId="1"/>
+        <ScriptEventModulation Name="LayerPitch" EventId="2"/>
+        <ScriptEventModulation Name="Level" EventId="3"/>
+        <ScriptEventModulation Name="SamplePitch" EventId="4"/>
+      </ControlSignalSources>
+      <Connections><SignalConnection Source="$Program/All" Destination="Gain" Ratio="1"/></Connections>
+      <Layers><Layer>
+        <EventProcessors><MicroTuner>Quarter tone
+          2
+          150.0
+          200.0
+        </MicroTuner></EventProcessors>
+        <Connections><SignalConnection Source="$Program/LayerPitch" Destination="Pitch" Ratio="2"/></Connections>
+        <Keygroups><Keygroup LowKey="61" HighKey="61">
+          <Connections><SignalConnection Source="$Program/Level" Destination="Gain" Ratio="1"/></Connections>
+          <Oscillators>
+            <SamplePlayer SamplePath="./a.wav"><Connections>
+              <SignalConnection Source="$Program/SamplePitch" Destination="Pitch" Ratio="7"/>
+            </Connections></SamplePlayer>
+            <MinBlepGenerator Waveform="3"/>
+          </Oscillators>
+        </Keygroup></Keygroups>
+      </Layer><Layer><Keygroups><Keygroup LowKey="61" HighKey="61">
+        <Oscillators><MinBlepGenerator Waveform="0"/></Oscillators>
+      </Keygroup></Keygroups></Layer></Layers>
+    </Program>"#;
+    let doc = roxmltree::Document::parse(xml).unwrap();
+    let out = translate(doc.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap();
+    use ir::ParamAddr::{Pitch, Volume};
+    let expected = [(1, Volume), (2, Pitch), (3, Volume), (4, Pitch)];
+    let [sample, synth, other] = out.groups.as_slice() else {
+        panic!("expected a split keygroup and a separate layer");
+    };
+    for (group, tuning, scope) in [
+        (sample, 0.5, &expected[..]),
+        (synth, 0.5, &expected[..3]),
+        (other, 0.0, &expected[..1]),
+    ] {
+        assert_eq!(group.zones[0].tune, tuning);
+        let routes: Vec<_> = group
+            .mods
+            .iter()
+            .filter_map(|m| match m.route.source {
+                ir::Source::Script(id) => Some((id, m.route.target)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(routes, scope);
+    }
+}
+
+#[test]
+fn empty_sample_player_loads_its_own_settings_with_or_without_synth_siblings() {
+    let silent = r#"<SamplePlayer SamplePath="./a.wav" Bypass="1" CoarseTune="12"/>"#;
+    let empty = r#"<SamplePlayer SamplePath="" Gain="0.5" BaseNote="53" CoarseTune="-3" FineTune="25" Reverse="1" UseLoop="0"/>"#;
+    let synth = r#"<MinBlepGenerator Waveform="3"/>"#;
+    for (players, slot, siblings) in [
+        (format!("{silent}{empty}"), 1, 0),
+        (format!("{empty}{synth}{synth}"), 0, 2),
+        (format!("{synth}{empty}"), 1, 1),
+    ] {
+        let xml = format!(
+            r#"<Program>
+          <Scripts><ScriptProcessor><script>-- onLoad</script></ScriptProcessor></Scripts>
+          <Layers><Layer><Keygroups><Keygroup LowKey="37" HighKey="49"><Oscillators>
+            {players}
+          </Oscillators></Keygroup></Keygroups></Layer></Layers></Program>"#
+        );
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let out = translate(doc.root_element(), "Presets", &Stub, &|script| {
+            if siblings > 0 {
+                let (_, module) = script
+                    .data
+                    .iter()
+                    .find(|(name, _)| name == "__program.lua")
+                    .unwrap();
+                let tree = std::str::from_utf8(module).unwrap();
+                assert!(tree.contains(&format!("[{slot}]={{0,}}")), "{tree}");
+            }
+            vec![Swap {
+                group: 0,
+                slot,
+                path: "new-looped.wav".into(),
+                root: None,
+            }]
+        })
+        .unwrap();
+        assert_eq!(out.groups.len(), siblings + 1, "{players}");
+        assert!(out.groups[0].generator.is_none());
+        let zone = out.groups[0].zones.iter().find(|z| z.slot == slot).unwrap();
+        assert_eq!(
+            (zone.keys.clone(), zone.root, zone.tune),
+            (37..=49, 53, -2.75)
+        );
+        assert_eq!(zone.volume_db, db(0.5));
+        assert!(zone.reverse && zone.loops.is_empty());
+        assert!(out.samples[zone.sample].name.ends_with("new-looped.wav"));
+        for group in &out.groups[1..] {
+            assert!(group.generator.is_some());
+            assert_eq!(group.zones.len(), 1);
+            assert_ne!(group.zones[0].slot, slot);
+        }
+    }
+}
+
+#[test]
+fn split_keygroup_empty_sample_slots_use_the_base_sample_group() {
+    let doc = roxmltree::Document::parse(
+        r#"<Program>
+      <Scripts><ScriptProcessor><script>-- onLoad</script></ScriptProcessor></Scripts>
+      <Layers><Layer><Keygroups><Keygroup LowKey="37" HighKey="49"><Oscillators>
+        <SamplePlayer SamplePath="./a.wav"/>
+        <SamplePlayer SamplePath="" Bypass="1"/>
+        <SampleMappingOscillator/>
+        <MinBlepGenerator Waveform="3"/>
+      </Oscillators></Keygroup></Keygroups></Layer></Layers></Program>"#,
+    )
+    .unwrap();
+    let out = translate(doc.root_element(), "Presets", &Stub, &|script| {
+        let (_, module) = script
+            .data
+            .iter()
+            .find(|(name, _)| name == "__program.lua")
+            .unwrap();
+        let tree = std::str::from_utf8(module).unwrap();
+        assert!(
+            tree.contains("osc_groups={[0]={0,},[1]={0,},[2]={0,},[3]={1,},}"),
+            "{tree}"
+        );
+        [1, 2]
+            .map(|slot| Swap {
+                group: 0,
+                slot,
+                path: format!("new{slot}.wav"),
+                root: Some(45),
+            })
+            .into()
+    })
+    .unwrap();
+    let [sample, synth] = out.groups.as_slice() else {
+        panic!("missing split groups")
+    };
+    assert_eq!(sample.zones.len(), 3);
+    for (slot, zone) in sample.zones.iter().enumerate().skip(1) {
+        assert_eq!(
+            (usize::from(zone.slot), zone.keys.clone(), zone.root),
+            (slot, 37..=49, 45)
+        );
+        assert!(
+            out.samples[zone.sample]
+                .name
+                .ends_with(&format!("new{slot}.wav"))
+        );
+        assert_eq!(zone.volume_db == SILENT_OSC_DB, slot == 1);
+    }
+    assert_eq!(synth.zones.len(), 1);
+    assert_eq!(synth.zones[0].slot, 3);
+}
+
+#[test]
+fn split_keygroup_lua_binds_modulators_inserts_and_oscillator_owners() {
+    let xml = r#"<Program>
+      <Scripts><ScriptProcessor><script>Program.layers[1].keygroups[2].inserts[1]:setParameter("Freq", 700)</script></ScriptProcessor></Scripts>
+      <Layers><Layer>
+        <ControlSignalSources>
+          <DAHDSR Name="Amp" AttackTime="0.1"/>
+          <AHD Name="Sweep" DecayTime="0.3"/>
+          <LFO Name="Motion" WaveFormType="3" Freq="2" Depth="1" Retrigger="1" Bipolar="1"/>
+        </ControlSignalSources>
+        <Keygroups>
+          <Keygroup><Oscillators><MinBlepGenerator Waveform="0"/></Oscillators></Keygroup>
+          <Keygroup>
+            <Connections>
+              <SignalConnection Source="$Layer/Amp" Destination="Gain" Ratio="1"/>
+              <SignalConnection Source="$Layer/Sweep" Destination="Pan" Ratio="1"/>
+              <SignalConnection Source="$Layer/Motion" Destination="Pan" Ratio="1"/>
+            </Connections>
+            <Inserts><OnePole Freq="1200"/></Inserts>
+            <Oscillators>
+              <MinBlepGeneratorStack Waveform1="0" Gain1="1" Waveform2="3" Gain2="1" Waveform3="0" Gain3="1"/>
+              <MinBlepGenerator Waveform="4"/>
+            </Oscillators>
+          </Keygroup>
+        </Keygroups>
+      </Layer></Layers></Program>"#;
+    let doc = roxmltree::Document::parse(xml).unwrap();
+    let out = translate(doc.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap();
+    let (_, bytes) = out.scripts[0]
+        .data
+        .iter()
+        .find(|(name, _)| name == "__program.lua")
+        .unwrap();
+    let tree = std::str::from_utf8(bytes).unwrap();
+    assert!(tree.contains(",group=0,oscillators="), "{tree}");
+    assert!(
+        tree.contains(",group=1,group_last=3,osc_groups={[0]={1,2,},[1]={3,},}"),
+        "{tree}"
+    );
+    assert_eq!(tree.matches("group_last=").count(), 1);
+    for copy in [
+        r#"env={"DAHDSR",{1,-1},{2,-1},{3,-1}}"#,
+        r#"env={"AHD",{1,0},{2,0},{3,0}}"#,
+        r#"lfo={"LFO",{1,0},{2,0},{3,0}}"#,
+    ] {
+        assert!(tree.contains(copy), "{copy} in {tree}");
+    }
+    assert!(tree.contains("fx={0,1,0},knobs=K[1]"), "{tree}");
+    assert!(tree.contains(r#"["Freq"]=0,"#), "{tree}");
+    assert_eq!(out.slot_models.len(), 3);
+    for (id, (rack, slot, model)) in (1..=3).zip(&out.slot_models) {
+        assert_eq!((*rack, *slot), (ir::RackAt::Group(id), 0));
+        let mut values = model.saved.clone();
+        values[0] = 700.0;
+        let Some(ir::EffectKind::Filter(filter)) = model.build(&values) else {
+            panic!("group {id} lacks its OnePole model");
+        };
+        assert!((filter.hz - 700.0).abs() < 0.01);
+    }
+    assert!(
+        !out.diagnostics
+            .iter()
+            .any(|d| d.feature.contains("oscillator and insert controls"))
+    );
+}
+
+#[test]
 fn the_tree_names_each_envelope_and_lfo_a_script_may_set() {
     // AO's Part.lua: `modulations["DAHDSR 1"]:setParameter("AttackTime", v)`
     // on the amplitude envelope, `"AHD 1"` on the pitch envelope.
@@ -3385,14 +3614,16 @@ fn event_processors_microtuner_arpeggiator_midi_player_and_midi_out_translate() 
         fn modules(&self) -> Vec<(String, Vec<u8>)> {
             Vec::new()
         }
-        fn data(&self) -> Vec<(String, Option<Vec<u8>>)> {
-            self.0.clone()
+        fn processor_file(&self, _dir: &str, path: &str) -> Option<Vec<u8>> {
+            self.0
+                .iter()
+                .find_map(|(p, bytes)| (p == path).then(|| bytes.clone()).flatten())
         }
     }
     // Minimal Type-0 MIDI file: MThd (ppqn=480), MTrk with NoteOn(64,100) @0, NoteOff @240.
     let mid: Vec<u8> = vec![
         b'M', b'T', b'h', b'd', 0, 0, 0, 6, 0, 0, 0, 1, 0x01, 0xe0, b'M', b'T', b'r', b'k', 0, 0,
-        0, 12, 0x00, 0x90, 64, 100, 0x81, 0x70, 0x80, 64, 0, 0x00, 0xff, 0x2f, 0x00,
+        0, 13, 0x00, 0x90, 64, 100, 0x81, 0x70, 0x80, 64, 0, 0x00, 0xff, 0x2f, 0x00,
     ];
     let scl = b"! Custom 12\nJust test\n 12\n 100.0\n 200.0\n 350.0\n 400.0\n 500.0\n 600.0\n 700.0\n 800.0\n 900.0\n 1000.0\n 1100.0\n 2/1\n".to_vec();
     let lib = DataStub(vec![
@@ -3432,7 +3663,7 @@ fn event_processors_microtuner_arpeggiator_midi_player_and_midi_out_translate() 
             .contains("HOLD, NUM_STEPS = 1, 0, true")
     );
     assert_eq!(out.scripts[1].name, "UserScript");
-    assert!(out.scripts[2].source.contains("{0.0000,64,100,0.5000}"));
+    assert!(out.scripts[2].source.contains("{0,64,100,0.5}"));
     assert!(out.scripts[3].source.contains("channel = 3"));
     assert!(out.scripts[3].source.contains("Event.NoteOff"));
 }
@@ -3538,11 +3769,13 @@ fn feedback_machine_per_voice_fx_connection_mode_modulators_and_extra_fx_work() 
             .iter()
             .any(|m| m.route.source == ir::Source::Random { bipolar: false })
     );
-    assert!(
-        out.diagnostics
-            .iter()
-            .any(|d| d.feature == "VoiceModulator requires a deterministic voice index")
-    );
+    assert!(g.mods.iter().any(|m| {
+        m.route.source
+            == ir::Source::VoiceStep {
+                steps: 8,
+                legato: false,
+            }
+    }));
 }
 
 #[test]
@@ -3681,6 +3914,84 @@ fn digital_eq_q_attributes_translate_and_stay_parity_exact_with_knob_model() {
     }
     assert!(map.iter().any(|(name, _)| name == "Q2"));
     assert!(map.iter().any(|(name, _)| name == "Q3"));
+}
+
+#[test]
+fn digital_eq_carries_overall_gain_transpose_bandpass_and_notch_with_knob_model_parity() {
+    let xml = r#"<Program Gain="1">
+      <Auxs>
+        <AuxEffect Name="Aux0" Bypass="0" Gain="1" Pan="0" PreInsert="1">
+          <Inserts>
+            <DigitalEq Bypass="0" GainScale="1" OverallGain="6" Transpose="12"
+              Enabled1="1" Type1="2" Slope1="1" Freq1="500" Q1="1.2"
+              Enabled2="1" Type2="3" Slope2="1" Freq2="1000" Q2="4.0"
+              Enabled3="1" Type3="6" Slope3="1" Freq3="2000" Gain3="3" Bandwidth3="1"
+              Enabled4="1" Type4="5" Slope4="1" Freq4="4000" Gain4="-2" Q4="0.70710677"/>
+          </Inserts>
+        </AuxEffect>
+      </Auxs>
+    </Program>"#;
+    let doc = roxmltree::Document::parse(xml).unwrap();
+    let out = translate(doc.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap();
+    assert!(
+        !out.diagnostics
+            .iter()
+            .any(|d| d.feature.contains("DigitalEq")),
+        "unexpected DigitalEq diagnostic: {:?}",
+        out.diagnostics
+    );
+    let aux = out.buses.last().unwrap();
+    // 5 bells total (BandPass=2 + Notch=1 + Peak=1 + HighShelf=1) -> 2 chained 4-band Eq slots.
+    assert_eq!(aux.inserts.len(), 2);
+    let fx0 = aux.inserts[0].as_ref().unwrap();
+    let fx1 = aux.inserts[1].as_ref().unwrap();
+    // OverallGain (+6 dB) applies ONCE on chunk 0, never doubled on chunk 1.
+    assert!(
+        (fx0.output - 10f32.powf(6.0 / 20.0)).abs() < 1e-4,
+        "{}",
+        fx0.output
+    );
+    assert!((fx1.output - 1.0).abs() < 1e-6, "{}", fx1.output);
+
+    let ir::EffectKind::Eq(b0) = fx0.kind else {
+        panic!("{fx0:?}");
+    };
+    let ir::EffectKind::Eq(b1) = fx1.kind else {
+        panic!("{fx1:?}");
+    };
+    // Transpose=+12 doubles every frequency; Type 2 = BandPass (HP + LP); Type 3 = Notch (-36 dB Peak).
+    assert_eq!(b0[0].shape, ir::Shape::HighPass);
+    assert!((b0[0].hz - 1000.0).abs() < 1e-3);
+    assert_eq!(b0[1].shape, ir::Shape::LowPass);
+    assert!((b0[1].hz - 1000.0).abs() < 1e-3);
+    assert_eq!(b0[2].shape, ir::Shape::Peak);
+    assert!((b0[2].hz - 2000.0).abs() < 1e-3);
+    assert!((b0[2].gain_db - (-36.0)).abs() < 1e-4);
+    assert!((b0[2].q - 4.0).abs() < 1e-4);
+    assert_eq!(b0[3].shape, ir::Shape::Peak);
+    assert!((b0[3].hz - 4000.0).abs() < 1e-3);
+    assert_eq!(b1[0].shape, ir::Shape::HighShelf);
+    assert!((b1[0].hz - 8000.0).abs() < 1e-3);
+
+    // KnobModel decode + build_effect matches both chunks bit-for-bit and exposes OverallGain/Transpose.
+    let eq_node = doc
+        .descendants()
+        .find(|n| n.has_tag_name("DigitalEq"))
+        .unwrap();
+    let stub_fx = ir::Effect {
+        kind: ir::EffectKind::Other,
+        bypass: false,
+        output: 1.0,
+        dry: 0.0,
+    };
+    for (chunk, expected) in [(0, fx0), (1, fx1)] {
+        let (km, map) = models::decode_model(eq_node, chunk, false).unwrap();
+        let built = km.build_effect(&km.saved, &stub_fx).unwrap();
+        assert!((built.output - expected.output).abs() < 1e-4);
+        assert_eq!(built.kind, expected.kind);
+        assert!(map.iter().any(|(n, _)| n == "Transpose"));
+        assert_eq!(map.iter().any(|(n, _)| n == "OverallGain"), chunk == 0);
+    }
 }
 
 #[test]
@@ -4435,17 +4746,14 @@ fn w11_ignored_rs_honestly_reports_unread_attrs_and_accepts_wired_attrs() {
     let doc = roxmltree::Document::parse(xml).unwrap();
     let out = translate(doc.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap();
     let feats: Vec<&str> = out.diagnostics.iter().map(|d| d.feature.as_str()).collect();
-    for expected in [
-        "ignored VoiceModulator.NumSteps",
-        "ignored Drunk.TriggerMode",
-        "ignored MultiEnvelope.Smooth",
-    ] {
+    for expected in ["ignored Drunk.TriggerMode", "ignored MultiEnvelope.Smooth"] {
         assert!(
             feats.contains(&expected),
             "expected honest diagnostic {expected:?}, got {feats:?}"
         );
     }
     for forbidden in [
+        "ignored VoiceModulator.NumSteps",
         "ignored SamplePlayer.InterpolationMode",
         "ignored SamplePlayer.SampleStartMillisecond",
         "ignored Point.Sustain",
@@ -4518,5 +4826,139 @@ fn sample_player_interpolation_prefers_the_enabled_slot() {
             .any(|d| d.feature.contains("interpolator")),
         "per-slot overrides should resolve mixed keygroups without diagnostics: {:?}",
         out.diagnostics
+    );
+}
+
+#[test]
+fn voice_modulator_routes_steps_legato_and_honors_bypass() {
+    let build = |bypass: u8, legato: u8| {
+        let xml = format!(
+            r#"<Program Gain="1">
+              <Modulators><VoiceModulator Name="VM1" Bypass="{bypass}" Legato="{legato}" NumSteps="4"/></Modulators>
+              <Layers><Layer Gain="1"><Keygroups><Keygroup>
+                <Oscillators><SamplePlayer Bypass="0" SamplePath="./a.wav">
+                  <Connections><SignalConnection Ratio="7" Source="$Program/VM1" Destination="Pitch" ConnectionMode="0" Bypass="0" Inverted="0"/></Connections>
+                </SamplePlayer></Oscillators>
+              </Keygroup></Keygroups></Layer></Layers>
+            </Program>"#
+        );
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        translate(doc.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap()
+    };
+
+    let active = build(0, 1);
+    assert!(
+        active.groups[0].mods.iter().any(|m| {
+            !m.bypass
+                && m.route.source
+                    == ir::Source::VoiceStep {
+                        steps: 4,
+                        legato: true,
+                    }
+                && m.route.target == ir::ParamAddr::Pitch
+                && (m.route.span - 7.0).abs() < 1e-6
+        }),
+        "active VoiceModulator must emit a VoiceStep pitch route: {:?}",
+        active.groups[0].mods
+    );
+
+    let bypassed = build(1, 0);
+    assert!(
+        !bypassed.groups[0]
+            .mods
+            .iter()
+            .any(|m| matches!(m.route.source, ir::Source::VoiceStep { .. })),
+        "bypassed VoiceModulator must not emit an active VoiceStep route: {:?}",
+        bypassed.groups[0].mods
+    );
+    assert!(
+        !bypassed
+            .diagnostics
+            .iter()
+            .any(|d| d.impact != ir::Impact::Latent),
+        "bypassed VoiceModulator should only emit latent diagnostics: {:?}",
+        bypassed.diagnostics
+    );
+}
+
+#[test]
+fn bypassed_amp_envelope_is_excluded_from_keygroup_gain() {
+    let bypassed_only = r#"<Program Gain="1">
+      <Modulators>
+        <DAHDSR Name="Env1" Bypass="1" AttackTime="0.5" DecayTime="0.2" SustainLevel="0.2" ReleaseTime="0.8"/>
+      </Modulators>
+      <Layers><Layer Gain="1"><Keygroups><Keygroup>
+        <Connections>
+          <SignalConnection Ratio="1" Source="$Program/Env1" Destination="Gain" ConnectionMode="0" Bypass="0" Inverted="0"/>
+        </Connections>
+        <Oscillators><SamplePlayer Bypass="0" SamplePath="./a.wav"/></Oscillators>
+      </Keygroup></Keygroups></Layer></Layers>
+    </Program>"#;
+    let doc = roxmltree::Document::parse(bypassed_only).unwrap();
+    let out = translate(doc.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap();
+    assert_eq!(
+        out.groups[0].envelope,
+        ir::Envelope::GATE,
+        "bypassed DAHDSR feeding Gain must be excluded and fall back to GATE"
+    );
+
+    let bypassed_then_active = r#"<Program Gain="1">
+      <Modulators>
+        <DAHDSR Name="Env1" Bypass="1" AttackTime="0.5" DecayTime="0.2" SustainLevel="0.2" ReleaseTime="0.8"/>
+        <DAHDSR Name="Env2" Bypass="0" AttackTime="0.12" DecayTime="0.25" SustainLevel="0.6" ReleaseTime="0.34"/>
+      </Modulators>
+      <Layers><Layer Gain="1"><Keygroups><Keygroup>
+        <Connections>
+          <SignalConnection Ratio="1" Source="$Program/Env1" Destination="Gain" ConnectionMode="0" Bypass="0" Inverted="0"/>
+          <SignalConnection Ratio="1" Source="$Program/Env2" Destination="Gain" ConnectionMode="0" Bypass="0" Inverted="0"/>
+        </Connections>
+        <Oscillators><SamplePlayer Bypass="0" SamplePath="./a.wav"/></Oscillators>
+      </Keygroup></Keygroups></Layer></Layers>
+    </Program>"#;
+    let doc2 = roxmltree::Document::parse(bypassed_then_active).unwrap();
+    let out2 = translate(doc2.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap();
+    assert!((out2.groups[0].envelope.attack - 0.12).abs() < 1e-4);
+    assert!((out2.groups[0].envelope.release - 0.34).abs() < 1e-4);
+    assert!((out2.groups[0].envelope.sustain - 0.6).abs() < 1e-4);
+}
+
+#[test]
+fn bypassed_script_event_modulation_source_is_ignored() {
+    let make_xml = |bypass: &str| {
+        format!(
+            r#"<Program Gain="1">
+      <ControlSignalSources>
+        <ScriptEventModulation Name="Script Event Modulation 1" Bypass="{bypass}" EventId="2" Bipolar="0"/>
+      </ControlSignalSources>
+      <Layers><Layer Gain="1"><Keygroups><Keygroup>
+        <Connections>
+          <SignalConnection Ratio="1" Source="$Program/Script Event Modulation 1" Destination="Gain" Bypass="0" Inverted="0"/>
+          <SignalConnection Ratio="12" Source="$Program/Script Event Modulation 1" Destination="Pitch" Bypass="0" Inverted="0"/>
+        </Connections>
+        <Oscillators><SamplePlayer Bypass="0" SamplePath="./a.wav"/></Oscillators>
+      </Keygroup></Keygroups></Layer></Layers>
+    </Program>"#
+        )
+    };
+    let xml_bypassed = make_xml("1");
+    let doc_bypassed = roxmltree::Document::parse(&xml_bypassed).unwrap();
+    let out_bypassed = translate(doc_bypassed.root_element(), "Presets", &Stub, &|_| {
+        Vec::new()
+    })
+    .unwrap();
+    assert!(
+        out_bypassed.groups[0].mods.is_empty(),
+        "bypassed ScriptEventModulation source must emit no modulation routes: {:?}",
+        out_bypassed.groups[0].mods
+    );
+
+    let xml_active = make_xml("0");
+    let doc_active = roxmltree::Document::parse(&xml_active).unwrap();
+    let out_active =
+        translate(doc_active.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap();
+    assert_eq!(
+        out_active.groups[0].mods.len(),
+        2,
+        "active ScriptEventModulation source must emit Gain and Pitch routes"
     );
 }

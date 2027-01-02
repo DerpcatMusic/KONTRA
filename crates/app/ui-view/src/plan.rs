@@ -204,25 +204,12 @@ fn plan_widget_flags<'a>(
     (held, over): (bool, bool),
     mode: GeometryMode,
 ) -> Option<Widget<'a>> {
-    let on_page = raw.width > 0.
-        && raw.height > 0.
-        && raw.x < source.size.width
-        && raw.y < source.size.height
-        && raw.x + raw.width > 0.
-        && raw.y + raw.height > -above;
     let w = tree.widgets.get(index.0)?;
-    // KONTRA's control shows the value this picture showed, while
-    // the control is shown.
-    let shown_elsewhere = bare && w.shows.is_some_and(|c| tree.visible(c));
-    // What it spelled stays, as words in its place.
-    let menu = (w.spells.filter(|_| shown_elsewhere)).and_then(|m| tree.widgets.get(m.0));
-    let spelled = menu.map(caption);
-    if (shown_elsewhere && spelled.is_none())
-        || (!known_visible && !tree.visible(index))
-        || (!on_page && tree.scroller(index).is_none())
-    {
+    if (!known_visible && !tree.visible(index)) || !draws(tree, source, above, index, raw, bare) {
         return None;
     }
+    let menu = speller(tree, w, bare);
+    let spelled = menu.map(caption);
     // A wordless button's picture is its label: it keeps it
     // (Interface::needed_assets).
     let bare = bare && !w.label_in_image();
@@ -319,10 +306,49 @@ fn plan_widget_flags<'a>(
     })
 }
 
+/// KONTRA's control shows the value this picture showed, while the control is
+/// shown.
+fn shown_elsewhere(tree: &Interface, w: &model::Widget, bare: bool) -> bool {
+    bare && w.shows.is_some_and(|c| tree.visible(c))
+}
+
+/// The menu whose words stay in `w`'s place once its picture goes.
+pub(super) fn speller<'a>(
+    tree: &'a Interface,
+    w: &model::Widget,
+    bare: bool,
+) -> Option<&'a model::Widget> {
+    w.spells
+        .filter(|_| shown_elsewhere(tree, w, bare))
+        .and_then(|m| tree.widgets.get(m.0))
+}
+
+/// Whether the visible widget `index` draws at all: it reaches the page (or
+/// scrolls) and no control of KONTRA's own replaces it.
+pub(super) fn draws(
+    tree: &Interface,
+    source: &model::Page,
+    above: f64,
+    index: WidgetRef,
+    raw: model::Rect,
+    bare: bool,
+) -> bool {
+    let on_page = raw.width > 0.
+        && raw.height > 0.
+        && raw.x < source.size.width
+        && raw.y < source.size.height
+        && raw.x + raw.width > 0.
+        && raw.y + raw.height > -above;
+    tree.widgets.get(index.0).is_some_and(|w| {
+        !(shown_elsewhere(tree, w, bare) && speller(tree, w, bare).is_none())
+            && (on_page || tree.scroller(index).is_some())
+    })
+}
+
 /// Selects the active text style for `w` across Kontakt's 6 control states
 /// (`[off, on, off_pressed, on_pressed, off_hover, on_hover]`), falling back
 /// to the on/off base state, slot 0, and finally `w.style`.
-fn resolve_style(w: &model::Widget, held: bool, over: bool) -> Option<model::StyleRef> {
+pub(super) fn resolve_style(w: &model::Widget, held: bool, over: bool) -> Option<model::StyleRef> {
     let toggle = matches!(w.kind, Kind::Button { .. } | Kind::Switch);
     let on = usize::from(toggle && w.number() != 0.);
     let state = if held {

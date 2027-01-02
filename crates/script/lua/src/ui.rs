@@ -4,8 +4,52 @@
 
 use std::collections::HashMap;
 
+use kontra_ui_model::{Paint, Rgba, Seg};
 use kontra_vm::{PageGeom, Text, WidgetGeom, WidgetLook};
 use mlua::{Lua, LuaString, Table, Value};
+
+/// Shared path encoding for scripted instruments and imported native pages.
+pub(crate) fn paints(out: Table) -> Vec<Paint> {
+    let rgba = |t: &Table, k: &str| -> Option<Rgba> {
+        let c = t.get::<Table>(k).ok()?;
+        let ch = |k: &str, max: f64| (c.get::<f64>(k).unwrap_or(0.) * max).clamp(0., 255.) as u8;
+        Some(Rgba {
+            r: ch("r", 1.),
+            g: ch("g", 1.),
+            b: ch("b", 1.),
+            a: ch("a", 255.),
+        })
+    };
+    out.sequence_values::<Table>()
+        .flatten()
+        .map(|t| Paint {
+            path: t
+                .get::<Table>("path")
+                .map(|p| {
+                    p.sequence_values::<Table>()
+                        .flatten()
+                        .filter_map(seg)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            fill: rgba(&t, "fill"),
+            stroke: rgba(&t, "stroke").map(|c| (c, t.get::<f64>("width").unwrap_or(1.))),
+        })
+        .collect()
+}
+
+/// A path step the painter recorded: its op (M, L, C or Z), then its
+/// coordinates.
+fn seg(s: Table) -> Option<Seg> {
+    let v = |i: usize| s.get::<f64>(i + 2).unwrap_or(0.);
+    Some(match s.get::<String>(1).ok()?.as_str() {
+        "M" => Seg::Move([v(0), v(1)]),
+        "L" => Seg::Line([v(0), v(1)]),
+        "C" => Seg::Cubic([v(0), v(1), v(2), v(3), v(4), v(5)]),
+        "Z" => Seg::Close,
+        _ => return None,
+    })
+}
 
 /// Monotonic UI dirty counters read in O(1) without scanning widgets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -42,6 +86,8 @@ pub struct Ui {
 pub struct Widget {
     /// The constructor: `Knob`, `Menu`, `OnOffButton`, ...
     pub kind: String,
+    /// Static vector art in local points, recorded at construction.
+    pub paints: Vec<Paint>,
     pub name: String,
     /// The panel it was made in, by index.
     pub parent: Option<usize>,
@@ -258,6 +304,10 @@ pub(crate) fn read(lua: &Lua) -> Ui {
                 _ => flag(w, b, or),
             };
             Widget {
+                paints: w
+                    .raw_get::<Table>("__paints")
+                    .map(paints)
+                    .unwrap_or_default(),
                 props,
                 parent,
                 rect: [
@@ -380,6 +430,9 @@ macro_rules! lua_keys {
 
 lua_keys! {
     value: "__value",
+    route_base: "__route_base",
+    routed_at: "__routed_at",
+    writes: "__writes",
     visible: "__visible",
     enabled: "__enabled",
     text: "__text",
@@ -454,6 +507,19 @@ impl Reads {
             .as_ref()
             .and_then(number)
             .map_or(0, |r| r.max(0.) as u64)
+    }
+
+    /// Match __control_mod's ownership rule. A later explicit write sets
+    /// the new base even when the displayed value stays the same.
+    pub(crate) fn widget_saved_value(&self, n: u32) -> Option<f64> {
+        let w = self.table(n)?;
+        let num = |k: &LuaString| w.raw_get::<Value>(k).ok().as_ref().and_then(number);
+        if let Some(base) = num(&self.route_base)
+            && num(&self.routed_at) == Some(num(&self.writes).unwrap_or(0.))
+        {
+            return Some(base);
+        }
+        Some(num(&self.value).unwrap_or(0.))
     }
 
     /// Widget `n` (from 0) as it stands.
@@ -568,6 +634,123 @@ mod tests {
         fn call(&mut self, _: HostCall<'_>) -> HostValue {
             HostValue::Nothing
         }
+    }
+
+    #[test]
+    fn canvas_follows_a_live_control_without_repainting_its_paths() {
+        let compiled = compile(
+            r#"
+            local k = Knob{"Position", 0, 0, 100}
+            local dot = Kontra.canvas({0, 8, 12, 12}, function(g, w, h)
+                g.fill_style = Kontra.rgba(40, 90, 180)
+                g:draw_circle(w / 2, h / 2, 5)
+            end)
+            k.changed = function(self) dot.x = self.value end
+        "#,
+            &[],
+            &[],
+        )
+        .unwrap();
+        let w = &compiled.ui.widgets[1];
+        assert_eq!(w.rect, [0., 8., 12., 12.]);
+        assert_eq!(w.paints[0].path.len(), 6);
+        let mut m = compiled.machine();
+        m.stage_widget(0, 74., None);
+        let co = m.start(Callbacks::WIDGET, 0).unwrap();
+        assert_eq!(m.run(co, &mut Quiet), Step::Done);
+        assert_eq!(m.widget_geom(1).unwrap().x, 74.);
+    }
+
+    #[test]
+    fn canvas_rejects_invalid_geometry_and_unfinished_paths() {
+        for code in [
+            "g:move_to(1, 2)",
+            "g.fill_style = Kontra.rgba(1,2,3) g:close_path() g:draw_path()",
+            "g.fill_style = Kontra.rgba(1,2,3) g:move_to(1,2) g:draw_path()",
+            "g.fill_style = Kontra.rgba(1,2,3) g:draw_circle(2,2,1) g:draw_circle(0/0,0,0)",
+            "g.fill_style = Kontra.rgba(1,2,3) g:draw_path()",
+            "g.stroke_style = Kontra.rgba(1,2,3) g.dash_pattern = {math.huge} g:draw_line(0,0,1,1)",
+            "g.stroke_style = Kontra.rgba(1,2,3) g.dash_pattern = {0/0} g:draw_line(0,0,1,1)",
+            "g:draw_line(0, 0, 0/0, 2)",
+            "g:draw_line(0, 0, 2, 2)",
+        ] {
+            let source = format!("Kontra.canvas({{0,0,10,10}}, function(g) {code} end)");
+            assert!(compile(&source, &[], &[]).is_err(), "{source}");
+        }
+    }
+
+    #[test]
+    fn velocity_controls_change_only_their_own_register() {
+        use kontra_vm::Action;
+        struct Notes {
+            key: i32,
+            played: Vec<(i64, i64)>,
+        }
+        impl HostApi for Notes {
+            fn call(&mut self, call: HostCall<'_>) -> HostValue {
+                HostValue::Int(match call.action {
+                    Action::EventNote => self.key,
+                    Action::EventVelocity => 100,
+                    Action::EventId => 1,
+                    Action::PlayNote => {
+                        self.played.push((call.ints[0], call.ints[1]));
+                        2
+                    }
+                    _ => 0,
+                })
+            }
+        }
+        for script in [
+            include_str!("../../../../assets/scripts/velocity.luau"),
+            include_str!("../../../../assets/scripts/custom-velocity.luau"),
+        ] {
+            let mut m = compile(script, &[], &[]).unwrap().machine();
+            let mut notes = Notes {
+                key: 59,
+                played: Vec::new(),
+            };
+            for (id, value) in [(0, -15.), (3, 30.)] {
+                m.stage_widget(id, value, None);
+                let co = m.start(Callbacks::WIDGET, 0).unwrap();
+                assert_eq!(m.run(co, &mut notes), Step::Done);
+            }
+            for key in [59, 60] {
+                notes.key = key;
+                let co = m.start(Callbacks::NOTE, 0).unwrap();
+                assert_eq!(m.run(co, &mut notes), Step::Done);
+            }
+            assert_eq!(m.faults().bad_code, 0, "{}", m.faults().last_error.as_str());
+            assert_eq!(notes.played, [(59, 85), (60, 127)]);
+        }
+    }
+
+    #[test]
+    fn auto_layout_wraps_and_cannot_grow_from_control_callbacks() {
+        let compiled = compile(
+            r#"
+            function __restore() end
+            local first = Kontra.knob("First")
+            assert(not pcall(function() first.value = 0/0 end))
+            assert(first.value == 0)
+            for i = 2, 5 do Kontra.knob("Knob" .. i) end
+            first.changed = function(self)
+                Kontra.knob("Late")
+            end
+        "#,
+            &[],
+            &[],
+        )
+        .unwrap();
+        let widgets = &compiled.ui.widgets;
+        assert_eq!(widgets.len(), 15);
+        assert_eq!(widgets[12].rect[0], widgets[0].rect[0]);
+        assert!(widgets[12].rect[1] > widgets[0].rect[1] + widgets[0].rect[3]);
+        let mut m = compiled.machine();
+        m.stage_widget(0, 1., None);
+        let co = m.start(Callbacks::WIDGET, 0).unwrap();
+        assert_eq!(m.run(co, &mut Quiet), Step::Done);
+        assert!(m.faults().bad_code > 0);
+        assert_eq!(m.widget_geom(2).unwrap().x, 146.);
     }
 
     #[test]

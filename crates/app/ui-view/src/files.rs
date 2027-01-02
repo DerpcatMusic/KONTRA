@@ -182,13 +182,15 @@ pub(super) fn draw(
             };
             parts.push(icon(e.folder, files, (x0 + 4., y + 2.), &fill));
             parts.push(place_at(
-                morf_kit::ink_text(
-                    &kontra_design::kit(),
-                    e.name.clone(),
-                    morf_kit::Type::Caption,
-                    morf_kit::Face::Body,
-                    super::color(model::Rgba::rgb(0xFE_FEFE)),
-                )
+                kontra_design::with_kit(|kit| {
+                    morf_kit::ink_text(
+                        kit,
+                        e.name.clone(),
+                        morf_kit::Type::Caption,
+                        morf_kit::Face::Body,
+                        super::color(model::Rgba::rgb(0xFE_FEFE)),
+                    )
+                })
                 .text_size((super::TEXT - 1.) * s)
                 .lines(1)
                 .w((list - 24.).max(0.) * s)

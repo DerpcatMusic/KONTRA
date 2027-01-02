@@ -6,20 +6,22 @@
 use std::collections::BTreeSet;
 
 use kontra_design::ui::{
-    self, EffectKind, ParamKind, PickerState, Plane, PressTone, SwitchKind, TextSize, TextTone,
+    self, ParamKind, PickerState, Plane, PressTone, SwitchKind, TextSize, TextTone,
 };
 use kontra_design::{
     CONTROL, Icon, KnobSize, SPACE, TIGHT, ZoneBox, a11y_role, activated, note_name, part_color,
     pointer_local, sound_graph,
 };
-use kontra_protocol::edit::{
-    EditOp, EditScope, EditorEffectSlot, EditorPillar, EditorRack, EditorSnapshot,
-};
+use kontra_protocol::edit::{EditOp, EditScope, EditorEffectSlot, EditorPillar, EditorRack};
 use morf::prelude::*;
-use morf_kit::container::{group, strip, strip_nowrap};
-use morf_kit::{AxisScale, Face, ScalarValue, Taper, Tokens, Tone, Type, dot, label};
+use morf_kit::container::{strip, strip_nowrap};
+use morf_kit::{AxisScale, ScalarValue, Taper, Tokens, Tone, dot};
 
-use super::editor::fx_visual::{self, FxFace, effect_family};
+use super::editor::fx_visual::{self, FxFace};
+use super::editor::widgets::{
+    DISABLED_OPACITY, SUSTAIN_FLOOR_DB, db_to_sustain, effect_catalog, format_sustain_db, mono,
+    sustain_to_db,
+};
 use super::part::articulations;
 use super::{Action, Part, PartTab, View};
 
@@ -83,10 +85,6 @@ const GRAPH: f32 = CONTROL * 4.0;
 const DIALS: usize = 8;
 /// Maximum slots per rack before `+` disables cleanly.
 const MAX_FX_SLOTS: u8 = 8;
-/// Floor in dB for Sustain level readout / drag.
-const SUSTAIN_FLOOR_DB: f64 = -60.0;
-/// Opacity of a disabled `+` button when all 8 slots are occupied.
-const DISABLED_OPACITY: f32 = 0.42;
 
 const ENVELOPE: usize = 0;
 const RESPONSE: usize = 1;
@@ -101,107 +99,6 @@ const PASS_OPTIONS: [(&str, Pass); 7] = [
     ("High shelf", Pass::HighShelf),
 ];
 
-/// Fallback catalog when `EditorSnapshot::available_effects` is empty.
-const DEFAULT_PLAY_EFFECTS: &[EffectKind<'static>] = &[
-    EffectKind {
-        name: "LP Filter",
-        family: "Filter",
-    },
-    EffectKind {
-        name: "HP Filter",
-        family: "Filter",
-    },
-    EffectKind {
-        name: "BP Filter",
-        family: "Filter",
-    },
-    EffectKind {
-        name: "Formant",
-        family: "Filter",
-    },
-    #[cfg(feature = "compat")]
-    EffectKind {
-        name: "Solid EQ",
-        family: "EQ",
-    },
-    EffectKind {
-        name: "Console EQ",
-        family: "EQ",
-    },
-    EffectKind {
-        name: "Compressor",
-        family: "Dynamics",
-    },
-    EffectKind {
-        name: "Multiband Comp",
-        family: "Dynamics",
-    },
-    EffectKind {
-        name: "Limiter",
-        family: "Dynamics",
-    },
-    EffectKind {
-        name: "Transient",
-        family: "Dynamics",
-    },
-    EffectKind {
-        name: "Gate",
-        family: "Dynamics",
-    },
-    EffectKind {
-        name: "Tape Saturator",
-        family: "Drive",
-    },
-    EffectKind {
-        name: "Tube Amp",
-        family: "Drive",
-    },
-    EffectKind {
-        name: "Overdrive",
-        family: "Drive",
-    },
-    EffectKind {
-        name: "Clipper",
-        family: "Drive",
-    },
-    EffectKind {
-        name: "Lo-Fi",
-        family: "Drive",
-    },
-    EffectKind {
-        name: "Chorus",
-        family: "Modulation",
-    },
-    EffectKind {
-        name: "Phaser",
-        family: "Modulation",
-    },
-    EffectKind {
-        name: "Flanger",
-        family: "Modulation",
-    },
-    EffectKind {
-        name: "Tremolo",
-        family: "Modulation",
-    },
-    EffectKind {
-        name: "Delay",
-        family: "Space",
-    },
-    EffectKind {
-        name: "Convolution Reverb",
-        family: "Space",
-    },
-    EffectKind {
-        name: "Gain",
-        family: "Utility",
-    },
-    EffectKind {
-        name: "Stereo Modeler",
-        family: "Utility",
-    },
-];
-
 /// Which stage in the ordered Signal Chain the `+` picker targets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum PlayFxStage {
@@ -212,7 +109,7 @@ enum PlayFxStage {
 }
 
 impl PlayFxStage {
-    const fn label(self) -> &'static str {
+    fn label(self) -> &'static str {
         match self {
             Self::Group => "Group",
             Self::Bus => "Bus",
@@ -228,68 +125,6 @@ struct PlayUiState {
     picker_stage: PlayFxStage,
     selected_fx: Option<(EditorRack, u8)>,
     manage_articulations: bool,
-}
-
-/// Geist Mono glyph for signal arrows (`→` is only bundled in Geist Mono).
-fn mono(t: &Tokens, s: &str) -> El {
-    label(t, s)
-        .ty(Type::Caption)
-        .face(Face::Mono)
-        .tone(Tone::Dim)
-        .el()
-        .lines(1)
-        .shrink(0)
-}
-
-fn effect_catalog(snap: Option<&EditorSnapshot>) -> Vec<EffectKind<'_>> {
-    if let Some(ed) = snap
-        && !ed.available_effects.is_empty()
-    {
-        return ed
-            .available_effects
-            .iter()
-            .map(|name| EffectKind {
-                name: name.as_str(),
-                family: effect_family(name),
-            })
-            .collect();
-    }
-    DEFAULT_PLAY_EFFECTS.to_vec()
-}
-
-fn sustain_to_db(linear: f64) -> f64 {
-    if linear <= 1e-3 {
-        SUSTAIN_FLOOR_DB
-    } else {
-        (20.0 * linear.log10()).clamp(SUSTAIN_FLOOR_DB, 0.0)
-    }
-}
-
-fn db_to_sustain(db: f64) -> f64 {
-    if db <= SUSTAIN_FLOOR_DB + 0.05 {
-        0.0
-    } else {
-        10.0_f64.powf(db.clamp(SUSTAIN_FLOOR_DB, 0.0) / 20.0)
-    }
-}
-
-fn format_sustain_db(db: f64) -> String {
-    if db <= SUSTAIN_FLOOR_DB + 0.05 {
-        "-\u{221e} dB".to_owned()
-    } else {
-        format!("{db:.1} dB")
-    }
-}
-
-fn format_pan(pan: f64) -> String {
-    let pct = (pan * 100.0).round() as i32;
-    if pct.abs() <= 1 {
-        "C".to_owned()
-    } else if pct < 0 {
-        format!("L{}", -pct)
-    } else {
-        format!("R{pct}")
-    }
 }
 
 impl Param {
@@ -507,69 +342,88 @@ fn macro_performance_deck(
     n: usize,
     out: &mut Vec<Action>,
 ) -> Option<El> {
-    let macros = if !p.macros.is_empty() {
-        p.macros.clone()
+    let macro_count = if !p.macros.is_empty() {
+        p.macros.len()
     } else {
-        p.editor.as_ref().map(|e| e.macros.clone())?
+        p.editor.as_ref().map_or(0, |e| e.macros.len())
     };
-    if macros.is_empty() {
+    if macro_count == 0 {
         return None;
     }
     let (mut dials, mut bars) = (Vec::new(), Vec::new());
-    for (i, m) in macros.iter().enumerate() {
-        let mut value = f64::from(m.value);
-        let resp = {
-            let mut sv = ScalarValue::new(
-                Id::from(format!("part-{n}-stage-macro-{}", m.index)),
-                &mut value,
-                0.0..=1.0,
-            )
-            .label(m.name.clone())
-            .default(f64::from(m.default_value))
-            .format(|v| format!("{:.0}%", v * 100.0))
-            .parse(|s| leading_number(s).map(|n| n / 100.0))
-            .widest_text("100%");
-            if i < DIALS {
-                ui::dial(ui, t, KnobSize::Hero, &mut sv, None)
-            } else {
-                ui::param(ui, t, ParamKind::Bar, &mut sv, None)
-            }
+    let mut edited: Option<(usize, f32)> = None;
+    {
+        let macros = if !p.macros.is_empty() {
+            p.macros.as_slice()
+        } else {
+            p.editor
+                .as_ref()
+                .map_or(&[] as &[_], |e| e.macros.as_slice())
         };
-        if i < DIALS { &mut dials } else { &mut bars }.push(resp.el);
-        if resp.changed {
-            let next = value as f32;
-            if let Some(slot) = p.macros.iter_mut().find(|item| item.index == m.index) {
-                slot.value = next;
+        for (i, m) in macros.iter().enumerate() {
+            let mut value = f64::from(m.value);
+            let resp = {
+                let mut sv = ScalarValue::new(
+                    Id::from(format!("part-{n}-stage-macro-{}", m.index)),
+                    &mut value,
+                    0.0..=1.0,
+                )
+                .label(m.name.clone())
+                .default(f64::from(m.default_value))
+                .format(|v| format!("{:.0}%", v * 100.0))
+                .parse(|s| leading_number(s).map(|n| n / 100.0))
+                .widest_text("100%");
+                if i < DIALS {
+                    ui::dial(ui, t, KnobSize::Compact, &mut sv, None)
+                } else {
+                    ui::param(ui, t, ParamKind::Bar, &mut sv, None)
+                }
+            };
+            if i < DIALS {
+                dials.push(resp.el.pad((TIGHT, 0.0)));
+            } else {
+                bars.push(resp.el);
             }
-            if let Some(ed) = p.editor.as_mut()
-                && let Some(slot) = ed.macros.iter_mut().find(|item| item.index == m.index)
-            {
-                slot.value = next;
+            if resp.changed {
+                edited = Some((m.index, value as f32));
             }
-            out.push(Action::Edit {
-                part: n,
-                tx_id: sound_macro_tx_id(n, m.index),
-                op: EditOp::SetMacroValue {
-                    macro_index: m.index,
-                    value: next,
-                },
-            });
         }
+    }
+    if let Some((macro_index, next)) = edited {
+        if let Some(slot) = p.macros.iter_mut().find(|item| item.index == macro_index) {
+            slot.value = next;
+        }
+        if let Some(ed) = p.editor.as_mut()
+            && let Some(slot) = ed.macros.iter_mut().find(|item| item.index == macro_index)
+        {
+            slot.value = next;
+        }
+        out.push(Action::Edit {
+            part: n,
+            tx_id: sound_macro_tx_id(n, macro_index),
+            op: EditOp::SetMacroValue {
+                macro_index,
+                value: next,
+            },
+        });
     }
     let mut parts_body: Vec<El> = Vec::new();
     if !dials.is_empty() {
+        let heading = ui::text(t, "Macros", TextSize::Caption, TextTone::Secondary)
+            .pad((0.0, SPACE, 0.0, 0.0))
+            .shrink(0);
+        let dial_strip = strip(t, dials).justify(Justify::Start).flex(1.0).min_w(0);
         parts_body.push(
-            strip(t, dials)
-                .justify(Justify::Start)
-                .pad((SPACE, SPACE))
+            row([heading, dial_strip])
+                .align(Align::Center)
+                .pad((SPACE, TIGHT))
                 .shrink(0),
         );
     }
     if !bars.is_empty() {
         parts_body.push(ui::fields(t, CONTROL * 6.0, bars));
     }
-    let count = ui::num(t, format!("{}", macros.len()), "00");
-    Some(ui::section(t, "Macros", count, ui::down(t, parts_body)))
+    Some(ui::region(t, Plane::Panel, ui::down(t, parts_body)))
 }
 
 /// Clean horizontal pill strip of keyswitches/articulations (with an optional Manage toggle for
@@ -626,16 +480,20 @@ fn articulation_strip(
         if activated(ui, &id) {
             picked = Some(a);
         }
-        let mut inner = vec![ui::text(
-            t,
-            name,
-            TextSize::Caption,
-            if selected {
-                TextTone::Primary
-            } else {
-                TextTone::Secondary
-            },
-        )];
+        let mut inner = vec![
+            ui::text(
+                t,
+                name,
+                TextSize::Caption,
+                if selected {
+                    TextTone::Primary
+                } else {
+                    TextTone::Secondary
+                },
+            )
+            .flex(1.0)
+            .min_w(0),
+        ];
         if !v.keys_hidden
             && let Some(ks) = key
         {
@@ -670,19 +528,23 @@ fn articulation_strip(
         .align(Align::Stretch)
         .max_h(CONTROL * 3.0)
         .scroll_y()
-        .id(format!("part-{n}-articulations-list"));
-    let count = ui::num(t, format!("{}", p.articulations.len()), "00");
+        .id(format!("part-{n}-articulations-list"))
+        .flex(1.0)
+        .min_w(0);
+    let heading = ui::text(t, "Articulations", TextSize::Caption, TextTone::Secondary)
+        .pad((0.0, 0.0, 0.0, SPACE))
+        .shrink(0);
     let end = match manage {
-        Some(m) => strip_nowrap(t, [count, m.el]),
-        None => strip_nowrap(
-            t,
-            [
-                ui::text(t, "Filter only", TextSize::Caption, TextTone::Secondary),
-                count,
-            ],
-        ),
+        Some(m) => m.el.shrink(0),
+        None => ui::text(t, "Filter only", TextSize::Caption, TextTone::Secondary)
+            .pad((0.0, SPACE, 0.0, 0.0))
+            .shrink(0),
     };
-    Some(ui::section(t, "Articulations", end, pill_strip))
+    Some(ui::region(
+        t,
+        Plane::Panel,
+        row([heading, pill_strip, end]).align(Align::Center),
+    ))
 }
 
 /// Ordered Signal Chain: `GROUP [chips...] → BUS (<name>) [chips...] → OUTPUT [chips...] [+]`
@@ -805,22 +667,27 @@ fn signal_chain_section(
             ))
     };
 
-    let catalog = effect_catalog(p.editor.as_ref());
-    let (picker_el, picked_idx) = ui::effect_picker(ui, t, &add_id, &mut state.picker, &catalog);
-    if let (Some(idx), Some(slot)) = (picked_idx, next_free_slot)
-        && let Some(kind) = catalog.get(idx)
-    {
-        out.push(Action::Edit {
-            part: n,
-            tx_id: 0,
-            op: EditOp::InsertEffect {
-                scope: target_scope,
-                slot,
-                effect_kind: kind.name.to_owned(),
-            },
-        });
-        state.selected_fx = Some((target_rack, slot));
-    }
+    let picker_el = if state.picker.open {
+        let catalog = effect_catalog(p.editor.as_ref());
+        let (el, picked_idx) = ui::effect_picker(ui, t, &add_id, &mut state.picker, &catalog);
+        if let (Some(idx), Some(slot)) = (picked_idx, next_free_slot)
+            && let Some(kind) = catalog.get(idx)
+        {
+            out.push(Action::Edit {
+                part: n,
+                tx_id: 0,
+                op: EditOp::InsertEffect {
+                    scope: target_scope,
+                    slot,
+                    effect_kind: kind.name.to_owned(),
+                },
+            });
+            state.selected_fx = Some((target_rack, slot));
+        }
+        el
+    } else {
+        row([]).overlay()
+    };
 
     // Build one ordered stage block: clickable stage badge + its active effect chips.
     let mut stage_block = |stage: PlayFxStage,
@@ -973,9 +840,11 @@ fn signal_chain_section(
         &[],
     );
 
+    let heading = ui::text(t, "Signal Chain", TextSize::Caption, TextTone::Secondary).shrink(0);
     let flow_row = strip(
         t,
         [
+            heading,
             group_lane,
             mono(t, "→"),
             bus_lane,
@@ -985,7 +854,7 @@ fn signal_chain_section(
         ],
     )
     .justify(Justify::Start)
-    .pad(SPACE);
+    .pad((SPACE, TIGHT));
 
     let mut body_rows = vec![flow_row];
 
@@ -1087,18 +956,18 @@ fn signal_chain_section(
         body_rows.push(ui::down(t, [drawer_head, drawer_body]));
     }
 
-    let stage_hint = ui::text(
-        t,
-        format!("Adding to {}", state.picker_stage.label()),
-        TextSize::Caption,
-        TextTone::Secondary,
-    );
-    let section = ui::section(t, "Signal Chain", stage_hint, ui::down(t, body_rows));
+    let section = ui::region(t, Plane::Panel, ui::down(t, body_rows));
     (section, picker_el)
 }
 
-pub(super) fn view(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Vec<Action>) -> El {
-    let t = kontra_design::kit();
+pub(super) fn view(
+    ui: &mut Ui,
+    t: &Tokens,
+    p: &mut Part,
+    n: usize,
+    v: &mut View,
+    out: &mut Vec<Action>,
+) -> El {
     let state_id = format!("part-{n}-play-ui-state");
     let mut state = std::mem::take(ui.local::<PlayUiState>(state_id.as_str()));
 
@@ -1106,20 +975,20 @@ pub(super) fn view(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut 
     let mut overlays: Vec<El> = Vec::new();
 
     // 1. Performance Macros (only if non-empty) + Articulations pill strip (only if non-empty)
-    if let Some(macros) = macro_performance_deck(ui, &t, p, n, out) {
+    if let Some(macros) = macro_performance_deck(ui, t, p, n, out) {
         bands.push(macros);
     }
-    if let Some(arts) = articulation_strip(ui, &t, p, n, v, &mut state, out) {
+    if let Some(arts) = articulation_strip(ui, t, p, n, v, &mut state, out) {
         bands.push(arts);
     }
 
     // 2. Sound card + Ordered Signal Chain + 1-line Mapping Summary
     if !p.sounds.is_empty() {
-        let (sound_bands, fx_picker_el) = group_sound(ui, &t, p, n, v, &mut state, out);
+        let (sound_bands, fx_picker_el) = group_sound(ui, t, p, n, v, &mut state, out);
         bands.extend(sound_bands);
         overlays.push(fx_picker_el);
     } else if p.zone_count > 0 || p.key_range.is_some() || !p.keys.is_empty() {
-        bands.push(mapping_summary_bar(ui, &t, p, n, 0, v));
+        bands.push(mapping_summary_bar(ui, t, p, n, 0, v));
     }
 
     // 3. Compact Info facts (only if non-empty)
@@ -1129,14 +998,14 @@ pub(super) fn view(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut 
             .iter()
             .map(|(name, value)| {
                 ui::region(
-                    &t,
+                    t,
                     Plane::Well,
                     strip_nowrap(
-                        &t,
+                        t,
                         [
-                            ui::text(&t, name, TextSize::Caption, TextTone::Secondary).shrink(0),
+                            ui::text(t, name, TextSize::Caption, TextTone::Secondary).shrink(0),
                             spacer(),
-                            ui::text(&t, value, TextSize::Caption, TextTone::Primary)
+                            ui::text(t, value, TextSize::Caption, TextTone::Primary)
                                 .tip(value.clone()),
                         ],
                     )
@@ -1146,16 +1015,16 @@ pub(super) fn view(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut 
             })
             .collect();
         bands.push(ui::section(
-            &t,
+            t,
             "Info",
             row([]),
-            ui::fields(&t, CONTROL * 18.0, facts),
+            ui::fields(t, CONTROL * 18.0, facts),
         ));
     }
 
     *ui.local::<PlayUiState>(state_id.as_str()) = state;
 
-    let stage = ui::region(&t, Plane::Stage, group(&t, bands).pad(SPACE)).w(Len::Pct(100.));
+    let stage = ui::region(t, Plane::Stage, ui::down(t, bands)).w(Len::Pct(100.));
     if overlays.is_empty() {
         stage
     } else {
@@ -1271,7 +1140,7 @@ fn group_sound(
         out,
     );
 
-    let sound_body = strip(
+    let sound_body = ui::across(
         t,
         [
             env_col.grow(1.0).shrink(1.0).basis(CONTROL * 16.0).min_w(0),
@@ -1281,9 +1150,7 @@ fn group_sound(
                 .basis(CONTROL * 16.0)
                 .min_w(0),
         ],
-    )
-    .align(Align::Stretch)
-    .pad(SPACE);
+    );
     let sound_card = ui::section(t, "Sound", group_end, sound_body);
 
     let (signal_chain, picker_el) = signal_chain_section(ui, t, p, &sound, n, g, state, out);
@@ -1509,23 +1376,15 @@ fn envelope_column(
     .map(|(p, val)| envelope_param_cell(ui, t, &id, p, val, edits))
     .collect();
 
-    let head = ui::head(
-        t,
-        Plane::Panel,
-        ui::text(t, "Amp Envelope", TextSize::Caption, TextTone::Secondary),
-        row([]),
-    );
+    let corner_tag = ui::text(t, "Amp Env", TextSize::Caption, TextTone::Secondary)
+        .pad((SPACE, TIGHT))
+        .anchor_xy(Align::End, Align::Start)
+        .pass_through();
+    let canvas = ui::region(t, Plane::Well, stack([graph, corner_tag]));
     ui::region(
         t,
         Plane::Panel,
-        ui::down(
-            t,
-            [
-                head,
-                ui::region(t, Plane::Well, graph),
-                ui::fields(t, CONTROL * 3.0, cells),
-            ],
-        ),
+        ui::down(t, [canvas, ui::fields(t, CONTROL * 3.0, cells)]),
     )
 }
 
@@ -1593,7 +1452,11 @@ fn filter_and_amp_column(
             &gy,
             true,
         );
-        rows.push(ui::region(t, Plane::Well, graph));
+        let corner_tag = ui::text(t, &subtitle, TextSize::Caption, TextTone::Secondary)
+            .pad((SPACE, TIGHT))
+            .anchor_xy(Align::End, Align::Start)
+            .pass_through();
+        rows.push(ui::region(t, Plane::Well, stack([graph, corner_tag])));
 
         if let Some(f) = s.filters.get(focus) {
             let mut hz = f.hz;
@@ -1679,7 +1542,7 @@ fn filter_and_amp_column(
         }
     }
 
-    // Amp: Volume (`ParamKind::Level`), Pan (`ParamKind::Bar`), Tune (`ParamKind::Box`)
+    // Amp: Volume (`ParamKind::Level`), Pan (`ParamKind::Bar`), Tune (`ParamKind::Bar`)
     let group_mix = p
         .editor
         .as_ref()
@@ -1709,25 +1572,14 @@ fn filter_and_amp_column(
         ui,
         t,
         ParamKind::Bar,
-        &mut ScalarValue::new(format!("part-{n}-play-pan"), &mut pan, -1.0..=1.0)
-            .label("Pan")
-            .default(0.0)
-            .bipolar(true)
-            .format(format_pan)
-            .no_parse()
-            .widest_text("L100"),
+        &mut ui::pan_value(format!("part-{n}-play-pan"), &mut pan),
         None,
     );
     let tune_r = ui::param(
         ui,
         t,
-        ParamKind::Box,
-        &mut ScalarValue::new(format!("part-{n}-play-tune"), &mut tune, -24.0..=24.0)
-            .label("Tune")
-            .default(0.0)
-            .unit(" st")
-            .format(|v| format!("{v:+.1} st"))
-            .widest_text("-24.0 st"),
+        ParamKind::Bar,
+        &mut ui::tune_value(format!("part-{n}-play-tune"), &mut tune),
         None,
     );
 
@@ -1768,18 +1620,17 @@ fn filter_and_amp_column(
 
     let amp_cells = vec![vol_r.el, pan_r.el, tune_r.el];
 
-    let head = ui::head(
-        t,
-        Plane::Panel,
-        ui::text(t, "Filter & Amp", TextSize::Caption, TextTone::Secondary),
-        ui::text(t, subtitle, TextSize::Caption, TextTone::Secondary),
-    );
-    let mut stack_rows = vec![head];
-    stack_rows.extend(rows);
+    let has_filter = !s.filters.is_empty();
+    let mut stack_rows = rows;
     if !field_cells.is_empty() {
         stack_rows.push(ui::fields(t, CONTROL * 5.0, field_cells));
     }
-    stack_rows.push(ui::fields(t, CONTROL * 5.0, amp_cells));
+    let amp_min_col = if has_filter {
+        CONTROL * 5.0
+    } else {
+        CONTROL * 12.0
+    };
+    stack_rows.push(ui::fields(t, amp_min_col, amp_cells));
     ui::region(t, Plane::Panel, ui::down(t, stack_rows))
 }
 
@@ -1998,13 +1849,14 @@ mod tests {
         };
 
         let mut ui = crate::ui();
+        let t = kontra_design::Look::GRAPHITE.kit();
         let mut v = View::default();
         let size = Size::new(1024.0, 760.0);
         let mut out = Vec::new();
         for _ in 0..3 {
             out.clear();
             ui.begin_frame(Input::default(), size, 1.0 / 60.0);
-            let el = view(&mut ui, &mut part, 0, &mut v, &mut out);
+            let el = view(&mut ui, &t, &mut part, 0, &mut v, &mut out);
             ui.end_frame(el);
         }
 
@@ -2037,7 +1889,7 @@ mod tests {
                 size,
                 1.0 / 60.0,
             );
-            let el = view(&mut ui, &mut part, 0, &mut v, &mut ks_acts);
+            let el = view(&mut ui, &t, &mut part, 0, &mut v, &mut ks_acts);
             ui.end_frame(el);
         }
         assert!(
@@ -2067,7 +1919,7 @@ mod tests {
                 size,
                 1.0 / 60.0,
             );
-            let el = view(&mut ui, &mut part, 0, &mut v, &mut fx_acts);
+            let el = view(&mut ui, &t, &mut part, 0, &mut v, &mut fx_acts);
             ui.end_frame(el);
         }
         // Frame to settle popup + focus search entry, then type and press Enter
@@ -2086,7 +1938,7 @@ mod tests {
             },
         ] {
             ui.begin_frame(input, size, 1.0 / 60.0);
-            let el = view(&mut ui, &mut part, 0, &mut v, &mut fx_acts);
+            let el = view(&mut ui, &t, &mut part, 0, &mut v, &mut fx_acts);
             ui.end_frame(el);
         }
         assert!(

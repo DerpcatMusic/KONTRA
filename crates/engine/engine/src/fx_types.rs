@@ -478,6 +478,7 @@ impl Engine {
                     {
                         *dst = eff;
                     }
+                    self.refresh_fx_meters_flag();
                     self.group_written(gi);
                     self.refresh_all(None);
                     Ok((prev, dsp))

@@ -70,7 +70,7 @@ const fn model(
 }
 
 use Map::Read;
-use kontra_kontakt_effects::module::{KNOBS, MixMode, Module};
+use kontra_kontakt_effects::module::{KNOBS, MixMode, Module, bool_f, f32_le, flag_at, i32_le};
 
 /// Builds Stereo Modeller (`0x1f`) as `EffectKind::Stereo` when pseudo is off,
 /// or as a zero-feedback Haas delay (`10 * width^3` ms on the right channel)
@@ -223,12 +223,32 @@ static COMPRESSOR_EFFECT_MODEL: FnEffectModel = FnEffectModel {
         let &[mode, link, t, r, a, rel] = params else {
             return None;
         };
+        let (live_t, live_r, live_a, live_rel) = match &current.kind {
+            ir::EffectKind::Compressor(c) => {
+                const PRO_RBJ_STEP_SCALE: f32 = 2.025 / std::f32::consts::TAU;
+                let live_t = c.threshold_db / crate::laws::KONTAKT_DB;
+                let live_r = (1.0 / c.ratio.max(1.0)).clamp(0.0, 1.0);
+                let (live_a, live_rel) = match c.detector {
+                    ir::Detector::Trigger => {
+                        (c.attack_ms * 1.6f32.ln(), c.release_ms * 3.0f32.ln())
+                    }
+                    ir::Detector::Enhanced => (c.attack_ms, c.release_ms),
+                    ir::Detector::Input => (
+                        c.attack_ms / PRO_RBJ_STEP_SCALE,
+                        c.release_ms * std::f32::consts::LN_2,
+                    ),
+                    _ => (a, rel),
+                };
+                (live_t, live_r, live_a, live_rel)
+            }
+            _ => (t, r, a, rel),
+        };
         let kind = ir::EffectKind::Compressor(crate::laws::compressor(
             mode.round() as i32,
-            t,
-            r,
-            a,
-            rel,
+            live_t,
+            live_r,
+            live_a,
+            live_rel,
             link >= 0.5,
         ));
         Some(ir::Effect { kind, ..*current })
@@ -279,19 +299,18 @@ const ID_EQ1: ir::ModelId = ir::ModelId(ir::ModelId::KONTAKT_BASE + 66);
 const ID_EQ2: ir::ModelId = ir::ModelId(ir::ModelId::KONTAKT_BASE + 67);
 const ID_FORMANT1: ir::ModelId = ir::ModelId(ir::ModelId::KONTAKT_BASE + 68);
 const ID_FORMANT2: ir::ModelId = ir::ModelId(ir::ModelId::KONTAKT_BASE + 69);
+const ID_EQ3: ir::ModelId = ir::ModelId(ir::ModelId::KONTAKT_BASE + 70);
 
-const EQ1_KNOBS: [ir::SlotKnob; 3] = [
-    ir::SlotKnob::BandHz(0),
-    ir::SlotKnob::BandWidth(0),
-    ir::SlotKnob::BandGain(0),
-];
-const EQ2_KNOBS: [ir::SlotKnob; 6] = [
+const EQ3_KNOBS: [ir::SlotKnob; 9] = [
     ir::SlotKnob::BandHz(0),
     ir::SlotKnob::BandWidth(0),
     ir::SlotKnob::BandGain(0),
     ir::SlotKnob::BandHz(1),
     ir::SlotKnob::BandWidth(1),
     ir::SlotKnob::BandGain(1),
+    ir::SlotKnob::BandHz(2),
+    ir::SlotKnob::BandWidth(2),
+    ir::SlotKnob::BandGain(2),
 ];
 const FORMANT_KNOBS: [ir::SlotKnob; 2] = [ir::SlotKnob::Cutoff, ir::SlotKnob::Resonance];
 
@@ -352,6 +371,16 @@ static EQ2_EFFECT_MODEL: FnEffectModel = FnEffectModel {
     },
 };
 
+static EQ3_EFFECT_MODEL: FnEffectModel = FnEffectModel {
+    build_fn: |p| build_eq_bands(p, 3),
+    effect_fn: |p, current| {
+        Some(ir::Effect {
+            kind: build_eq_bands(p, 3)?,
+            ..*current
+        })
+    },
+};
+
 static FORMANT_EFFECT_MODEL: FnEffectModel = FnEffectModel {
     build_fn: build_formant,
     effect_fn: |params, current| {
@@ -381,11 +410,11 @@ static FORMANT_EFFECT_MODEL: FnEffectModel = FnEffectModel {
     },
 };
 
-/// 1-Band or 2-Band EQ (`22` / `23`) live [`ir::KnobModel`]: saved physical
-/// `[hz, octaves, db]` bands converted to normalized `0..=1` knob positions.
+/// 1-Band, 2-Band, or 3-Band EQ (`22` / `23` / `24`) live [`ir::KnobModel`]:
+/// saved physical `[hz, octaves, db]` bands converted to normalized `0..=1` knob positions.
 pub(crate) fn eq_init_model(saved: &[[f32; 3]]) -> ir::KnobModel {
-    let n = saved.len().min(2);
-    let mut norm = Vec::with_capacity(n * 3);
+    let n = saved.len().min(3);
+    let mut norm = Vec::with_capacity(n.max(1) * 3);
     for &[hz, octaves, db] in saved.iter().take(n) {
         norm.push(crate::script_knobs::EQ_SAVED[0].invert(hz).clamp(0.0, 1.0));
         norm.push(
@@ -395,23 +424,19 @@ pub(crate) fn eq_init_model(saved: &[[f32; 3]]) -> ir::KnobModel {
         );
         norm.push(crate::script_knobs::EQ_SAVED[2].invert(db).clamp(0.0, 1.0));
     }
-    if n <= 1 {
-        if norm.is_empty() {
-            norm.extend([0.5, 0.5, 0.5]);
-        }
-        ir::register_model(ID_EQ1, &EQ1_EFFECT_MODEL);
-        ir::KnobModel {
-            id: ID_EQ1,
-            knobs: EQ1_KNOBS.into(),
-            saved: norm.into(),
-        }
-    } else {
-        ir::register_model(ID_EQ2, &EQ2_EFFECT_MODEL);
-        ir::KnobModel {
-            id: ID_EQ2,
-            knobs: EQ2_KNOBS.into(),
-            saved: norm.into(),
-        }
+    if norm.is_empty() {
+        norm.extend([0.5, 0.5, 0.5]);
+    }
+    let (id, model_ref, knob_len): (ir::ModelId, &'static dyn ir::EffectModel, usize) = match n {
+        0 | 1 => (ID_EQ1, &EQ1_EFFECT_MODEL, 3),
+        2 => (ID_EQ2, &EQ2_EFFECT_MODEL, 6),
+        _ => (ID_EQ3, &EQ3_EFFECT_MODEL, 9),
+    };
+    ir::register_model(id, model_ref);
+    ir::KnobModel {
+        id,
+        knobs: EQ3_KNOBS.split_at(knob_len).0.into(),
+        saved: norm.into(),
     }
 }
 
@@ -693,12 +718,14 @@ fn rack(
         .map(|(slot, chunk)| {
             let chunk = chunk.as_ref()?;
             let (mut knobs, mut model, mut held) = (Vec::new(), None, Vec::new());
-            let effect = slot_effect(
+            let mut diagnosed = false;
+            let effect = slot_effect_inner(
                 chunk,
                 impulses,
                 &format!("{at} slot {slot}"),
                 notes,
                 (&mut knobs, &mut model, &mut held),
+                &mut diagnosed,
             );
             if let (Some((rack_at, laws)), Ok(slot)) = (laws.as_mut(), u8::try_from(slot)) {
                 (laws.held).extend(held.into_iter().map(|(k, v)| (*rack_at, slot, k, v)));
@@ -751,31 +778,14 @@ fn rack(
             if module == 0x18 && kind == 0 {
                 return None;
             }
-            if matches!(
-                effect.kind,
-                ir::EffectKind::Other | ir::EffectKind::OtherWet
-            ) {
-                // A parallel one whose wet output is 0 plays its dry level
-                // alone in Kontakt too (Areia's empty convolutions).
-                let silent = effect.kind == ir::EffectKind::OtherWet && effect.output <= 0.0;
-                let (impact, state) = if effect.bypass {
-                    (ir::Impact::Cosmetic, "bypassed effect")
-                } else if silent {
-                    (ir::Impact::Cosmetic, "silent effect")
-                } else {
-                    (ir::Impact::Audible, "effect")
-                };
-                let kind = if module == 0x18 {
-                    format!(" type {kind}")
-                } else {
-                    String::new()
-                };
-                notes.add(
-                    impact,
-                    &format!("{state} {}{kind}", name(module)),
-                    format!("{at} slot {slot}"),
-                );
-            }
+            report_unmapped(
+                &effect,
+                module,
+                kind,
+                diagnosed,
+                &format!("{at} slot {slot}"),
+                notes,
+            );
             Some(effect)
         })
         .collect();
@@ -905,6 +915,11 @@ struct Slot<'a, 'i> {
     /// the Reverb's room.
     kind_id: Option<i32>,
     bypass: bool,
+    /// True for parallel wet/dry slots whose wet output gain is zero (silent wet path).
+    silent: bool,
+    /// Set by module mappers that already emitted a precise diagnostic for a failed slot
+    /// so `rack()` does not emit a redundant generic `Other`/`OtherWet` fallback diagnostic.
+    diagnosed: bool,
     at: &'a str,
     notes: &'a mut Notes,
     impulses: &'a mut Impulses<'i>,
@@ -950,9 +965,58 @@ impl Slot<'_, '_> {
     }
 }
 
+fn report_unmapped(
+    effect: &ir::Effect,
+    module: u16,
+    kind: i32,
+    diagnosed: bool,
+    at: &str,
+    notes: &mut Notes,
+) {
+    if !diagnosed
+        && matches!(
+            effect.kind,
+            ir::EffectKind::Other | ir::EffectKind::OtherWet
+        )
+    {
+        // A parallel one whose wet output is 0 plays its dry level
+        // alone in Kontakt too (Areia's empty convolutions).
+        let silent = effect.kind == ir::EffectKind::OtherWet && effect.output <= 0.0;
+        let (impact, state) = if effect.bypass {
+            (ir::Impact::Cosmetic, "bypassed effect")
+        } else if silent {
+            (ir::Impact::Cosmetic, "silent effect")
+        } else {
+            (ir::Impact::Audible, "effect")
+        };
+        let kind = if module == 0x18 {
+            format!(" type {kind}")
+        } else {
+            String::new()
+        };
+        notes.add(impact, &format!("{state} {}{kind}", name(module)), at);
+    }
+}
+
+#[cfg(test)]
 /// A slot's effect and module id. The saved records: reader layouts in
 /// ni-file's effect_parameters.rs; each module's row in [`MODULES`].
 fn slot_effect(
+    chunk: &Chunk,
+    impulses: &mut Impulses,
+    at: &str,
+    notes: &mut Notes,
+    out: (
+        &mut Vec<crate::script_knobs::SlotKnob>,
+        &mut Option<ir::KnobModel>,
+        &mut Vec<(u32, i32)>,
+    ),
+) -> Option<(ir::Effect, u16, u16, i32)> {
+    let mut diagnosed = false;
+    slot_effect_inner(chunk, impulses, at, notes, out, &mut diagnosed)
+}
+
+fn slot_effect_inner(
     chunk: &Chunk,
     impulses: &mut Impulses,
     at: &str,
@@ -962,6 +1026,7 @@ fn slot_effect(
         &mut Option<ir::KnobModel>,
         &mut Vec<(u32, i32)>,
     ),
+    diagnosed: &mut bool,
 ) -> Option<(ir::Effect, u16, u16, i32)> {
     let fx = BParFX::try_from(chunk).ok()?;
     let params = fx.params().ok()?;
@@ -969,16 +1034,16 @@ fn slot_effect(
     let object = StructuredObject::try_from(effect).ok()?;
     let public = object.public_data;
     *held = crate::held::saved(effect.id, object.version, &public);
-    let kind_id = public
-        .get(..4)
-        .and_then(|b| b.try_into().ok())
-        .map(i32::from_le_bytes);
+    let kind_id = i32_le(&public, 0);
+    let parallel = is_parallel(effect.id, object.version);
     let mut slot = Slot {
         id: effect.id,
         version: object.version,
         public: &public,
         kind_id,
         bypass: params.bypass,
+        silent: parallel && params.output_gain <= 0.0,
+        diagnosed: false,
         at,
         notes,
         impulses,
@@ -997,7 +1062,7 @@ fn slot_effect(
             kind
         }),
     };
-    let parallel = is_parallel(effect.id, object.version);
+    *diagnosed = slot.diagnosed;
     // Legacy 1/2/3-band EQ (Filter 0x18 kinds 22..=24) has no Output control:
     // ANALOG STRINGS stores 0 on one that plays in Kontakt (v2 sampler-kontakt
     // effects/mod.rs, corpus of 12,918 EQ slots). Solid G-EQ (0x44) and other
@@ -1049,7 +1114,7 @@ fn slot_effect(
 }
 
 /// Translates one standalone `BParFX` chunk (e.g. a multi output strip insert).
-pub(crate) fn translate_chunk(chunk: &Chunk, at: &str) -> Option<ir::Effect> {
+pub(crate) fn translate_chunk(chunk: &Chunk, at: &str, notes: &mut Notes) -> Option<ir::Effect> {
     let mut resolver = crate::samples::Resolver::new(std::path::Path::new("."), None).ok()?;
     let mut impulses = Impulses::new(
         std::collections::HashMap::new(),
@@ -1058,18 +1123,26 @@ pub(crate) fn translate_chunk(chunk: &Chunk, at: &str) -> Option<ir::Effect> {
         None,
         None,
     );
-    let mut notes = Notes::default();
+    let mut diagnosed = false;
     let mut knobs = Vec::new();
     let mut model = None;
     let mut held = Vec::new();
-    slot_effect(
+    let Some((effect, module, _, kind)) = slot_effect_inner(
         chunk,
         &mut impulses,
         at,
-        &mut notes,
+        notes,
         (&mut knobs, &mut model, &mut held),
-    )
-    .map(|(effect, ..)| effect)
+        &mut diagnosed,
+    ) else {
+        notes.add(ir::Impact::Audible, "effect slot unreadable", at);
+        return None;
+    };
+    if module == 0x18 && kind == 0 {
+        return None;
+    }
+    report_unmapped(&effect, module, kind, diagnosed, at, notes);
+    Some(effect)
 }
 
 fn gainer_model(s: &mut Slot) -> Option<ir::KnobModel> {
@@ -1079,7 +1152,7 @@ fn gainer_model(s: &mut Slot) -> Option<ir::KnobModel> {
 
 fn inverter_model(s: &mut Slot) -> Option<ir::KnobModel> {
     let (phase, swap) = s.byte(0).zip(s.byte(1))?;
-    Some(INVERTER_MODULE.knob_model(&[f32::from(u8::from(phase)), f32::from(u8::from(swap))]))
+    Some(INVERTER_MODULE.knob_model(&[bool_f(phase), bool_f(swap)]))
 }
 
 fn convolution_model(s: &mut Slot) -> Option<ir::KnobModel> {
@@ -1093,16 +1166,12 @@ fn filter_model(s: &mut Slot) -> Option<ir::KnobModel> {
     let kind = s.kind_id?;
     s.built = eq(s.public, kind, s.at, s.knobs).or_else(|| filter(s.public, kind, s.at, s.knobs));
     s.built.as_ref()?;
-    if matches!(kind, 22 | 23) {
+    if matches!(kind, 22..=24) {
         let count = usize::try_from(kind - 21).ok()?;
         let tail = s.public.get(s.public.len().checked_sub(count * 12)?..)?;
         let mut bands = Vec::with_capacity(count);
         for raw in tail.as_chunks::<12>().0 {
-            let f = |n: usize| {
-                let bytes = raw.get(n..n + 4)?.try_into().ok()?;
-                Some(f32::from_le_bytes(bytes)).filter(|v| v.is_finite())
-            };
-            bands.push([f(0)?, f(4)?, f(8)?]);
+            bands.push([f32_le(raw, 0)?, f32_le(raw, 4)?, f32_le(raw, 8)?]);
         }
         return Some(eq_init_model(&bands));
     }
@@ -1125,10 +1194,7 @@ fn filter_model(s: &mut Slot) -> Option<ir::KnobModel> {
             break;
         }
     }
-    let f = |n: usize| {
-        let bytes = rest.get(n..n + 4)?.try_into().ok()?;
-        Some(f32::from_le_bytes(bytes)).filter(|v| v.is_finite())
-    };
+    let f = |n: usize| f32_le(rest, n);
     let (lp, hp, res, gain) = if kind == 120 {
         (f(0).unwrap_or(1.0), f(4).unwrap_or(0.0), 0.0, 0.0)
     } else if kind == 130 {
@@ -1194,7 +1260,7 @@ pub(crate) fn stereo_init_model(width: f32, pan: f32, pseudo: bool) -> ir::KnobM
     ir::KnobModel {
         id: ID_STEREO,
         knobs: STEREO_MODULE.knobs.into(),
-        saved: vec![f32::from(u8::from(pseudo)), width, pan].into(),
+        saved: vec![bool_f(pseudo), width, pan].into(),
     }
 }
 
@@ -1214,7 +1280,7 @@ pub(crate) fn transparent_limiter_init_model(
 
 /// Inverter (`0x1a`) as an [`ir::KnobModel`]: `phase_invert`, `lr_swap`.
 pub(crate) fn inverter_init_model(phase: bool, swap: bool) -> ir::KnobModel {
-    INVERTER_MODULE.knob_model(&[f32::from(u8::from(phase)), f32::from(u8::from(swap))])
+    INVERTER_MODULE.knob_model(&[bool_f(phase), bool_f(swap)])
 }
 
 /// Gainer (`0x13`) as an [`ir::KnobModel`]: linear gain.
@@ -1253,7 +1319,7 @@ pub(crate) fn transient_init_model(
     ir::KnobModel {
         id: ID_TRANSIENT,
         knobs: TRANSIENT_MODULE.knobs.into(),
-        saved: vec![f32::from(u8::from(clip)), attack, sustain, gain].into(),
+        saved: vec![bool_f(clip), attack, sustain, gain].into(),
     }
 }
 
@@ -1261,7 +1327,7 @@ pub(crate) fn transient_init_model(
 /// runs a right-channel Haas decorrelation delay of `10 * width^3` ms).
 fn stereo_model(s: &mut Slot) -> Option<ir::KnobModel> {
     let (spread, pan) = s.f32_at(0).zip(s.f32_at(4))?;
-    let pseudo = f32::from(u8::from(s.byte(8).unwrap_or(false)));
+    let pseudo = bool_f(s.byte(8).unwrap_or(false));
     let width = (spread.clamp(-1.0, 1.0) + 1.0) * 0.5;
     ir::register_model(ID_STEREO, &STEREO_EFFECT_MODEL);
     Some(ir::KnobModel {
@@ -1291,7 +1357,7 @@ fn compressor_model(s: &mut Slot) -> Option<ir::KnobModel> {
     Some(ir::KnobModel {
         id: ID_COMPRESSOR,
         knobs: COMPRESSOR_MODULE.knobs.into(),
-        saved: vec![mode as f32, f32::from(u8::from(link)), t, r, a, rel].into(),
+        saved: vec![mode as f32, bool_f(link), t, r, a, rel].into(),
     })
 }
 
@@ -1403,14 +1469,25 @@ fn transient_model(s: &mut Slot) -> Option<ir::KnobModel> {
     Some(ir::KnobModel {
         id: ID_TRANSIENT,
         knobs: TRANSIENT_MODULE.knobs.into(),
-        saved: vec![f32::from(u8::from(clip)), a, sus, g].into(),
+        saved: vec![bool_f(clip), a, sus, g].into(),
     })
 }
 
 fn convolution(s: &mut Slot) -> Option<ir::EffectKind> {
-    s.impulses
-        .convolution(s.version, s.public, s.at, s.notes)
-        .map(|impulse| ir::EffectKind::Convolution { impulse })
+    let state = if s.bypass {
+        crate::impulse::ConvolutionState::Bypassed
+    } else if s.silent {
+        crate::impulse::ConvolutionState::Silent
+    } else {
+        crate::impulse::ConvolutionState::Active
+    };
+    let impulse = s
+        .impulses
+        .convolution(s.version, s.public, s.at, state, s.notes);
+    if impulse.is_none() {
+        s.diagnosed = true;
+    }
+    impulse.map(|impulse| ir::EffectKind::Convolution { impulse })
 }
 
 /// The room type (i32), then nine floats.
@@ -1475,11 +1552,7 @@ fn eq(
     let mut bands = [ir::Bell::FLAT; 4];
     let mut saved = Vec::new();
     for (index, (band, raw)) in bands.iter_mut().zip(tail.as_chunks::<12>().0).enumerate() {
-        let f = |n: usize| {
-            let bytes = raw.get(n..n + 4)?.try_into().ok()?;
-            Some(f32::from_le_bytes(bytes)).filter(|v| v.is_finite())
-        };
-        let values = [f(0)?, f(4)?, f(8)?];
+        let values = [f32_le(raw, 0)?, f32_le(raw, 4)?, f32_le(raw, 8)?];
         let [hz, octaves, db] = values;
         let result = crate::laws::eq_band(hz, octaves, db);
         kontra_law::record(|| kontra_law::Application {
@@ -1505,11 +1578,8 @@ fn solid_eq(
     at: &str,
     _notes: &mut Notes,
 ) -> Option<ir::KnobModel> {
-    let f = |n: usize| {
-        let bytes = public.get(n..n + 4)?.try_into().ok()?;
-        Some(f32::from_le_bytes(bytes)).filter(|v| v.is_finite())
-    };
-    let flag = |n: usize| public.get(n).map(|&b| b != 0);
+    let f = |n: usize| f32_le(public, n);
+    let flag = |n: usize| flag_at(public, n);
     let bell = |on: bool, shelf| if on { ir::Shape::Peak } else { shelf };
     let saved = [0, 4, 9, 13, 17, 21, 25, 29, 33, 37].map(f);
     let [lg, lh, mg, mh, mq, hg, hh, hq, fg, fh] = saved;
@@ -1560,10 +1630,7 @@ fn filter(
             break;
         }
     }
-    let f = |n: usize| {
-        let bytes = rest.get(n..n + 4)?.try_into().ok()?;
-        Some(f32::from_le_bytes(bytes)).filter(|v| v.is_finite())
-    };
+    let f = |n: usize| f32_le(rest, n);
     // Formant I and II: talk, sharp, size (v2 sampler-kontakt
     // effects/filter.rs, its response checked against Kontakt within 0.1 dB).
     if let 90 | 91 = kind {
@@ -1607,10 +1674,7 @@ fn filter(
         if rest.len() >= 24 {
             let fm = f(16).unwrap_or(0.0).clamp(0.0, 1.0);
             let fb = f(20).unwrap_or(0.0).clamp(0.0, 1.0);
-            let fb_type = rest
-                .get(24..28)
-                .and_then(|b| b.try_into().ok())
-                .map(i32::from_le_bytes)
+            let fb_type = i32_le(rest, 24)
                 .map_or(if fb > 0.0 { 1.0 } else { 0.0 }, |t| (t.clamp(0, 2)) as f32);
             monark_extras = Some((fm, fb_type, fb));
             (f(12)?, f(4)?, f(8)?)
@@ -1659,12 +1723,12 @@ fn filter(
 /// Send Levels: a counted list of send levels, then one of outputs (v2
 /// sampler-kontakt effects/mod.rs reader 0x17).
 fn sends(public: &[u8]) -> Option<ir::EffectKind> {
-    let count = usize::try_from(u32::from_le_bytes(public.get(..4)?.try_into().ok()?)).ok()?;
+    let count = usize::try_from(i32_le(public, 0)?).ok()?;
     let mut levels = [0.0; 8];
     for (n, level) in levels.iter_mut().enumerate().take(count) {
         let at = 4 + n * 4;
-        let value = f32::from_le_bytes(public.get(at..at + 4)?.try_into().ok()?);
-        *level = if value.is_finite() { value } else { 0.0 };
+        let _ = public.get(at..at + 4)?;
+        *level = f32_le(public, at).unwrap_or(0.0);
     }
     Some(ir::EffectKind::Sends(levels))
 }
@@ -2459,6 +2523,173 @@ mod tests {
         10.0 * ms.max(1e-18).log10()
     }
 
+    // Kontakt 8.13.1, 80 ms bursts, 0 dB instrument fader. Measure 20..70 ms
+    // into each echo to avoid onset and release transients.
+    fn replika_burst(
+        r: crate::replika::Replika,
+        hz: f64,
+        amp: f32,
+        channel: Option<usize>,
+    ) -> Vec<[f32; 2]> {
+        let d = crate::replika::delay(crate::replika::Replika {
+            ms: 100.0,
+            high_cut: 1.0,
+            offset: 0.0,
+            flutter: 0.0,
+            modulation: 0.0,
+            ..r
+        })
+        .unwrap();
+        let mut burst = sine_48k(hz, amp, 3840);
+        if let Some(c) = channel {
+            for frame in &mut burst {
+                frame[1 - c] = 0.0;
+            }
+        }
+        burst.resize(7 * 4800, [0.0; 2]);
+        render_slot(ir::EffectKind::Delay(d), 1.0, 0.0, &burst)
+    }
+
+    fn echo_rms(wet: &[[f32; 2]], ms: usize, ch: usize) -> f32 {
+        let start = (ms + 20) * 48;
+        let sum = wet[start..start + 2400]
+            .iter()
+            .map(|f| f[ch].powi(2))
+            .sum::<f32>();
+        (sum / 2400.0).sqrt()
+    }
+
+    // Albatros-88 (#1651) and PopcornPanda (#1659) reported growing repeats.
+    // Modern and Tape first-echo RMS ratios at four measured input levels.
+    #[test]
+    fn replika_modern_and_tape_saturate_the_input_once() {
+        use crate::replika::{INIT, Replika};
+        for (mode, saturation, first_gains) in [
+            (0, 0.50, [1.3880, 1.2915, 1.0389, 0.8860]),
+            (0, 0.85, [2.3968, 1.6501, 0.8841, 0.6326]),
+            (0, 1.00, [3.1212, 1.6882, 0.7564, 0.4940]),
+            (2, 0.00, [0.9404, 0.9580, 0.9507, 0.9318]),
+            (2, 0.10, [1.1289, 1.1523, 1.1313, 1.0950]),
+            (2, 0.25, [1.4117, 1.4336, 1.3707, 1.2569]),
+            (2, 0.35, [1.6012, 1.6141, 1.4781, 1.2815]),
+            (2, 0.50, [1.8888, 1.8484, 1.4953, 1.1170]),
+            (2, 0.65, [2.1839, 1.9972, 1.2692, 0.7639]),
+            (2, 0.85, [2.5944, 1.9596, 0.8000, 0.4776]),
+            (2, 0.95, [2.7845, 1.8124, 0.6433, 0.3867]),
+            (2, 1.00, [2.8722, 1.7042, 0.5820, 0.3510]),
+        ] {
+            let r = Replika {
+                mode,
+                saturation,
+                ..INIT
+            };
+            for (amp, gain) in [0.02073, 0.20727, 0.53736, 0.84443]
+                .into_iter()
+                .zip(first_gains)
+            {
+                let wet = replika_burst(r, 1000.0, amp, None);
+                let mut previous = amp * std::f32::consts::FRAC_1_SQRT_2;
+                for n in 1..=6 {
+                    let rms = echo_rms(&wet, 100 * n, 0);
+                    // Tape's filters colour the repeats (0.49..0.53 measured).
+                    let (ratio, tolerance) = match (mode, n) {
+                        (0, 1) => (gain, 0.35),
+                        (0, _) => (0.552, 0.01),
+                        (_, 1) => (gain, 1.0),
+                        _ => (0.52, 0.6),
+                    };
+                    let error = 20.0 * (rms / (previous * ratio)).log10();
+                    assert!(
+                        error.abs() < tolerance,
+                        "mode={mode} sat={saturation} amp={amp} echo={n} error={error:.3} dB"
+                    );
+                    previous = rms;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn replika_one_sided_modern_drive_precedes_ping_pong_and_shuffle() {
+        use crate::replika::{INIT, Replika};
+        let base = Replika {
+            saturation: 0.85,
+            ..INIT
+        };
+        for ch in 0..2 {
+            let render = |r| replika_burst(r, 1000.0, 0.20727, Some(ch));
+            let stereo_off = render(Replika {
+                stereo: false,
+                ..base
+            });
+            assert!((echo_rms(&stereo_off, 100, ch) - 0.24184).abs() < 0.01);
+            assert_eq!(echo_rms(&stereo_off, 100, 1 - ch), 0.0);
+            let ping = render(Replika {
+                pingpong: true,
+                flip: ch == 1,
+                ..base
+            });
+            for (ms, c, rms) in [
+                (100, ch, 0.12084),
+                (200, 1 - ch, 0.12084),
+                (300, ch, 0.06671),
+            ] {
+                assert!((echo_rms(&ping, ms, c) / rms - 1.0).abs() < 0.04);
+            }
+            let groove = render(Replika {
+                shuffle: 0.8,
+                ..base
+            });
+            assert!((echo_rms(&groove, 128, ch) - 0.24184).abs() < 0.01);
+            assert!((echo_rms(&groove, 200, ch) - 0.13350).abs() < 0.006);
+        }
+    }
+
+    #[test]
+    fn replika_fixed_voicings_ignore_saturation_and_decay_at_high_feedback() {
+        use crate::replika::{INIT, Replika};
+        // First-echo RMS at 0 and 85% saturation differed by <0.25 dB [ref].
+        for mode in [1, 3, 4] {
+            let r = Replika {
+                mode,
+                saturation: 0.85,
+                ..INIT
+            };
+            let off = Replika {
+                saturation: 0.0,
+                ..r
+            };
+            let render = |r| replika_burst(r, 1000.0, 0.20727, None);
+            let wet = render(r);
+            assert!(wet == render(off), "saturation changed mode={mode}");
+            let early = rms_db_from(&wet[..3 * 4800], 4800);
+            let late = rms_db_from(&wet, 5 * 4800);
+            assert!(late < early, "mode={mode} early={early} dB late={late} dB");
+        }
+        // 200 Hz burst, 80% feedback. Compare echo 3 to echo 1 on the
+        // originating channel for both parallel and ping-pong feedback.
+        for (mode, pingpong, ratio) in [
+            (1, false, 0.865),
+            (1, true, 0.914),
+            (3, false, 0.922),
+            (3, true, 0.963),
+        ] {
+            let r = Replika {
+                mode,
+                pingpong,
+                feedback: 0.8,
+                saturation: 0.85,
+                ..INIT
+            };
+            let wet = replika_burst(r, 200.0, 0.02073, None);
+            let gain = echo_rms(&wet, 300, 0) / echo_rms(&wet, 100, 0);
+            assert!(
+                gain < 1.0 && (gain - ratio).abs() < 0.04,
+                "mode={mode} pingpong={pingpong} gain={gain}"
+            );
+        }
+    }
+
     /// Replika (0x5a) mode verification:
     /// Modern `1.2 * FEEDBACK` echo gains (-18.42, -5.35, -0.35 dB at 0.1, 0.45, 0.8),
     /// LOWCUT `10 * 100^x` Hz, and Tape/Vintage body rolloff.
@@ -2496,7 +2727,8 @@ mod tests {
                 "Replika fb={fb}: got {ratio_db:.2} dB, want {want_db:.2} dB"
             );
         }
-        // Tape (TAPEAGE 1) rolls off 8 kHz ~17.5 dB vs Vintage (QUALITY 1) ~3.2 dB.
+        // Tape (TAPEAGE 1) 8 kHz gain: 0.1055 at zero saturation and 0.1270
+        // at factory 10%. Vintage (QUALITY 1) rolls off ~3.2 dB.
         let s8k = sine_48k(8000.0, 0.1, 12_000);
         let in_db = rms_db_from(&s8k, 6000);
         let tape = crate::replika::Replika {
@@ -2515,28 +2747,26 @@ mod tests {
             quality: 1.0,
             ..tape
         };
-        let tape_db = rms_db_from(
-            &render_slot(
-                ir::EffectKind::Delay(crate::replika::delay(tape).unwrap()),
-                1.0,
-                0.0,
-                &s8k,
+        for (r, expected) in [
+            (tape, -19.54),
+            (
+                crate::replika::Replika {
+                    saturation: 0.1,
+                    ..tape
+                },
+                -17.92,
             ),
-            6000,
-        ) - in_db;
-        let vint_db = rms_db_from(
-            &render_slot(
-                ir::EffectKind::Delay(crate::replika::delay(vintage).unwrap()),
-                1.0,
-                0.0,
-                &s8k,
-            ),
-            6000,
-        ) - in_db;
-        assert!(
-            (tape_db - (-17.5)).abs() < 0.8 && (vint_db - (-3.2)).abs() < 0.8,
-            "Replika 8kHz bodies: tape={tape_db:.2} dB, vintage={vint_db:.2} dB"
-        );
+            (vintage, -3.2),
+        ] {
+            let kind = ir::EffectKind::Delay(crate::replika::delay(r).unwrap());
+            let db = rms_db_from(&render_slot(kind, 1.0, 0.0, &s8k), 6000) - in_db;
+            assert!(
+                (db - expected).abs() < 0.8,
+                "Replika 8kHz mode={} sat={} gain={db:.2} dB",
+                r.mode,
+                r.saturation
+            );
+        }
     }
 
     /// Distortion (0x1e) verification:
@@ -3375,5 +3605,282 @@ mod tests {
         assert_eq!(diags.len(), 1, "expected exactly 1 diagnostic: {diags:?}");
         assert_eq!(diags[0].impact, ir::Impact::Audible);
         assert!(diags[0].detail.contains("slot 1"), "{diags:?}");
+    }
+
+    fn convolution_public(file_index: i32) -> Vec<u8> {
+        let mut pub_bytes = Vec::new();
+        pub_bytes.extend(1.0f32.to_le_bytes()); // S.Rate
+        pub_bytes.extend(1024i32.to_le_bytes()); // block size
+        for v in [0.0f32, 1.0, 20.0, 20_000.0, 1.0, 20.0, 20_000.0, -1.0] {
+            pub_bytes.extend(v.to_le_bytes());
+        }
+        pub_bytes.extend([0u8, 1, 1, 0, 0]); // flags
+        pub_bytes.extend(0u32.to_le_bytes()); // x curve len
+        pub_bytes.extend(0u32.to_le_bytes()); // db curve len
+        pub_bytes.extend(file_index.to_le_bytes());
+        pub_bytes
+    }
+
+    #[test]
+    fn multi_output_reports_the_slot_and_distinguishes_bypass() {
+        for bypass in [true, false] {
+            let mut notes = Notes::default();
+            let slot = fx_slot(51, bypass, 1., 0.8, 0x65, 0xffff, vec![0; 16]);
+            let at = "multi output Room slot 3";
+            let fx = translate_chunk(&slot, at, &mut notes).unwrap();
+            assert_eq!(fx.bypass, bypass);
+            let diagnostics = notes.finish();
+            assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+            let reason = diagnostics.first().unwrap();
+            assert!(reason.detail.contains(at));
+            assert_eq!(
+                reason.impact,
+                if bypass {
+                    ir::Impact::Cosmetic
+                } else {
+                    ir::Impact::Audible
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn convolution_failures_report_precise_reasons_without_generic_duplicate() {
+        let dir =
+            std::env::temp_dir().join(format!("kontra-effects-conv-diag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let nki = dir.join("ConvTest.nki");
+        std::fs::write(&nki, b"").unwrap();
+
+        let files = std::collections::HashMap::from([(
+            0u32,
+            "C:\\Users\\Alice\\IRs\\Hall_Large.wav".to_owned(),
+        )]);
+        let mut resolver = crate::samples::Resolver::new(&nki, None).unwrap();
+        let mut impulses = crate::impulse::Impulses::new(files, &mut resolver, &nki, None, None);
+
+        // Build an 8-slot rack exercising:
+        // slot 0: active missing IR -> Audible `missing impulse response`, NO generic duplicate
+        // slot 1: bypassed missing IR -> Cosmetic `missing impulse response`, NO generic duplicate
+        // slot 2: silent (wet=0) missing IR -> Cosmetic `missing impulse response`, NO generic duplicate
+        // slot 3: active unassigned IR (-1) -> Audible `convolution without impulse response`
+        // slot 4: silent unassigned IR (-1) -> Cosmetic `convolution without impulse response`
+        // slot 5: out-of-range table index -> Audible `missing impulse response table entry`
+        // slot 6: unsupported version -> Audible `convolution parameters unsupported`
+        // slot 7: truncated payload -> Audible `convolution parameters unreadable`
+        let array = BParamArrayBParFX8 {
+            version: 0x51,
+            items: vec![
+                Some(fx_slot(
+                    19,
+                    false,
+                    0.8,
+                    0.4,
+                    0x16,
+                    0x70,
+                    convolution_public(0),
+                )),
+                Some(fx_slot(
+                    19,
+                    true,
+                    0.8,
+                    0.4,
+                    0x16,
+                    0x70,
+                    convolution_public(0),
+                )),
+                Some(fx_slot(
+                    19,
+                    false,
+                    0.0,
+                    0.7,
+                    0x16,
+                    0x70,
+                    convolution_public(0),
+                )),
+                Some(fx_slot(
+                    19,
+                    false,
+                    0.6,
+                    0.5,
+                    0x16,
+                    0x70,
+                    convolution_public(-1),
+                )),
+                Some(fx_slot(
+                    19,
+                    false,
+                    0.0,
+                    1.0,
+                    0x16,
+                    0x70,
+                    convolution_public(-1),
+                )),
+                Some(fx_slot(
+                    19,
+                    false,
+                    0.5,
+                    0.5,
+                    0x16,
+                    0x70,
+                    convolution_public(9),
+                )),
+                Some(fx_slot(19, false, 0.5, 0.5, 0x16, 0x99, vec![0; 16])),
+                Some(fx_slot(19, false, 0.5, 0.5, 0x16, 0x70, vec![0; 8])),
+            ],
+        };
+        let mut notes = Notes::default();
+        let mut slots = Slots::default();
+        let built = rack(
+            &array,
+            "inserts",
+            &mut impulses,
+            &mut notes,
+            Some((ir::RackAt::Inserts, &mut slots)),
+        );
+        // Compatibility behavior preserved: failed convolution slots stay OtherWet with dry/wet gains.
+        assert_eq!(built.len(), 8);
+        let s0 = built[0].as_ref().expect("slot 0 effect");
+        assert_eq!(s0.kind, ir::EffectKind::OtherWet);
+        assert!(!s0.bypass && (s0.output - 0.8).abs() < 1e-6 && (s0.dry - 0.4).abs() < 1e-6);
+        let s1 = built[1].as_ref().expect("slot 1 effect");
+        assert!(s1.bypass && s1.kind == ir::EffectKind::OtherWet);
+        let s2 = built[2].as_ref().expect("slot 2 effect");
+        assert!(!s2.bypass && s2.output == 0.0 && (s2.dry - 0.7).abs() < 1e-6);
+
+        let diags = notes.finish();
+        assert!(
+            !diags
+                .iter()
+                .any(|d| d.feature.contains("effect Convolution")),
+            "generic duplicate Convolution diagnostic must not be emitted: {diags:?}"
+        );
+
+        let has = |impact: ir::Impact, feature: &str, needle: &str| {
+            diags
+                .iter()
+                .any(|d| d.impact == impact && d.feature == feature && d.detail.contains(needle))
+        };
+        // Missing IR: active is Audible, bypassed & silent are Cosmetic; leaf filename only (no local path).
+        assert!(
+            has(
+                ir::Impact::Audible,
+                "missing impulse response",
+                "inserts slot 0: Hall_Large.wav"
+            ),
+            "{diags:?}"
+        );
+        assert!(
+            !diags.iter().any(|d| d.detail.contains("Users")),
+            "raw local path must not leak into impulse diagnostics: {diags:?}"
+        );
+        assert!(
+            has(
+                ir::Impact::Cosmetic,
+                "missing impulse response",
+                "inserts slot 1 (bypassed): Hall_Large.wav"
+            ),
+            "{diags:?}"
+        );
+        assert!(
+            has(
+                ir::Impact::Cosmetic,
+                "missing impulse response",
+                "inserts slot 2 (silent): Hall_Large.wav"
+            ),
+            "{diags:?}"
+        );
+        // Early exits: precise reasons and slots with bypass/silent severity.
+        assert!(
+            has(
+                ir::Impact::Audible,
+                "convolution without impulse response",
+                "inserts slot 3: no impulse response assigned (file index -1)"
+            ),
+            "{diags:?}"
+        );
+        assert!(
+            has(
+                ir::Impact::Cosmetic,
+                "convolution without impulse response",
+                "inserts slot 4 (silent): no impulse response assigned (file index -1)"
+            ),
+            "{diags:?}"
+        );
+        assert!(
+            has(
+                ir::Impact::Audible,
+                "missing impulse response table entry",
+                "inserts slot 5: other-file index 9 not found"
+            ),
+            "{diags:?}"
+        );
+        assert!(
+            has(
+                ir::Impact::Audible,
+                "convolution parameters unsupported",
+                "inserts slot 6: unsupported version 0x99"
+            ),
+            "{diags:?}"
+        );
+        assert!(
+            has(
+                ir::Impact::Audible,
+                "convolution parameters unreadable",
+                "inserts slot 7: v0x70:"
+            ),
+            "{diags:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compressor_effect_model_preserves_live_threshold_ratio_attack_and_release() {
+        let km = compressor_init_model(-18.0, 0.25, 10.0, 100.0);
+        // Simulate live KSP updates to threshold, ratio, attack, release while in mode 0 (Trigger).
+        let live_comp = crate::laws::compressor(0, -30.0, 0.125, 25.0, 250.0, true);
+        let current = ir::Effect {
+            kind: ir::EffectKind::Compressor(live_comp),
+            bypass: false,
+            output: 1.0,
+            dry: 0.0,
+        };
+        // Now switch mode from 0 -> 1 (Enhanced) and link true -> false via the KnobModel.
+        let mut params = km.saved.to_vec();
+        params[0] = 1.0;
+        params[1] = 0.0;
+        let updated = ir::eval_model_effect(km.id, &params, &current).unwrap();
+        let ir::EffectKind::Compressor(c) = updated.kind else {
+            panic!("expected Compressor");
+        };
+        let expected = crate::laws::compressor(1, -30.0, 0.125, 25.0, 250.0, false);
+        assert_eq!(c.detector, ir::Detector::Enhanced);
+        assert!(!c.link);
+        assert!((c.threshold_db - expected.threshold_db).abs() < 1e-4);
+        assert!((c.ratio - expected.ratio).abs() < 1e-3);
+        assert!((c.attack_ms - expected.attack_ms).abs() < 1e-3);
+        assert!((c.release_ms - expected.release_ms).abs() < 1e-3);
+    }
+
+    #[test]
+    fn eq3_filter_model_uses_id_eq3_and_rebuilds_all_three_bands() {
+        let saved = [[120.0, 1.0, 3.0], [1000.0, 1.5, -4.5], [8000.0, 0.8, 2.5]];
+        let km = eq_init_model(&saved);
+        assert_eq!(km.id, ID_EQ3);
+        assert_eq!(km.knobs.len(), 9);
+        assert_eq!(km.saved.len(), 9);
+        let built = ir::eval_model(km.id, &km.saved).unwrap();
+        let ir::EffectKind::Eq(bands) = built else {
+            panic!("expected Eq");
+        };
+        for (idx, &[hz, octaves, db]) in saved.iter().enumerate() {
+            let expected = crate::laws::eq_band(hz, octaves, db).unwrap();
+            assert!((bands[idx].hz - expected.hz).abs() < 1.0);
+            assert!((bands[idx].q - expected.q).abs() < 1e-3);
+            assert!((bands[idx].gain_db - expected.gain_db).abs() < 1e-2);
+        }
+        assert_eq!(bands[3], ir::Bell::FLAT);
     }
 }

@@ -51,6 +51,14 @@ pub(crate) fn keybed(keys: &[Key]) -> Vec<(u8, Rgba)> {
         .collect()
 }
 
+/// Zero-allocation equality check against a previously built [`keybed`] slice.
+pub(crate) fn keybed_eq(keys: &[Key], current: &[(u8, Rgba)]) -> bool {
+    (0u8..)
+        .zip(keys)
+        .filter_map(|(note, key)| Some((note, color(note, key.color)?)))
+        .eq(current.iter().copied())
+}
+
 /// With `support` on (`set_key_pressed_support`), the keys the scripts
 /// press, which the keyboard shows instead of the keys played.
 pub(crate) fn pressed(keys: &[Key], support: bool) -> Option<Vec<u8>> {
@@ -63,6 +71,19 @@ pub(crate) fn pressed(keys: &[Key], support: bool) -> Option<Vec<u8>> {
     })
 }
 
+/// Zero-allocation equality check against a previously built [`pressed`] state.
+pub(crate) fn pressed_eq(keys: &[Key], support: bool, current: Option<&[u8]>) -> bool {
+    match (support, current) {
+        (false, None) => true,
+        (true, Some(cur)) => (0u8..)
+            .zip(keys)
+            .filter(|(_, k)| k.pressed)
+            .map(|(n, _)| n)
+            .eq(cur.iter().copied()),
+        _ => false,
+    }
+}
+
 /// The keys the script named (`set_key_name`), by note.
 pub(crate) fn names(keys: &[Key]) -> Vec<(u8, String)> {
     (0u8..)
@@ -70,6 +91,15 @@ pub(crate) fn names(keys: &[Key]) -> Vec<(u8, String)> {
         .filter(|(_, key)| !key.name.as_str().is_empty())
         .map(|(note, key)| (note, key.name.as_str().to_owned()))
         .collect()
+}
+
+/// Zero-allocation equality check against a previously built [`names`] slice.
+pub(crate) fn names_eq(keys: &[Key], current: &[(u8, String)]) -> bool {
+    (0u8..)
+        .zip(keys)
+        .filter(|(_, key)| !key.name.as_str().is_empty())
+        .map(|(note, key)| (note, key.name.as_str()))
+        .eq(current.iter().map(|(n, s)| (*n, s.as_str())))
 }
 
 fn color(note: u8, value: i32) -> Option<Rgba> {

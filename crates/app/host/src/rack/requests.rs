@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use kontra_engine::{
     Dormant, Engine, Loop, Prepared, PreparedRacks, Purge, Region, Zone, ZoneEdit, ZoneIndex,
-    drain_retired, evict_group_from_plan, ir,
+    drain_retired, evict_group_from_plan, group_has_evicted_zones, ir,
 };
 #[allow(unused_imports)]
 use kontra_format::io::{ReadAt, SliceReader, TransformedReader};
@@ -142,47 +142,95 @@ impl PartLuaRuntime {
         midi_flags: Arc<AtomicU8>,
     ) {
         self.reset();
-        let single = channels.len() == 1;
-        for (ch, _) in &channels {
-            ch.connect();
-            if single {
-                ch.attach_midi_flags_sink(Arc::clone(&midi_flags));
-            }
-        }
-        self.midi_flags = Some(midi_flags);
-        self.channels = channels;
         self.slot_sample = slot_samples;
-        self.refresh_midi_flags();
+        self.restore_channels(channels, midi_flags);
     }
 
-    pub(super) fn replace_slot_channel(
+    pub(super) fn channels(&self) -> &[(Arc<RuntimeChannel>, String)] {
+        &self.channels
+    }
+
+    pub(super) fn restore_channels(
         &mut self,
-        slot: usize,
-        channel: Arc<RuntimeChannel>,
+        channels: Vec<(Arc<RuntimeChannel>, String)>,
         midi_flags: Arc<AtomicU8>,
     ) {
-        channel.connect();
-        self.midi_flags = Some(Arc::clone(&midi_flags));
-        if let Some((old, _dir)) = self.channels.get_mut(slot) {
-            old.disconnect();
-            *old = channel;
-        } else {
-            self.channels.push((channel, String::new()));
+        for (ch, _) in &self.channels {
+            ch.disconnect();
         }
-        if self.channels.len() == 1
-            && let Some((ch, _)) = self.channels.first()
-        {
+        self.pending_replies.clear();
+        self.channels = channels;
+        for (ch, _) in &self.channels {
+            ch.connect();
+        }
+        self.route_midi_flags(midi_flags);
+    }
+
+    fn route_midi_flags(&mut self, midi_flags: Arc<AtomicU8>) {
+        self.midi_flags = Some(Arc::clone(&midi_flags));
+        if let [(ch, _)] = self.channels.as_slice() {
             ch.attach_midi_flags_sink(midi_flags);
+        } else {
+            for (ch, _) in &self.channels {
+                ch.detach_midi_flags_sink();
+            }
         }
         self.refresh_midi_flags();
     }
 
-    pub(super) fn remove_slot_channel(&mut self, slot: usize) {
-        if slot < self.channels.len() {
-            let (old, _) = self.channels.remove(slot);
-            old.disconnect();
+    // The loader stores only successful Luau channels, in executable order.
+    // Empty slots and bytecode programs have no entry in this dense list.
+    fn channel_index(plan: &Plan, slot: usize) -> usize {
+        plan.scripts
+            .iter()
+            .take(slot)
+            .filter(|s| s.is_foreign())
+            .count()
+    }
+
+    pub(super) fn slot_channel(
+        &self,
+        plan: &Plan,
+        slot: usize,
+    ) -> Option<&(Arc<RuntimeChannel>, String)> {
+        if !plan.scripts.get(slot)?.is_foreign() {
+            return None;
         }
-        self.refresh_midi_flags();
+        self.channels.get(Self::channel_index(plan, slot))
+    }
+
+    pub(super) fn update_slot_channel(
+        &mut self,
+        previous: &Plan,
+        slot: usize,
+        next: Option<(Arc<RuntimeChannel>, String)>,
+        midi_flags: Arc<AtomicU8>,
+    ) {
+        let idx = Self::channel_index(previous, slot);
+        let remove = self.slot_channel(previous, slot).is_some();
+        let insert = next.is_some();
+        if !remove && !insert {
+            return;
+        }
+        // Undelivered replies belong to their original machine, even when a
+        // neighboring language change shifts their channel index.
+        self.pending_replies.retain_mut(|(at, _)| {
+            if remove && *at == idx {
+                return false;
+            }
+            if *at >= idx {
+                *at = *at + usize::from(insert) - usize::from(remove);
+            }
+            true
+        });
+        if remove {
+            self.channels.remove(idx).0.disconnect();
+        }
+        if let Some((channel, dir)) = next {
+            channel.connect();
+            self.channels.insert(idx, (channel, dir));
+        }
+        self.route_midi_flags(midi_flags);
     }
 
     fn script_dir(&self, rt_idx: usize) -> &str {
@@ -837,25 +885,9 @@ impl Rack {
                 // Also evict the purged group from `base_plans[part]` so the snapshot
                 // recall base never keeps evicted `Arc<Sample>` head buffers pinned in RAM.
                 if let Some(Some((_, base_plan))) = self.base_plans.get_mut(part) {
-                    let base_mut = Arc::make_mut(base_plan);
-                    evict_group_from_plan(base_mut, purge.group);
-                    if let Some(rt) = self.lua_runtime.get(part)
-                        && let Some(dormant) = rt.woken_dormant.get(&purge.group)
-                        && !base_mut.dormant.iter().any(|d| d.group == purge.group)
-                    {
-                        let mut next = (*base_mut.dormant).clone();
-                        next.push(dormant.clone());
-                        base_mut.dormant = Arc::new(next);
-                    }
+                    evict_group_from_plan(Arc::make_mut(base_plan), purge.group);
                 }
                 if let Some(rt) = self.lua_runtime.get_mut(part) {
-                    if let Some(dormant) = rt.woken_dormant.get(&purge.group)
-                        && !plan.dormant.iter().any(|d| d.group == purge.group)
-                    {
-                        let mut next = (*plan.dormant).clone();
-                        next.push(dormant.clone());
-                        plan.dormant = Arc::new(next);
-                    }
                     let mut evicted_keys: HashSet<(PathBuf, u64)> = HashSet::new();
                     for ((g, _), key) in &rt.slot_sample {
                         if *g == purge.group {
@@ -989,13 +1021,13 @@ impl Rack {
     /// head-reading job instead of one-by-one roundtrips.
     fn unpurges(&mut self) {
         for (part, generation, requests) in drain_by_part(&self.channels.unpurges, |u| u) {
-            let Some((base_plan, part_name)) = self.parts.get(part).and_then(|slot| {
+            let Some(base_plan) = self.parts.get(part).and_then(|slot| {
                 let p = slot.as_ref()?;
                 let plan = p
                     .plan
                     .as_ref()
                     .filter(|_| p.script.generation == generation)?;
-                Some((Arc::clone(plan), p.name.clone()))
+                Some(Arc::clone(plan))
             }) else {
                 continue;
             };
@@ -1007,72 +1039,137 @@ impl Rack {
                 .iter()
                 .filter(|d| wanted_groups.binary_search(&d.group).is_ok())
                 .flat_map(|d| d.samples.iter())
+                .chain(
+                    self.reload_dormant
+                        .get(part)
+                        .into_iter()
+                        .flat_map(|m| m.values())
+                        .filter(|d| wanted_groups.binary_search(&d.group).is_ok())
+                        .flat_map(|d| d.samples.iter()),
+                )
                 .collect();
             let files = Files::new(samples.iter().map(|s| s.file.as_path()));
 
             let (mut grown_plan, mut woken_groups) = (None::<Plan>, Vec::new());
-            let (mut pending_woken, mut ready_now) = (Vec::new(), Vec::new());
+            let (mut pending_woken, mut ready_now, mut failed_now) =
+                (Vec::new(), Vec::new(), Vec::new());
             let mut new_diags = Vec::new();
             let mut reloaded_lua = false;
             for u in requests {
-                let dormant_src = grown_plan
+                let plan_dormant = grown_plan
                     .as_ref()
                     .unwrap_or(base_plan.as_ref())
                     .dormant
                     .iter()
                     .find(|d| d.group == u.group)
                     .cloned();
-                if let Some(d_src) = dormant_src {
+                let mut try_wake = plan_dormant;
+                if try_wake.is_none() && !woken_groups.contains(&u.group) {
+                    let mut candidate = grown_plan.take().unwrap_or_else(|| (*base_plan).clone());
+                    if self.reload_evicted_lua_group(part, u.group, &mut candidate)
+                        && !group_has_evicted_zones(&candidate, u.group)
+                    {
+                        grown_plan = Some(candidate);
+                        reloaded_lua = true;
+                        ready_now.push(u);
+                        continue;
+                    }
+                    let still_evicted = group_has_evicted_zones(&candidate, u.group);
+                    if reloaded_lua || !woken_groups.is_empty() {
+                        grown_plan = Some(candidate);
+                    }
+                    if still_evicted {
+                        try_wake = self
+                            .reload_dormant
+                            .get(part)
+                            .and_then(|m| m.get(&u.group))
+                            .or_else(|| {
+                                self.lua_runtime
+                                    .get(part)
+                                    .and_then(|rt| rt.woken_dormant.get(&u.group))
+                            })
+                            .cloned();
+                        if try_wake.is_none() {
+                            new_diags.push(ir::Diagnostic {
+                                impact: ir::Impact::Broken,
+                                feature: "group reload".into(),
+                                detail: format!(
+                                    "group {} has no retained source for reloading",
+                                    u.group
+                                ),
+                            });
+                            failed_now.push(u);
+                            continue;
+                        }
+                    } else {
+                        ready_now.push(u);
+                        continue;
+                    }
+                }
+                if let Some(d_src) = try_wake {
+                    if let Some(reload) = self.reload_dormant.get_mut(part) {
+                        reload.entry(u.group).or_insert_with(|| d_src.clone());
+                    }
                     if let Some(rt) = self.lua_runtime.get_mut(part) {
-                        rt.woken_dormant.entry(u.group).or_insert(d_src);
+                        rt.woken_dormant
+                            .entry(u.group)
+                            .or_insert_with(|| d_src.clone());
                     }
                     let mut current_clean =
-                        grown_plan.take().unwrap_or_else(|| (*base_plan).clone());
+                        grown_plan.clone().unwrap_or_else(|| (*base_plan).clone());
+                    if !current_clean.dormant.iter().any(|d| d.group == u.group) {
+                        let mut next = (*current_clean.dormant).clone();
+                        next.push(d_src.clone());
+                        current_clean.dormant = Arc::new(next);
+                    }
                     // Strip any in-place evicted sentinel zones for this group before waking.
                     current_clean.zones.retain(|z| z.group != u.group);
-                    if let Some((grown, diagnostics, _)) =
+                    let expected = d_src.source.zones.len();
+                    let wake =
                         kontra_prepare::wake(&current_clean, u.group, &mut self.store, &|s| {
                             files.open(s)
-                        })
+                        });
+                    let grown = wake.map(|(grown, diagnostics, _)| {
+                        new_diags.extend(diagnostics.into_iter().map(|mut d| {
+                            d.detail = format!("reload group {} — {}", u.group, d.detail);
+                            d
+                        }));
+                        grown
+                    });
+                    let ready = grown.as_ref().map_or(0, |plan| {
+                        plan.zones.iter().filter(|z| z.group == u.group).count()
+                    });
+                    if ready < expected || grown.is_none() {
+                        new_diags.push(ir::Diagnostic {
+                            impact: ir::Impact::Broken,
+                            feature: "group reload".into(),
+                            detail: format!(
+                                "group {} prepared {ready}/{expected} requested zones",
+                                u.group
+                            ),
+                        });
+                    }
+                    if let Some(grown) = grown
+                        && !group_has_evicted_zones(&grown, u.group)
+                        && (expected == 0 || ready > 0)
                     {
-                        self.notices.extend(
-                            diagnostics
-                                .iter()
-                                .filter(|d| d.impact != ir::Impact::Latent)
-                                .map(|d| {
-                                    format!(
-                                        "part {} ({}): {}: {}",
-                                        part + 1,
-                                        part_name,
-                                        d.feature,
-                                        d.detail
-                                    )
-                                }),
-                        );
-                        new_diags.extend(diagnostics);
                         grown_plan = Some(grown);
                         woken_groups.push(u.group);
                         pending_woken.push(u);
                     } else {
-                        grown_plan = Some(current_clean);
-                        ready_now.push(u);
+                        failed_now.push(u);
                     }
                 } else if woken_groups.contains(&u.group) {
                     pending_woken.push(u);
-                } else {
-                    let mut candidate = grown_plan.take().unwrap_or_else(|| (*base_plan).clone());
-                    if self.reload_evicted_lua_group(part, u.group, &mut candidate) {
-                        grown_plan = Some(candidate);
-                        reloaded_lua = true;
-                    } else if reloaded_lua || !woken_groups.is_empty() {
-                        grown_plan = Some(candidate);
-                    }
-                    ready_now.push(u);
                 }
             }
 
             if let Some(Some(p)) = self.parts.get_mut(part) {
-                p.diagnostics.extend(new_diags);
+                for d in new_diags {
+                    if !p.diagnostics.contains(&d) {
+                        p.diagnostics.push(d);
+                    }
+                }
                 // A group that loads changes what the part saves: read it again
                 // once the load lands (the script that asked has already run).
                 p.script.capture_needed = true;
@@ -1081,23 +1178,36 @@ impl Rack {
                     p.plan = Some(Arc::clone(&grown));
                     self.send_plan_swap(part, generation, grown, Box::default(), None);
                     if !pending_woken.is_empty() {
-                        let (done, heads) = (self.woken.0.clone(), self.store.take_heads());
-                        let lanes = std::thread::available_parallelism().map_or(4, |n| n.get() * 3);
-                        let fallback = pending_woken.clone();
-                        let spawn = std::thread::Builder::new()
-                            .name("kontra-unpurge".into())
-                            .spawn(move || {
-                                if let Some(heads) = heads {
+                        if let Some(heads) = self.store.take_heads() {
+                            let done = self.woken.0.clone();
+                            let lanes =
+                                std::thread::available_parallelism().map_or(4, |n| n.get() * 3);
+                            let fallback = pending_woken.clone();
+                            let spawn = std::thread::Builder::new()
+                                .name("kontra-unpurge".into())
+                                .spawn(move || {
                                     heads.load(lanes);
-                                }
-                                let _ = done.send(Woken {
-                                    part,
-                                    generation,
-                                    unpurges: pending_woken,
+                                    let _ = done.send(Woken {
+                                        part,
+                                        generation,
+                                        unpurges: pending_woken,
+                                    });
                                 });
-                            });
-                        if spawn.is_err() {
-                            ready_now.extend(fallback);
+                            if let Err(e) = spawn {
+                                if let Some(Some(p)) = self.parts.get_mut(part) {
+                                    p.diagnostics.push(ir::Diagnostic {
+                                        impact: ir::Impact::Broken,
+                                        feature: "group reload".into(),
+                                        detail: format!(
+                                            "cannot start sample preload worker for {} groups: {e}",
+                                            fallback.len()
+                                        ),
+                                    });
+                                }
+                                failed_now.extend(fallback);
+                            }
+                        } else {
+                            ready_now.extend(pending_woken);
                         }
                     }
                 }
@@ -1108,6 +1218,14 @@ impl Rack {
                     generation,
                     unpurge,
                     took: true,
+                });
+            }
+            for unpurge in failed_now {
+                self.send(Command::Unpurged {
+                    part,
+                    generation,
+                    unpurge,
+                    took: false,
                 });
             }
         }

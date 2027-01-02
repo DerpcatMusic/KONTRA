@@ -73,6 +73,15 @@ pub struct Build {
     pub changelog: &'static str,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateInfo {
+    pub status: String,
+    pub checking: bool,
+    pub available: bool,
+    /// Only signed plug-in builds support unattended installation.
+    pub automatic: Option<bool>,
+}
+
 /// Everything the editor shows; `view` is editor-owned state.
 #[derive(Debug, Default)]
 pub struct App {
@@ -89,6 +98,15 @@ pub struct App {
     /// Per-channel stereo peak meters (`Ch 1`..`Ch 16`, `0.0..=1.0`).
     pub channel_levels: [[f64; 2]; kontra_protocol::MIXER_CHANNELS],
     pub report: Vec<String>,
+    /// Local save feedback, never included in support evidence.
+    pub report_notice: Option<String>,
+    /// Session entries before the per-part diagnostics in the report.
+    pub rack_notice_count: usize,
+    /// How often a session entry came again after its first time.
+    pub report_repeats: std::sync::Arc<std::collections::BTreeMap<String, u32>>,
+    /// Session entries that scrolled out of `report`.
+    pub report_omitted: u64,
+    pub playback: PlaybackHealth,
     pub report_latent: Vec<String>,
     pub midi_thru: bool,
     /// True when the plugin build/format exposes a real MIDI output port to the host.
@@ -96,10 +114,13 @@ pub struct App {
     pub next_channel: bool,
     pub own_output: bool,
     pub build: Build,
+    pub updates: Option<UpdateInfo>,
     pub folders: Vec<LibraryFolder>,
     pub scan: Option<ScanProgress>,
     pub scan_summary: Option<ScanSummary>,
     pub scan_issues: Vec<String>,
+    /// Scan issues past the ones `scan_issues` lists.
+    pub scan_issues_omitted: usize,
     pub snapshot_folder: (String, Option<bool>),
     pub width: f64,
     pub view: View,
@@ -229,30 +250,27 @@ impl Format {
             Self::Ample => "Ample",
         }
     }
+}
 
-    /// Short compact pill tag for unified library rows/cards.
-    #[must_use]
-    pub const fn tag(self) -> &'static str {
-        match self {
-            Self::Kontra => "KTR",
-            Self::Sfz => "SFZ",
-            Self::Sf2 => "SF2",
-            Self::DecentSampler => "DS",
-            Self::Hydrogen => "H2",
-            Self::Samples => "WAV",
-            Self::Kontakt => "NK",
-            Self::Uvi => "UVI",
-            Self::Toontrack => "SD",
-            Self::Ample => "AMP",
-        }
-    }
+/// Counters already transferred by the rack. No per-block logging.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PlaybackHealth {
+    pub rate: u32,
+    pub voices_stolen: u64,
+    pub voices_cut: u64,
+    pub notes_refused: u64,
+    pub events_refused: u64,
+    pub missing_frames: u64,
+    pub dropped: u64,
+}
 
-    /// Compact inline format badge code for Library Folder rows (`NK`, `UVI`, `SFZ`, `AMP`, `TT`, ...).
+impl App {
+    /// `entry` of the report, with how often it came when more than once.
     #[must_use]
-    pub const fn folder_tag(self) -> &'static str {
-        match self {
-            Self::Toontrack => "TT",
-            other => other.tag(),
+    pub fn report_line(&self, entry: &str) -> String {
+        match self.report_repeats.get(entry) {
+            Some(again) => format!("{entry} (×{})", again.saturating_add(1)),
+            None => entry.to_owned(),
         }
     }
 }
@@ -294,9 +312,9 @@ impl ScriptIssue {
     /// or any non-`"ok"` non-empty status).
     #[must_use]
     pub fn is_problem(&self) -> bool {
-        self.is_compile_error()
-            || self.is_runtime_fault()
-            || (!self.status.is_empty() && !self.status.eq_ignore_ascii_case("ok"))
+        self.status != "recovered"
+            && (self.is_runtime_fault()
+                || (!self.status.is_empty() && !self.status.eq_ignore_ascii_case("ok")))
     }
 }
 
@@ -304,6 +322,8 @@ impl ScriptIssue {
 /// banner, Report tab, multi-slot PerfView selector, and exported diagnostics report.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct PartHealth {
+    /// Resolved source leaf, including the base NKI behind a snapshot.
+    pub source_file: Option<String>,
     /// Detected instrument format label (e.g. `"Kontakt NKI"`, `"UVI"`, `"SFZ"`).
     pub format_label: String,
     /// Total groups in the loaded instrument.
@@ -312,6 +332,9 @@ pub struct PartHealth {
     pub zones_translated: usize,
     /// Total zones successfully prepared for audio playback.
     pub zones_prepared: usize,
+    pub zones_dormant: usize,
+    pub runtime_gaps: Vec<String>,
+    pub unsupported_ui: Vec<String>,
     /// Reasons zones were dropped or unprepared: `(reason, count)`.
     pub unprepared_reasons: Vec<(String, usize)>,
     /// Missing audio samples, convolution IRs, or unresolved UI assets.
@@ -326,7 +349,9 @@ impl PartHealth {
     /// Number of translated zones that were not prepared for playback.
     #[must_use]
     pub fn dropped_zones(&self) -> usize {
-        self.zones_translated.saturating_sub(self.zones_prepared)
+        self.zones_translated
+            .saturating_sub(self.zones_prepared)
+            .saturating_sub(self.zones_dormant)
     }
 
     /// True when this part has dropped/unprepared zones or missing files/assets.
@@ -335,6 +360,8 @@ impl PartHealth {
         self.dropped_zones() > 0
             || !self.unprepared_reasons.is_empty()
             || !self.missing_files.is_empty()
+            || !self.runtime_gaps.is_empty()
+            || !self.unsupported_ui.is_empty()
     }
 }
 
@@ -440,7 +467,7 @@ impl Part {
         let runtime_faults: u64 = self
             .script_issues
             .iter()
-            .filter(|s| s.is_runtime_fault())
+            .filter(|s| s.is_runtime_fault() && s.is_problem())
             .map(|s| s.fault_count.max(1))
             .sum();
         if runtime_faults == 1 {
@@ -449,6 +476,10 @@ impl Part {
             parts.push(format!("{runtime_faults} runtime faults"));
         }
         if let Some(health) = &self.health_summary {
+            let gaps = health.runtime_gaps.len() + health.unsupported_ui.len();
+            if gaps > 0 {
+                parts.push(format!("{gaps} unsupported"));
+            }
             let missing = health.missing_files.len();
             if missing == 1 {
                 parts.push("1 missing asset".to_owned());
@@ -1054,6 +1085,9 @@ pub enum Action {
     ScanMachine,
     CancelScan,
     Scale(u32),
+    CheckUpdates,
+    DownloadUpdate,
+    AutomaticUpdates(bool),
     CopyDiagnostics,
     /// Saves the full sanitized compatibility report directly into KONTRA's log
     /// folder as `kontra-report-<timestamp>.txt` off the UI thread.
@@ -1112,6 +1146,7 @@ pub fn view(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
 
 fn view_inner(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
     let mut out = Vec::new();
+    kontra_design::use_fonts(ui);
     app.look.sync(ui);
     match ui
         .rect("kontra-root")
@@ -1167,6 +1202,7 @@ fn view_inner(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
                 Plane::Sidebar,
                 browser::view_with(
                     ui,
+                    &t,
                     app,
                     browser::BrowserContext::docked(active_part),
                     &mut out,
@@ -1198,7 +1234,7 @@ fn view_inner(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
             app.view.selection = sel;
             active_part = app.view.selection.active_index(&app.parts);
         }
-        middle.push(morf_kit::rule(&t));
+        middle.push(ui::vseam(&t));
         parts_w
     } else {
         0.
@@ -1247,7 +1283,7 @@ fn view_inner(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
         .shrink(0);
         column.push(bar_head);
         column.push(morf_kit::rule(&t));
-        let (mix_body, extras) = mixer::workspace(ui, app, &mut out);
+        let (mix_body, extras) = mixer::workspace(ui, &t, app, &mut out);
         column.push(mix_body.grow(1).min_w(0).min_h(0));
         mixer_overlays = extras;
         // If user clicked the mixer close button, return cleanly to Perform.
@@ -1257,10 +1293,10 @@ fn view_inner(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
             app.view.selection = sel;
         }
     } else {
-        let work = main(ui, app, &mut out).grow(1).min_w(0).min_h(0);
+        let work = main(ui, &t, app, &mut out).grow(1).min_w(0).min_h(0);
         column.push(work);
         if app.view.selection.workspace != Workspace::Health
-            && let Some((edge, dock, extras)) = mixer::dock(ui, app, &mut out)
+            && let Some((edge, dock, extras)) = mixer::dock(ui, &t, app, &mut out)
         {
             column.push(edge);
             column.push(dock);
@@ -1271,7 +1307,7 @@ fn view_inner(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
     let fx_floating = if modal {
         None
     } else {
-        mixer::fx_popup(ui, app, fx_just_opened, had_menu, &mut out)
+        mixer::fx_popup(ui, &t, app, fx_just_opened, had_menu, &mut out)
     };
     let pinned_keyboard = app.single && app.single_keyboard;
     let show_keyboard = pinned_keyboard || (!app.single && !app.view.keyboard_hidden);
@@ -1316,18 +1352,18 @@ fn view_inner(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
     .when(modal, |e| e.disabled());
 
     let el = if let Some(pick) = app.pick.clone() {
-        let panel = pick::sheet(ui, app, pick, &mut out);
+        let panel = pick::sheet(ui, &t, app, pick, &mut out);
         stack![base, panel.overlay()]
             .w(Len::Pct(100.))
             .h(Len::Pct(100.))
     } else if let Some(s) = app.view.sheet {
-        let panel = settings::sheet(ui, app, s, &mut out);
+        let panel = settings::sheet(ui, &t, app, s, &mut out);
         stack![base, panel.overlay()]
             .w(Len::Pct(100.))
             .h(Len::Pct(100.))
     } else if surface {
         let over = (app.surfaces == Surfaces::Here)
-            .then(|| settings::surface(ui, app, &mut out))
+            .then(|| settings::surface(ui, &t, app, &mut out))
             .flatten();
         stack(std::iter::once(base).chain(over))
             .w(Len::Pct(100.))
@@ -1341,10 +1377,10 @@ fn view_inner(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
             }
         }
         layers.extend(mixer_overlays);
-        if let Some(menu) = browser::context_menu_overlay_with(ui, app, active_part, &mut out) {
+        if let Some(menu) = browser::context_menu_overlay_with(ui, &t, app, active_part, &mut out) {
             layers.push(menu);
         }
-        if let Some(menu) = part::header_context_menu(ui, app, &mut out) {
+        if let Some(menu) = part::header_context_menu(ui, &t, app, &mut out) {
             layers.push(menu);
         }
         if layers.len() == 1 {
@@ -1455,7 +1491,7 @@ pub(super) fn framed_menu(
     let place = MenuPlace::default()
         .columns(menu_columns(items))
         .max_height(TEXT * 38.0);
-    let (el, changed) = action_menu_at(ui, &ui::menu(t), anchor, place, &mut shown, rows);
+    let (el, changed) = action_menu_at(ui, t, anchor, place, &mut shown, rows);
     if was && !shown {
         *open = None;
     }
@@ -1592,18 +1628,19 @@ fn loading_bar(t: &morf_kit::Tokens, app: &App) -> El {
         .a11y(a11y_role("Loading", "progressbar", None))
 }
 
-fn main(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
+fn main(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, out: &mut Vec<Action>) -> El {
     if app.single {
-        return rack::view(ui, app, out).w(Len::Pct(100.)).h(Len::Pct(100.));
+        return rack::view(ui, t, app, out)
+            .w(Len::Pct(100.))
+            .h(Len::Pct(100.));
     }
     match app.view.selection.workspace {
-        Workspace::Perform | Workspace::Edit | Workspace::Mix => rack::view(ui, app, out),
+        Workspace::Perform | Workspace::Edit | Workspace::Mix => rack::view(ui, t, app, out),
         Workspace::Health => {
-            let t = app.look.kit();
             let back_label = format!("Back to {}", app.view.selection.previous_workspace.label());
             let back = ui::press(
                 ui,
-                &t,
+                t,
                 "health-back",
                 Some(Icon::Left),
                 &back_label,
@@ -1614,16 +1651,16 @@ fn main(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
                 app.view.tab = Tab::Rack;
             }
             let head = ui::head(
-                &t,
+                t,
                 Plane::Sidebar,
-                ui::text(&t, "Health & Report", TextSize::Caption, TextTone::Primary),
+                ui::text(t, "Health & Report", TextSize::Caption, TextTone::Primary),
                 back.el,
             )
             .shrink(0);
             col![
                 head,
-                morf_kit::rule(&t),
-                report::view(ui, app, out).grow(1).min_h(0),
+                morf_kit::rule(t),
+                report::view(ui, t, app, out).grow(1).min_h(0),
             ]
             .align(Align::Stretch)
         }
@@ -1649,7 +1686,13 @@ fn pages(ui: &mut Ui, app: &mut App) -> El {
 
 /// The playback-tempo readout/field: editable in the standalone runner, a
 /// read-only host tempo in a DAW.
-pub(crate) fn tempo(ui: &mut Ui, app: &mut App, id: &str, out: &mut Vec<Action>) -> El {
+pub(crate) fn tempo(
+    ui: &mut Ui,
+    t: &morf_kit::Tokens,
+    app: &mut App,
+    id: &str,
+    out: &mut Vec<Action>,
+) -> El {
     if !app.bpm_editable {
         return htight([
             glyph(Icon::Clock, TEXT, secondary(), false),
@@ -1669,8 +1712,7 @@ pub(crate) fn tempo(ui: &mut Ui, app: &mut App, id: &str, out: &mut Vec<Action>)
             app.bpm_text = text;
         }
     }
-    let t = app.look.kit();
-    let mut response = ui::entry(ui, &t, entry_id.as_str(), "120", &mut app.bpm_text);
+    let mut response = ui::entry(ui, t, entry_id.as_str(), "120", &mut app.bpm_text);
     let submitted = response.submitted;
     let wheel = ui.wheel_over(entry_id.as_str()).y;
     let wheel_step = if wheel < -0.5 {
@@ -1767,7 +1809,7 @@ fn header(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, out: &mut Vec<Action
     }
 
     // Active part switcher `[02 Part ▾]` using stable slot numbers in user display order.
-    let part_picker = (!app.parts.is_empty()).then(|| {
+    let part_picker = (app.parts.len() > 1).then(|| {
         let order = app.view.selection.ordered_indices(&app.parts);
         let active_idx = app.view.selection.active_index(&app.parts);
         let labels: Vec<String> = order
@@ -1800,10 +1842,14 @@ fn header(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, out: &mut Vec<Action
 
     let s = app.stats;
     let ram = if s.ram_mb > 0 { s.ram_mb } else { s.samples_mb };
-    let has_warnings = !app.report.is_empty() || app.parts.iter().any(Part::has_health_warning);
+    // Part diagnostics already contribute via the owning part. Only count
+    // independent rack notices in addition to those parts.
+    let part_warnings = app.parts.iter().filter(|p| p.has_health_warning()).count();
+    let notices = app.rack_notice_count;
+    let has_warnings = part_warnings + notices > 0;
     let health_open = app.view.selection.workspace == Workspace::Health;
     let health_label = if has_warnings {
-        let count = app.report.len() + app.parts.iter().filter(|p| p.has_health_warning()).count();
+        let count = part_warnings + notices;
         format!("{:.0}% · !{count}", s.cpu)
     } else {
         format!("{:.0}% · {}v", s.cpu, s.voices)
@@ -1866,7 +1912,24 @@ fn header(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, out: &mut Vec<Action
     const BRAND_NAME: &str = "KONTRA";
     #[cfg(not(feature = "compat"))]
     const BRAND_NAME: &str = "KONTRA Core";
+    #[cfg(not(feature = "compat"))]
     let (brand, brand_hit) = morf_kit_shell::matari::title(ui, t, "about-brand", BRAND_NAME);
+    #[cfg(feature = "compat")]
+    let (brand, brand_hit) = {
+        let word = morf_kit::label(t, BRAND_NAME)
+            .ty(kontra_design::Type::Title)
+            .face(morf_kit::Face::Brand)
+            .el()
+            .axes(&[("opsz", 144.0)])
+            .features(&[("calt", true), ("ss03", true)])
+            .pass_through();
+        let button = kontra_design::kit_button(ui, t, "about-brand", "About KONTRA")
+            .content(word)
+            .variant(kontra_design::Variant::Ghost)
+            .inline();
+        let hit = button.clicked();
+        (button.el().fixed(), hit)
+    };
     if brand_hit {
         app.shell.open(ShellModal::About);
     }
@@ -1884,7 +1947,7 @@ fn header(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, out: &mut Vec<Action
     items.push(health_btn.el.tip(health_tip));
     items.push(
         fits![
-            hstrip([seam(), tempo(ui, app, "tempo", out)]).shrink(0),
+            hstrip([seam(), tempo(ui, t, app, "tempo", out)]).shrink(0),
             spacer(),
         ]
         .shrink(1)

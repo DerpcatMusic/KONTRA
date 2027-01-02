@@ -130,56 +130,13 @@ pub fn matrix(e: &ir::Effect) -> Gain {
             | ir::EffectKind::EqPass { .. }
             | ir::EffectKind::Filter(_)
             | ir::EffectKind::Formant(_) => IDENTITY,
-            // Its wet path runs in instrument and bus racks (racks.rs); a
-            // compressor's, limiter's, notch phaser's, ensemble's or comb
-            // bank's output is its wet path.
-            ir::EffectKind::Compressor(_)
-            | ir::EffectKind::Notches(_)
-            | ir::EffectKind::Ensemble(_)
-            | ir::EffectKind::CombBank(_)
-            | ir::EffectKind::Limiter(_)
-            | ir::EffectKind::Transient(_) => [[0.0; 2]; 2],
-            // Its wet path runs in instrument and bus racks (racks.rs).
-            ir::EffectKind::OtherWet
-            | ir::EffectKind::Convolution { .. }
-            | ir::EffectKind::Reverb(_)
-            | ir::EffectKind::Delay(_)
-            | ir::EffectKind::Scanner(_)
-            | ir::EffectKind::Shifter(_)
-            | ir::EffectKind::Phaser(_)
-            | ir::EffectKind::Cascade(_)
-            | ir::EffectKind::Clocked(_)
-            | ir::EffectKind::Clipper(_)
-            | ir::EffectKind::RingMod(_)
-            | ir::EffectKind::Rotary(_)
-            | ir::EffectKind::Gater(_)
-            | ir::EffectKind::BeatMasher(_)
-            | ir::EffectKind::BeatSlicer(_)
-            | ir::EffectKind::ReverseGrain(_)
-            | ir::EffectKind::TransposeStretch(_)
-            | ir::EffectKind::DualDelay(_)
-            | ir::EffectKind::StereoDetune(_)
-            | ir::EffectKind::Wah(_)
-            | ir::EffectKind::AmpStack(_)
-            | ir::EffectKind::Cabinet(_)
-            | ir::EffectKind::ColorSat(_)
-            | ir::EffectKind::SpectralMorph(_)
-            | ir::EffectKind::Gate(_)
-            | ir::EffectKind::AutoWah(_)
-            | ir::EffectKind::Tremolo(_)
-            | ir::EffectKind::MultibandComp(_)
-            | ir::EffectKind::ReverbDelight(_)
-            | ir::EffectKind::SurroundPanner(_)
-            | ir::EffectKind::Superfast100(_)
-            | ir::EffectKind::Chainsaw(_)
-            | ir::EffectKind::EpPreamps(_)
-            | ir::EffectKind::Fuzz(_)
-            | ir::EffectKind::BigFuzz(_) => [[0.0; 2]; 2],
             // Handled above by `utility_matrix`.
             ir::EffectKind::Gain(_)
             | ir::EffectKind::Matrix(_)
             | ir::EffectKind::Invert { .. }
             | ir::EffectKind::Stereo { .. } => IDENTITY,
+            // Every remaining wet processor runs in instrument/bus/group racks.
+            _ => [[0.0; 2]; 2],
         }
     };
     let o = if e.output.is_finite() { e.output } else { 1.0 };

@@ -32,5 +32,5 @@ pub use tokens::{
     SIDEBAR, SMALL, SPACE, SyntaxPalette, TEXT, TIGHT, TOKENS, WEIGHT_SEMIBOLD, accent,
     banner_wash_gradient, default_font, edges, fade, hex, ink, kit, look, mono_font, palette,
     part_color, resolve_fill, secondary, srgb, srgba, stage_color, sync, ui, use_fonts, warning,
-    with_look,
+    with_kit, with_look,
 };

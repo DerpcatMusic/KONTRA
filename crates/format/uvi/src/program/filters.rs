@@ -66,13 +66,7 @@ impl<L: Library> Translator<'_, '_, L> {
             });
         }
         // KeyTracking="1" tracks 1:1 (1 semitone/key) centered on MIDI note 60 (C3).
-        for (n, node) in kg
-            .children()
-            .filter(|n| n.has_tag_name("Inserts"))
-            .flat_map(|n| n.children())
-            .filter(Node::is_element)
-            .enumerate()
-        {
+        for (n, node) in super::routing::children(kg, "Inserts", "").enumerate() {
             if !carried(node) || !flag(node, "KeyTracking") || node.has_tag_name("CombFilter") {
                 continue;
             }
@@ -148,10 +142,7 @@ pub(super) fn carried(node: Node) -> bool {
 
 /// A keygroup's carried filters' connections, each with its filter's slot.
 fn freq_routes<'a, 'i>(kg: Node<'a, 'i>) -> Vec<(u8, Node<'a, 'i>)> {
-    kg.children()
-        .filter(|n| n.has_tag_name("Inserts"))
-        .flat_map(|n| n.children())
-        .filter(Node::is_element)
+    super::routing::children(kg, "Inserts", "")
         .enumerate()
         .filter(|(_, node)| carried(*node))
         .filter_map(|(n, node)| {
@@ -265,24 +256,4 @@ pub(super) fn effect(node: Node, slot: usize) -> ir::Effect {
         output: 1.0,
         dry: 0.0,
     }
-}
-
-/// A keygroup's inserts by slot (a slot not carried passes its input).
-/// Returns `(node, effect)` so callers can bind script `fx` and `knobs` handles.
-pub(super) fn keygroup<'a, 'i>(kg: Node<'a, 'i>) -> Vec<Option<(Node<'a, 'i>, ir::Effect)>> {
-    let mut inserts = Vec::new();
-    let slots = kg
-        .children()
-        .filter(|n| n.has_tag_name("Inserts"))
-        .flat_map(|n| n.children())
-        .filter(Node::is_element);
-    for node in slots {
-        if !carried(node) {
-            inserts.push(None);
-            continue;
-        }
-        let effect = effect(node, inserts.len());
-        inserts.push(Some((node, effect)));
-    }
-    inserts
 }

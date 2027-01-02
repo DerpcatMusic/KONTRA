@@ -78,8 +78,11 @@ pub fn ringmod(r: RingModulator) -> ir::RingMod {
     let base_hz = raw_hz * den.max(1e-4);
     let lfo_depth = (2.0 * (ratio - 1.0)).max(0.0);
 
-    let synced_beats =
-        sync_beats(r.lfo_unit).or_else(|| (r.sync_beats > 1e-9).then_some(r.sync_beats));
+    let synced_beats = if r.lfo_unit == 0 {
+        None
+    } else {
+        sync_beats(r.lfo_unit).or_else(|| (r.sync_beats > 1e-9).then_some(r.sync_beats))
+    };
     let rate = match synced_beats {
         Some(beats) => ir::Rate::Beats(beats),
         None => ir::Rate::Hz(0.031_25 * (10.0 * lfo_rate).exp2()),
@@ -103,5 +106,32 @@ pub fn ringmod(r: RingModulator) -> ir::RingMod {
         },
         wet: 3.2 * ring,
         dry: 1.0 - 2.6 * ring,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ksp_abs_unit_switches_synced_ringmod_back_to_free_hz() {
+        let synced = RingModulator {
+            lfo_unit: crate::module::sync_unit(0.5),
+            sync_beats: 0.5,
+            ..INIT
+        };
+        let mut params = model(synced).saved.to_vec();
+        // KSP sets $ENGINE_PAR_RINGMOD_LFO_RATE_UNIT = 0 ($NI_SYNC_UNIT_ABS).
+        params[8] = 0.0;
+        let ir::EffectKind::RingMod(rm) = MODULE.build_kind(&params).unwrap() else {
+            panic!("expected RingMod");
+        };
+        let ir::RingSource::Modulated { lfo_rate, .. } = rm.source else {
+            panic!("expected Modulated RingSource");
+        };
+        assert!(
+            matches!(lfo_rate, ir::Rate::Hz(_)),
+            "expected free Hz after setting unit=0, got {lfo_rate:?}"
+        );
     }
 }

@@ -324,7 +324,7 @@ mod model_spike {
     use kontra_kontakt_effects::tape;
     use kontra_plan::{EnginePar, EnginePars, ScriptPlan};
     use kontra_stream::{Store, StoreConfig};
-    use kontra_vm::Program;
+    use kontra_vm::Executable;
 
     /// wired to KSP-style `SetEnginePar` knobs `0..=3` through `tape::MODULE`.
     fn tape_engine() -> (Engine, Store) {
@@ -345,7 +345,7 @@ mod model_spike {
         })];
         plan.slot_models = vec![(ir::RackAt::Inserts, 0, model)];
         let script = ScriptPlan {
-            program: Program::default(),
+            executable: Executable::default(),
             callbacks: kontra_plan::Callbacks::default(),
             coroutines: 4,
             data: Vec::new(),
@@ -380,7 +380,6 @@ mod model_spike {
                 .into_iter()
                 .map(|(_, target, law)| (target, law))
                 .collect(),
-            foreign: None,
             files: None,
             arrays: Vec::new(),
             hears_own_releases: false,
@@ -623,8 +622,8 @@ mod pgs {
     #[test]
     fn note_controller_and_ui_callbacks_do_not_allocate_for_pgs() {
         use kontra_engine::{
-            Callbacks, Controls, EnginePars, Event, HostNote, Op, Program, SampleTime, ScriptPlan,
-            Timed, ir,
+            Callbacks, Controls, EnginePars, Event, Executable, HostNote, Op, Program, SampleTime,
+            ScriptPlan, Timed, ir,
         };
         use kontra_vm::Returns;
         let store = Store::new(StoreConfig::DEFAULT).unwrap();
@@ -670,13 +669,13 @@ mod pgs {
             Op::Exit,
         ]);
         plan.scripts.push(ScriptPlan {
-            program: Program {
+            executable: Executable::bytecode(Program {
                 texts,
                 code,
                 cells: 1,
                 max_stack: 8,
                 ..Program::default()
-            },
+            }),
             callbacks: Callbacks {
                 init: Some(0),
                 note: Some(entry),
@@ -707,7 +706,6 @@ mod pgs {
             warp_modes: vec![],
             mod_kinds: vec![],
             knobs: vec![],
-            foreign: None,
             files: None,
             arrays: vec![],
             hears_own_releases: false,
@@ -2506,6 +2504,44 @@ mod rt_pool {
         assert!(
             max_diff <= 1e-5,
             "64-voice parallel SIMD VFx output exceeded 1e-5 vs serial: max_diff={max_diff}"
+        );
+    }
+
+    #[test]
+    fn runtime_gap_tracking_and_snapshot_fill_allocate_zero_bytes() {
+        use crate::measure_zero_alloc;
+        use kontra_vm::{Action, HostApi, HostCall, Text};
+
+        let store = Store::new(StoreConfig::DEFAULT).expect("store");
+        let plan = Plan::new(Vec::new(), 4);
+        let mut engine = Engine::new(Arc::new(plan), store.client(), 48_000);
+        let mut snap = kontra_engine::RuntimeGapSnapshot::default();
+        let mut cells = [0i64; 8];
+        let mut text_out = Text::EMPTY;
+
+        measure_zero_alloc("runtime_gap_overflow_and_fill", || {
+            for i in 0..(kontra_engine::MAX_RUNTIME_GAP_PARS + 12) {
+                let ints = [95_000 + i as i64, 0, 0, -1];
+                let _ = engine.call(HostCall {
+                    action: Action::GetEnginePar,
+                    context: 0,
+                    ints: &ints,
+                    texts: &[Text::EMPTY; 2],
+                    cells: &mut cells,
+                    text_cells: &mut [],
+                    text_out: &mut text_out,
+                });
+            }
+            snap.clone_from(engine.runtime_gaps());
+        });
+
+        assert_eq!(snap.par_gaps().len(), kontra_engine::MAX_RUNTIME_GAP_PARS);
+        assert_eq!(snap.par_gaps_overflow_calls, 12);
+        assert_eq!(snap.unhandled_actions().len(), 1);
+        assert_eq!(snap.unhandled_actions()[0].action, Action::GetEnginePar);
+        assert_eq!(
+            snap.unhandled_actions()[0].calls as usize,
+            kontra_engine::MAX_RUNTIME_GAP_PARS + 12
         );
     }
 }

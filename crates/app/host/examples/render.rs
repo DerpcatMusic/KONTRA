@@ -14,7 +14,40 @@ use kontra_stream::{Store, StoreConfig};
 
 const RATE: u32 = 48_000;
 
+// Measure scheduling delays separately from work on the calling thread.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn thread_ns() -> Option<u64> {
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: t is writable for the duration of this call.
+    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) } != 0 {
+        return None;
+    }
+    Some(u64::try_from(t.tv_sec).ok()? * 1_000_000_000 + u64::try_from(t.tv_nsec).ok()?)
+}
+
+#[cfg(not(unix))]
+fn thread_ns() -> Option<u64> {
+    None
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if let Ok(workers) = std::env::var("KONTRA_RENDER_WORKERS") {
+        let count = workers.parse::<usize>()?;
+        let pool = Engine::new_rt_pool_handle_with_workers(count);
+        if Engine::rt_pool_workers(&*pool) != count {
+            return Err("requested worker count unavailable".into());
+        }
+        println!("render workers: {count}");
+        return Engine::with_rt_pool(&*pool, render);
+    }
+    render()
+}
+
+fn render() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     let path: PathBuf = args
         .next()
@@ -532,6 +565,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
         rides.extend([(frame(at).max(1), on), (frame(at + len), off)]);
     }
+    // KONTRA_SCORE=key:start_frame:length_frames,... replaces the primary
+    // note for exact-rate benchmarks. An empty score measures idle callbacks.
+    let score = std::env::var("KONTRA_SCORE").ok();
+    if let Some(notes) = &score {
+        for entry in notes.split(',').filter(|s| !s.is_empty()) {
+            let (key, times) = entry.split_once(':').ok_or("missing score times")?;
+            let (at, len) = times.split_once(':').ok_or("missing score duration")?;
+            let (key, at, len) = (
+                key.parse::<u8>()?,
+                at.parse::<usize>()?,
+                len.parse::<usize>()?,
+            );
+            if key > 127 || len == 0 {
+                return Err("invalid score note".into());
+            }
+            rides.push((
+                at,
+                Event::NoteOn {
+                    note: HostNote { key, ..host },
+                    velocity: velocity.into(),
+                    tune: 0.0,
+                },
+            ));
+            rides.push((
+                at.checked_add(len).ok_or("score overflow")?,
+                Event::NoteOff(HostPattern {
+                    key: i32::from(key),
+                    ..pattern
+                }),
+            ));
+        }
+    }
     rides.sort_by_key(|r| r.0);
     let mut first: Vec<Timed<Event>> = (rides.iter().filter(|r| r.0 == 0))
         .map(|&(_, body)| Timed {
@@ -552,9 +617,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // at the end are printed with their state.
     let tail = env("KONTRA_TAIL").unwrap_or(2.0);
     let tail_blocks = (tail * RATE as f32 / frames as f32) as usize;
+    // Include the last note-off's block, without diluting the active score
+    // with release/idle time. For an empty score, measure the requested hold.
+    let (hold, tail_blocks) = if score.is_some() {
+        (rides.last().map_or(hold, |r| r.0 / frames + 1), 0)
+    } else {
+        (hold, tail_blocks)
+    };
     // KONTRA_PROFILE=1 records each callback including note-on and release.
     let profile = std::env::var_os("KONTRA_PROFILE").is_some();
-    engine.set_stage_timing(profile);
+    // Per-voice clocks distort the deadline measurement at high polyphony.
+    let stages = profile && std::env::var("KONTRA_PROFILE").as_deref() != Ok("callbacks");
+    engine.set_stage_timing(stages);
     let detail = profile && std::env::var_os("KONTRA_DETAIL").is_some();
     engine.dispatch_ns = detail.then_some([0; 5]);
     let mut details = Vec::with_capacity(if detail { hold + tail_blocks } else { 0 });
@@ -590,6 +664,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         let input: &[Timed<Event>] = match n {
             _ if chords => &chord,
+            _ if score.is_some() => &[],
             0 => &first,
             // A one-second hold lands on the controllers' block: send both.
             n if n == RATE as usize / frames && n == hold => cc_off.as_slice(),
@@ -599,7 +674,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         let now = engine.now().0;
         let ridden: Vec<Timed<Event>> = (rides.iter())
-            .filter(|r| r.0 > 0 && r.0 / frames == n)
+            .filter(|r| (score.is_some() || r.0 > 0) && r.0 / frames == n)
             .map(|&(frame, body)| Timed {
                 at: SampleTime(now + (frame % frames) as u64),
                 body,
@@ -617,7 +692,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             engine.set_control(slot, id, value);
         }
         let processing = std::time::Instant::now();
+        let cpu_start = profile.then(thread_ns).flatten();
         engine.process(&mut block, input);
+        let cpu = cpu_start.and_then(|start| thread_ns()?.checked_sub(start));
         let elapsed = processing.elapsed();
         busy += elapsed;
         slowest = slowest.max((elapsed, n));
@@ -635,6 +712,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 input.len(),
                 engine.active_voices(),
                 engine.last_stage_ns(),
+                cpu,
             ));
         }
         if timed_controls.iter().any(|c| c.0 + 1 == n) {
@@ -742,12 +820,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .iter()
             .filter(|c| c.0.as_secs_f64() > deadline)
             .count();
-        println!(
-            "callback_us block events voices script_us mod_us voice_us voice_fx_us group_us bus_us"
-        );
-        for &(time, index, events, voices, stages) in &callbacks {
-            let [script, modulation, voice, fx, group, bus] = stages.map(|ns| ns as f64 / 1000.0);
+        for &(_, index, _, _, _, cpu) in &callbacks {
+            if let Some(ns) = cpu {
+                println!("thread_ns {index} {ns}");
+            }
+        }
+        let labels = if stages {
+            " script_us mod_us voice_us voice_fx_us group_us bus_us"
+        } else {
+            ""
+        };
+        println!("callback_us block events voices{labels}");
+        for &(time, index, events, voices, ns, _) in &callbacks {
             let us = time.as_secs_f64() * 1e6;
+            if !stages {
+                println!("{us:.2} {index} {events} {voices}");
+                continue;
+            }
+            let [script, modulation, voice, fx, group, bus] = ns.map(|ns| ns as f64 / 1000.0);
             println!(
                 "{us:.2} {index} {events} {voices} {script:.2} {modulation:.2} {voice:.2} {fx:.2} {group:.2} {bus:.2}"
             );
@@ -781,7 +871,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("all actions: {:?}", engine.unhandled_actions());
     println!("last message: {}", engine.last_message());
     println!("calls: {:?}", engine.action_calls());
-    println!("script faults: {:?}", engine.script_faults());
+    let faults = engine.script_faults();
+    println!("script faults: {faults:?}");
+    println!(
+        "faulted scripts: {}",
+        faults
+            .iter()
+            .filter(|f| **f != kontra_engine::Faults::default())
+            .count()
+    );
     println!(
         "script arena spills: {}, memory after render: {}",
         kontra_lua::alloc::spills(),
@@ -840,7 +938,7 @@ fn control(
         .enumerate()
         .find_map(|(n, (script, ir))| {
             let slot = u8::try_from(n).ok()?;
-            if let Some(foreign) = &script.foreign {
+            if let Some(foreign) = script.executable.as_foreign() {
                 let id = foreign.controls().iter().rposition(|c| c == name)?;
                 let value = value.parse::<f64>().ok()?.to_bits() as i64;
                 return Some((slot, i32::try_from(id).ok()?, value));

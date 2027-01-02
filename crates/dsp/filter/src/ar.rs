@@ -10,24 +10,7 @@ const CHUNK: usize = 64;
 const SMOOTH_CHUNK: usize = 16;
 
 use crate::sallen_key::fast_tanh_f64;
-
-/// Rational [5/4] Padé `tan(x)` for `x in [0, 0.49 * pi]` (`max_err < 1e-8`, zero `libm` calls).
-#[inline(always)]
-fn fast_tan_f64(x: f64) -> f64 {
-    let x = x.clamp(0.0, 0.49 * std::f64::consts::PI);
-    let (u, recip) = if x > std::f64::consts::FRAC_PI_4 {
-        (std::f64::consts::FRAC_PI_2 - x, true)
-    } else {
-        (x, false)
-    };
-    let u2 = u * u;
-    let u4 = u2 * u2;
-    let (num, den) = (
-        u * (945.0 - 105.0 * u2 + u4),
-        945.0 - 420.0 * u2 + 15.0 * u4,
-    );
-    if recip { den / num } else { num / den }
-}
+use kontra_dsp_core::math::fast_tan_f64;
 
 /// Filter topology mode for [`ArFilter`] (`AR 100..=108`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

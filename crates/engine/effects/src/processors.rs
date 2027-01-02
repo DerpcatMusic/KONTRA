@@ -22,8 +22,7 @@ use kontra_dsp::filter::{
     WahSettings,
 };
 use kontra_dsp::reverb::{
-    Convolver, DelightType, RaumMode, RaumSettings, ReverbDelight, ReverbDelightSettings, Settings,
-    Space,
+    Convolver, DelightType, RaumMode, RaumSettings, ReverbDelightSettings, Settings, Space,
 };
 use kontra_dsp::spatial::{
     Ring, RingMod, RingSource, Rotary, RotarySettings, StereoDetune, StereoDetuneSettings,
@@ -103,7 +102,6 @@ pub enum DspUnit {
     AutoWah(Box<AutoWah>, u32),
     Tremolo(Box<Tremolo>, u32),
     MultibandComp(Box<MultibandComp>, u32),
-    ReverbDelight(Box<ReverbDelight>),
     SurroundPanner(Box<SurroundPanner>, u32),
     Superfast100(Box<Superfast100>),
     Chainsaw(Box<Chainsaw>),
@@ -152,7 +150,7 @@ impl DspUnit {
             Space, Dynamics, Drive, Cascade, Clocked, Notches, Wah, SpectralMorph, ModDelay,
             WowFlutter, DualDelay, Scanner, Shifter, Phaser, Ensemble, CombBank, Rotary,
             StereoDetune, Gater, BeatMasher, BeatSlicer, ReverseGrain, TransposeStretch,
-            ReverbDelight, Superfast100, Chainsaw, EpPreamps, Fuzz, BigFuzz
+            Superfast100, Chainsaw, EpPreamps, Fuzz, BigFuzz
         };
     }
 
@@ -185,6 +183,7 @@ impl DspUnit {
                 tempo: [ $($Vt:ident / $Kt:ident => $ft:ident),* $(,)? ]
             ) => {
                 match (self, kind) {
+                    (Self::Space(Space::Spring(u)), K::ReverbDelight(r)) => u.set(reverb_delight(*r, tempo)),
                     (Self::Space(u), K::Reverb(r)) => match &r.network {
                         Some(ir::Network::Raum(rc)) => {
                             let (s, cfg) = raum_settings(r, *rc, tempo);
@@ -276,7 +275,6 @@ impl DspUnit {
                 BeatMasher / BeatMasher => beat_masher,
                 BeatSlicer / BeatSlicer => beat_slicer,
                 TransposeStretch / TransposeStretch => transpose_stretch,
-                ReverbDelight / ReverbDelight => reverb_delight,
                 EpPreamps / EpPreamps => ep_preamps,
             ]
         }
@@ -818,6 +816,7 @@ pub fn processor(slot: Option<&ir::Effect>, rate: u32, impulses: &Responses<'_>)
                     Dsp::Eq(filters::stages(&filters::sections(&[live]), rate))
                 }
                 Some(K::Convolution { impulse }) => impulses.get(usize::from(*impulse)).map_or(Dsp::None, convolver),
+                Some(K::ReverbDelight(r)) => wet(DspUnit::Space(Space::spring(reverb_delight(*r, 120.0), rate))),
                 Some(K::Reverb(r)) => wet(DspUnit::Space(match &r.network {
                     Some(ir::Network::Lines(law)) => Space::network(law, settings(r), rate),
                     Some(ir::Network::Combs(law)) => Space::combs(law, settings(r), rate),
@@ -891,7 +890,7 @@ pub fn processor(slot: Option<&ir::Effect>, rate: u32, impulses: &Responses<'_>)
         tempo: [
             Shifter => shifter, Phaser => phaser, Notches => notches, Gater => gater,
             BeatMasher => beat_masher, BeatSlicer => beat_slicer, TransposeStretch => transpose_stretch,
-            ReverbDelight => reverb_delight, EpPreamps => ep_preamps,
+            EpPreamps => ep_preamps,
         ]
         drive: [ AmpStack => amp_stack, Cabinet => cabinet, ColorSat => color_sat ]
     }

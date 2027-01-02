@@ -2,7 +2,7 @@
 //! and sagged bias tremolo.
 
 use kontra_dsp_core::math::{fast_sin_cos_cycles_f32, fast_tanh_f32};
-use kontra_dsp_core::{Biquad, DelayLine, Side, Smoother, flush_f32, peak, shelf};
+use kontra_dsp_core::{Biquad, DelayLine, Side, Smoother, finite_clamp, flush_f32, peak, shelf};
 
 const SMOOTH_TAU_S: f32 = 0.008;
 const CHIRP_STAGES: usize = 24;
@@ -252,71 +252,51 @@ impl ReverbDelight {
         if tank_dirty {
             self.retune_tank();
         }
-        self.verb_vol_target = if s.verb_on {
-            kontra_dsp_core::finite_clamp(s.verb_volume, 0.0, 2.0, 0.5)
-        } else {
-            0.0
-        };
-        self.out_vol_target = kontra_dsp_core::finite_clamp(s.volume, 0.0, 2.0, 0.5);
-        self.trem_depth_target = if s.trem_on {
-            kontra_dsp_core::finite_clamp(s.trem_depth, 0.0, 1.0, 0.0)
-        } else {
-            0.0
-        };
-        self.trem_step = f64::from(kontra_dsp_core::finite_clamp(
-            s.trem_speed_hz,
-            0.0,
-            25.0,
-            4.0,
-        )) / f64::from(self.rate as f32);
+        self.set_verb_volume(s.verb_volume);
+        self.set_volume(s.volume);
+        self.set_trem_depth(s.trem_depth);
+        self.set_trem_speed_hz(s.trem_speed_hz);
         self.retune_eq();
     }
 
     pub fn set_verb_volume(&mut self, vol: f32) {
         self.s.verb_volume = vol;
-        if self.s.verb_on {
-            self.verb_vol_target = vol.clamp(0.0, 2.0);
-        }
+        self.verb_vol_target = if self.s.verb_on {
+            finite_clamp(vol, 0.0, 2.0, 0.5)
+        } else {
+            0.0
+        };
     }
 
     pub fn set_volume(&mut self, vol: f32) {
         self.s.volume = vol;
-        self.out_vol_target = vol.clamp(0.0, 2.0);
+        self.out_vol_target = finite_clamp(vol, 0.0, 2.0, 0.5);
     }
 
     pub fn set_trem_speed_hz(&mut self, hz: f32) {
         self.s.trem_speed_hz = hz;
-        self.trem_step = f64::from(hz.clamp(0.0, 25.0)) / f64::from(self.rate as f32);
+        self.trem_step = f64::from(finite_clamp(hz, 0.0, 25.0, 4.0)) / f64::from(self.rate as f32);
     }
 
     pub fn set_trem_depth(&mut self, depth: f32) {
         self.s.trem_depth = depth;
-        if self.s.trem_on {
-            self.trem_depth_target = depth.clamp(0.0, 1.0);
-        }
+        self.trem_depth_target = if self.s.trem_on {
+            finite_clamp(depth, 0.0, 1.0, 0.0)
+        } else {
+            0.0
+        };
     }
 
     fn retune_eq(&mut self) {
-        self.bass_eq.retune(&shelf(
-            140.0,
-            self.s.bass_db.clamp(-15.0, 15.0),
-            0.7,
-            Side::Low,
-            self.rate,
-        ));
-        self.treble_eq.retune(&shelf(
-            3200.0,
-            self.s.treble_db.clamp(-15.0, 15.0),
-            0.7,
-            Side::High,
-            self.rate,
-        ));
-        self.bright_eq.retune(&peak(
-            4800.0,
-            0.85,
-            if self.s.bright { 4.5 } else { 0.0 },
-            self.rate,
-        ));
+        let rate = self.rate;
+        let bass = self.s.bass_db.clamp(-15.0, 15.0);
+        let treble = self.s.treble_db.clamp(-15.0, 15.0);
+        let bright = if self.s.bright { 4.5 } else { 0.0 };
+        self.bass_eq
+            .retune(&shelf(140.0, bass, 0.7, Side::Low, rate));
+        self.treble_eq
+            .retune(&shelf(3200.0, treble, 0.7, Side::High, rate));
+        self.bright_eq.retune(&peak(4800.0, 0.85, bright, rate));
     }
 
     pub fn reset(&mut self) {

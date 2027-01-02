@@ -98,13 +98,13 @@ StdRandom: Bipolar Bypass Depth Rate
 InterpolationRandom: Bipolar Bypass Depth Rate
 DataEnvelope: Bypass Depth LoopEnd LoopMode LoopStart Speed SustainIndex SustainPoint
 MultiEnvelope: Bipolar Bypass LoopEnd LoopMode LoopStart Speed SustainIndex SustainPoint
-VoiceModulator: Bypass
+VoiceModulator: Bypass Legato NumSteps
 ConstantModulation: Bipolar Bypass Style Value
 ScriptEventModulation: Bipolar Bypass EventId Name
 SignalConnection: Bypass ConnectionMode Destination Inverted Mapper Ratio Source
 ControlSignalMapper: Discrete Integer Max Min Name
-Arpeggiator: Bypass GrooveAmount Hold Mode NumSteps Octave OctaveMode Resolution Step StepLength TriggerMode
-MidiPlayer: AutoPlay BaseNote Bypass ChannelBypass File Loop Transpose
+Arpeggiator: Bypass GrooveAmount Hold Mode NumSteps Octave OctaveMode Path Resolution Step StepLength TriggerMode
+MidiPlayer: AutoPlay BaseNote Bypass ChannelBypass File Loop Path Transpose
 MidiOut: Bypass MidiChannel
 MicroTuner: Bypass File Path ScalePath
 Placement: HighKey HighVelocity LowKey LowVelocity

@@ -11,6 +11,8 @@ mod file;
 mod fmt;
 mod probe;
 mod sample;
+#[cfg(target_arch = "x86_64")]
+mod sample_simd;
 mod sniff;
 mod source;
 mod store;

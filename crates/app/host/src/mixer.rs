@@ -558,6 +558,62 @@ impl Mixer {
         self.revision = self.revision.saturating_add(1);
     }
 
+    /// The live mixer can replace or bypass an effect without writing the
+    /// control plan. Materialize that slot before the editor captures its undo.
+    pub(crate) fn prepare_editor_slot(
+        &self,
+        plan: &mut std::sync::Arc<Plan>,
+        at: ir::RackAt,
+        slot: u8,
+    ) {
+        let key = Some((crate::state::saved(at), slot));
+        for edit in self.edits.iter().filter(|e| e.slot() == key) {
+            put_one(std::sync::Arc::make_mut(plan), edit);
+        }
+    }
+
+    /// Replaying a mixer-created effect starts at its defaults. Include the
+    /// editor's latest control value in that replay, too.
+    pub(crate) fn editor_control(&mut self, at: ir::RackAt, slot: u8, edit: SlotEdit) {
+        let key = Some((crate::state::saved(at), slot));
+        if self.edits.iter().any(|e| e.slot() == key)
+            && let Some(rack) = mixer_rack(at)
+        {
+            self.edit_slot(rack, slot, edit);
+        }
+    }
+
+    /// A replacement owns its complete state in the editor plan. On a move,
+    /// follow both effects, including edits of the destination.
+    pub(crate) fn editor_slots_changed(
+        &mut self,
+        plan: &Plan,
+        at: ir::RackAt,
+        from: u8,
+        to: Option<u8>,
+    ) {
+        let saved = crate::state::saved(at);
+        self.edits.retain_mut(|edit| {
+            let Some((rack, slot)) = edit.slot() else {
+                return true;
+            };
+            if rack != saved || (slot != from && Some(slot) != to) {
+                return true;
+            }
+            let Some(to) = to else { return false };
+            match edit {
+                MixerEdit::Kind { slot, .. }
+                | MixerEdit::Empty { slot, .. }
+                | MixerEdit::SlotSend { slot, .. }
+                | MixerEdit::SlotParam { slot, .. }
+                | MixerEdit::Bypass { slot, .. } => *slot = if *slot == from { to } else { from },
+                _ => {}
+            }
+            true
+        });
+        self.refresh(plan);
+    }
+
     pub fn swap_slot(&mut self, rack: MixerRack, slot: u8, kind: Option<String>) {
         if let Some(saved) = saved_rack(rack) {
             self.edits.retain(|e| e.slot() != Some((saved, slot)));

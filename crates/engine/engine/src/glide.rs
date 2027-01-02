@@ -119,30 +119,42 @@ impl Engine {
                     .is_some_and(|g| usize::from(g.scope).min(SCOPES - 1) == scope)
         })
     }
+}
 
+/// Sets `slot`'s step: `step` raised by `semitones` and its slide,
+/// ramping frame by frame to where the slide is at the next control step.
+pub(crate) fn set_pitch_slot(
+    slot: &mut crate::Slot,
+    law: ir::Exp2,
+    now: u64,
+    step: f64,
+    semitones: f32,
+) {
+    let next = now + (MAX_SPAN - now % MAX_SPAN);
+    match slot.slide {
+        None => slot.voice.set_step(bent(law, step, semitones)),
+        Some(s) => {
+            slot.voice.set_step_ramp(
+                bent(law, step, semitones + s.offset(now)),
+                bent(law, step, semitones + s.offset(next)),
+                (next - now) as u32,
+            );
+            // Kept until its last ramp has played: a refresh inside it
+            // (a bend) rebuilds the rest instead of jumping to the note.
+            if s.offset(now) == 0.0 {
+                slot.slide = None;
+            }
+        }
+    }
+}
+
+impl Engine {
     /// Sets voice `i`'s step: `step` raised by `semitones` and its slide,
     /// ramping frame by frame to where the slide is at the next control step.
     pub(crate) fn set_pitch(&mut self, i: usize, step: f64, semitones: f32) {
-        let law = self.plan.route_pitch;
-        let now = self.now.0;
-        let next = now + (MAX_SPAN - now % MAX_SPAN);
-        let Some(slot) = self.voices.get_mut(i) else {
-            return;
-        };
-        match slot.slide {
-            None => slot.voice.set_step(bent(law, step, semitones)),
-            Some(s) => {
-                slot.voice.set_step_ramp(
-                    bent(law, step, semitones + s.offset(now)),
-                    bent(law, step, semitones + s.offset(next)),
-                    (next - now) as u32,
-                );
-                // Kept until its last ramp has played: a refresh inside it
-                // (a bend) rebuilds the rest instead of jumping to the note.
-                if s.offset(now) == 0.0 {
-                    slot.slide = None;
-                }
-            }
+        let (law, now) = (self.plan.route_pitch, self.now.0);
+        if let Some(slot) = self.voices.get_mut(i) {
+            set_pitch_slot(slot, law, now, step, semitones);
         }
     }
 }

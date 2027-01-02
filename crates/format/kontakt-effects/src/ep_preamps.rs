@@ -9,7 +9,7 @@
 use kontra_ir as ir;
 
 use crate::module::{
-    Cursor, KNOBS, MixMode, Module, RAW_LAW, UNIT_LAW, eq_db, ids, knob_row, unit,
+    Cursor, KNOBS, MixMode, Module, bool_f, eq_db, ids, sync_beats, sync_code, unit,
 };
 
 /// Saved state of EP Preamps (`0x6c`).
@@ -52,10 +52,7 @@ pub fn saved(version: u16, public: &[u8]) -> Option<EpPreamps> {
         return None;
     }
     let mut cur = Cursor::new(public);
-    let mut knobs = [0.0f32; 8];
-    for slot in &mut knobs {
-        *slot = cur.f32()?;
-    }
+    let knobs = cur.f32_array()?;
     let trem_rate_unit_beats = cur.f32()?;
     let trem_rate = cur.f32()?;
     let trem_sync_unk = cur.f32()?;
@@ -181,12 +178,13 @@ pub static MODULE: Module = Module {
         else {
             return None;
         };
+        let synced = sync_beats(trem_unit.round() as i32);
         let s = EpPreamps {
             knobs: [k0, k1, k2, k3, k4, k5, k6, k7],
-            trem_rate_unit_beats: if trem_unit >= 0.0 { trem_unit } else { -1.0 },
+            trem_rate_unit_beats: synced.unwrap_or(-1.0),
             trem_rate,
             trem_sync_unk: 0.0,
-            trem_sync_flag: trem_unit >= 0.0,
+            trem_sync_flag: synced.is_some(),
             mono: mono > 0.5,
             drive_mode: drive_mode.round() as i32,
             eq_mode: eq_mode.round() as i32,
@@ -202,11 +200,6 @@ pub static MODULE: Module = Module {
 #[must_use]
 pub fn model(s: EpPreamps) -> ir::KnobModel {
     let [k0, k1, k2, k3, k4, k5, k6, k7] = s.knobs;
-    let unit_val = if s.trem_sync_flag {
-        s.trem_rate_unit_beats
-    } else {
-        -1.0
-    };
     MODULE.knob_model(&[
         k0,
         k1,
@@ -217,8 +210,8 @@ pub fn model(s: EpPreamps) -> ir::KnobModel {
         k6,
         k7,
         s.trem_rate,
-        unit_val,
-        f32::from(u8::from(s.mono)),
+        sync_code(s.trem_sync_flag, s.trem_rate_unit_beats),
+        bool_f(s.mono),
         s.drive_mode as f32,
         s.eq_mode as f32,
         s.tremolo_mode as f32,
@@ -235,25 +228,69 @@ pub fn slot_type() -> ir::SlotType {
 /// KSP `$ENGINE_PAR_EPP_*` knob laws covering all 18 EP Preamps parameters.
 #[must_use]
 pub fn rows() -> Vec<(&'static str, ir::KnobTarget, ir::Law)> {
-    vec![
-        knob_row("$ENGINE_PAR_EPP_DRIVE", 0, UNIT_LAW),
-        knob_row("$ENGINE_PAR_EPP_EQ_BASS", 1, UNIT_LAW),
-        knob_row("$ENGINE_PAR_EPP_EQ_MID", 2, UNIT_LAW),
-        knob_row("$ENGINE_PAR_EPP_EQ_TREBLE", 3, UNIT_LAW),
-        knob_row("$ENGINE_PAR_EPP_PASSIVE_BASS", 4, UNIT_LAW),
+    crate::knob_rows!(
+        "EPP_";
+        0 => DRIVE: unit,
+        1 => EQ_BASS: unit,
+        2 => EQ_MID: unit,
+        3 => EQ_TREBLE: unit,
+        4 => PASSIVE_BASS: unit,
         // Electric-C switches share the EQ knob bank in hardware mode `ELECTRIC_C`.
-        knob_row("$ENGINE_PAR_EPP_ELECTRIC_C_SOFT", 1, UNIT_LAW),
-        knob_row("$ENGINE_PAR_EPP_ELECTRIC_C_MEDIUM", 2, UNIT_LAW),
-        knob_row("$ENGINE_PAR_EPP_ELECTRIC_C_TREBLE", 3, UNIT_LAW),
-        knob_row("$ENGINE_PAR_EPP_ELECTRIC_C_BRILLIANT", 5, UNIT_LAW),
-        knob_row("$ENGINE_PAR_EPP_TREMOLO_AMOUNT", 6, UNIT_LAW),
-        knob_row("$ENGINE_PAR_EPP_TREMOLO_WIDTH", 7, UNIT_LAW),
-        knob_row("$ENGINE_PAR_EPP_TREMOLO_RATE", 8, UNIT_LAW),
-        knob_row("$ENGINE_PAR_EPP_TREMOLO_RATE_UNIT", 9, RAW_LAW),
-        knob_row("$ENGINE_PAR_EPP_MONO", 10, RAW_LAW),
-        knob_row("$ENGINE_PAR_EPP_DRIVE_MODE", 11, RAW_LAW),
-        knob_row("$ENGINE_PAR_EPP_EQ_MODE", 12, RAW_LAW),
-        knob_row("$ENGINE_PAR_EPP_TREMOLO_MODE", 13, RAW_LAW),
-        knob_row("$ENGINE_PAR_EPP_TREMOLO_WAVE", 14, RAW_LAW),
-    ]
+        1 => ELECTRIC_C_SOFT: unit,
+        2 => ELECTRIC_C_MEDIUM: unit,
+        3 => ELECTRIC_C_TREBLE: unit,
+        5 => ELECTRIC_C_BRILLIANT: unit,
+        6 => TREMOLO_AMOUNT: unit,
+        7 => TREMOLO_WIDTH: unit,
+        8 => TREMOLO_RATE: unit,
+        9 => TREMOLO_RATE_UNIT: raw,
+        10 => MONO: raw,
+        11 => DRIVE_MODE: raw,
+        12 => EQ_MODE: raw,
+        13 => TREMOLO_MODE: raw,
+        14 => TREMOLO_WAVE: raw,
+    )
+    .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ksp_sync_unit_decodes_abs_and_musical_divisions() {
+        let mut params = model(INIT).saved.to_vec();
+        // $NI_SYNC_UNIT_ABS = 0 -> free-running Hz rate (never Beats(0.0)).
+        params[9] = 0.0;
+        let ir::EffectKind::EpPreamps(free) = MODULE.build_kind(&params).unwrap() else {
+            panic!("expected EpPreamps");
+        };
+        assert!(matches!(free.trem_rate, ir::Rate::Hz(hz) if hz > 0.3));
+
+        // $NI_SYNC_UNIT_QUARTER = 9 -> 1.0 beat; $NI_SYNC_UNIT_EIGHTH = 12 -> 0.5 beat.
+        params[9] = 9.0;
+        let ir::EffectKind::EpPreamps(qtr) = MODULE.build_kind(&params).unwrap() else {
+            panic!("expected EpPreamps");
+        };
+        assert_eq!(qtr.trem_rate, ir::Rate::Beats(1.0));
+
+        params[9] = 12.0;
+        let ir::EffectKind::EpPreamps(eighth) = MODULE.build_kind(&params).unwrap() else {
+            panic!("expected EpPreamps");
+        };
+        assert_eq!(eighth.trem_rate, ir::Rate::Beats(0.5));
+
+        // Saved synced state roundtrips cleanly through `model` -> `MODULE.build`.
+        let synced = EpPreamps {
+            trem_sync_flag: true,
+            trem_rate_unit_beats: 0.5,
+            ..INIT
+        };
+        let km = model(synced);
+        assert_eq!(km.saved[9], 12.0);
+        let ir::EffectKind::EpPreamps(built) = MODULE.build_kind(&km.saved).unwrap() else {
+            panic!("expected EpPreamps");
+        };
+        assert_eq!(built.trem_rate, ir::Rate::Beats(0.5));
+    }
 }

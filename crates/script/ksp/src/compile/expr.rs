@@ -61,7 +61,7 @@ impl<'a> Compiler<'a> {
                 .and_then(|b| self.value_builtin(b, &[], e.span)),
             ExprKind::Call(name, args) => match Builtin::from_name(name) {
                 Some(b) => self.value_builtin(b, args, e.span),
-                None if self.function_names.contains_key(&name.to_ascii_lowercase()) => {
+                None if super::get_ci(&self.function_names, name).is_some() => {
                     Err(Error::new(e.span, "functions return no value"))
                 }
                 None => Err(Error::new(e.span, format!("unknown function {name}"))),
@@ -320,8 +320,10 @@ impl<'a> Compiler<'a> {
             args.get(i)
                 .ok_or_else(|| Error::new(span, "missing argument"))
         };
-        // An array loaded in `on init` is implicitly persistent.
-        if init && matches!(b, Builtin::LoadArray | Builtin::LoadArrayStr) {
+        // An array `load_array` loads in `on init` is implicitly persistent; one
+        // `load_array_str` loads is not (KSP manual, remarks of both), so the
+        // file's contents stand on reload ([`Script::file_arrays`]).
+        if init && b == Builtin::LoadArray {
             let (v, _) = self.named(arg(0)?)?;
             if let Some(var) = self
                 .vars
@@ -331,9 +333,17 @@ impl<'a> Compiler<'a> {
                 var.persistence = Persistence::Snapshot;
             }
         }
+        if init && b == Builtin::LoadArrayStr {
+            let v = self.named(arg(0)?)?.0 as u32;
+            if !self.file_arrays.contains(&v) {
+                self.file_arrays.push(v);
+            }
+        }
         match b {
             Builtin::Exit => {
-                self.emit(Op::Exit);
+                // `exit` inside a `function` returns to its caller; at top level
+                // `Op::Ret` finds an empty call stack and ends the callback.
+                self.emit(Op::Ret);
                 return Ok(None);
             }
             Builtin::Continue => {
@@ -345,24 +355,12 @@ impl<'a> Compiler<'a> {
                 return Ok(None);
             }
             Builtin::Inc | Builtin::Dec => {
-                let target = arg(0)?;
                 let op = if b == Builtin::Inc {
-                    Bin::Add
+                    Op::IAdd
                 } else {
-                    Bin::Sub
+                    Op::ISub
                 };
-                let value = Expr {
-                    span,
-                    kind: ExprKind::Binary(
-                        op,
-                        Box::new(target.clone()),
-                        Box::new(Expr {
-                            span,
-                            kind: ExprKind::Int(1),
-                        }),
-                    ),
-                };
-                self.assign(target, &value)?;
+                self.assign(arg(0)?, Assignment::Update(op))?;
                 return Ok(None);
             }
             Builtin::Wait => {

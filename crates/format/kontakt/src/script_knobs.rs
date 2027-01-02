@@ -438,7 +438,10 @@ pub fn slot_types() -> Vec<ir::SlotType> {
         },
         ty(0, false, 0, None, [].into()),
         ty(7, false, 100, filter, shape_laws(100)),
-        ty(24, true, 24, eq, eq_knobs(&saved).into()),
+        ir::SlotType {
+            model: Some(crate::effects::eq_init_model(&saved)),
+            ..ty(24, true, 24, eq, eq_knobs(&saved).into())
+        },
         ty(19, true, 19, versatile, crate::versatile::knobs().into()),
         ty(13, true, 13, clocked(13), crate::clocked::knobs().into()),
         ty(14, true, 14, clocked(14), crate::clocked::knobs().into()),

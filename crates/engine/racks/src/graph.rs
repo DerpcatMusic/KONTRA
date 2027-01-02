@@ -119,6 +119,14 @@ impl RuntimeNode {
 pub struct GraphRuntime {
     nodes: Box<[RuntimeNode]>,
     order: Box<[usize]>,
+    /// Precompiled CSR lookup `group -> matching GroupInput node indices`.
+    group_node_off: Box<[u32]>,
+    group_node_idx: Box<[usize]>,
+    /// Precompiled ordered indices of all `RuntimeNodeKind::Bus` nodes.
+    bus_nodes: Box<[usize]>,
+    /// Precompiled CSR lookup `bus_index -> matching Output node indices`.
+    output_node_off: Box<[u32]>,
+    output_node_idx: Box<[usize]>,
     /// Preallocated list of node indices whose buffers were dirtied this span (O(dirty) clear).
     dirty_nodes: Box<[usize]>,
     dirty_count: usize,
@@ -263,13 +271,67 @@ impl GraphRuntime {
             .collect::<Vec<_>>()
             .into_boxed_slice();
 
-        let has_group_inputs = nodes
+        let build_csr =
+            |key_of: fn(&RuntimeNodeKind) -> Option<usize>| -> (Box<[u32]>, Box<[usize]>) {
+                let max_k = nodes
+                    .iter()
+                    .filter_map(|n| key_of(&n.kind).map(|k| k + 1))
+                    .max()
+                    .unwrap_or(0);
+                if max_k == 0 {
+                    return (Box::default(), Box::default());
+                }
+                let mut off = vec![0u32; max_k + 1];
+                for n in &nodes {
+                    if let Some(k) = key_of(&n.kind)
+                        && let Some(c) = off.get_mut(k + 1)
+                    {
+                        *c += 1;
+                    }
+                }
+                let mut acc = 0u32;
+                for c in &mut off {
+                    acc += *c;
+                    *c = acc;
+                }
+                let total = off.last().copied().unwrap_or(0) as usize;
+                let mut idxs = vec![0usize; total];
+                let mut cur = off.clone();
+                for (ni, n) in nodes.iter().enumerate() {
+                    if let Some(k) = key_of(&n.kind)
+                        && let Some(pos) = cur.get_mut(k)
+                    {
+                        if let Some(dst) = idxs.get_mut(*pos as usize) {
+                            *dst = ni;
+                        }
+                        *pos += 1;
+                    }
+                }
+                (off.into_boxed_slice(), idxs.into_boxed_slice())
+            };
+        let (group_node_off, group_node_idx) = build_csr(|k| match *k {
+            RuntimeNodeKind::GroupInput { group } => Some(usize::from(group)),
+            _ => None,
+        });
+        let has_group_inputs = !group_node_idx.is_empty();
+        let bus_nodes: Box<[usize]> = nodes
             .iter()
-            .any(|n| matches!(n.kind, RuntimeNodeKind::GroupInput { .. }));
+            .enumerate()
+            .filter_map(|(i, n)| matches!(n.kind, RuntimeNodeKind::Bus { .. }).then_some(i))
+            .collect();
+        let (output_node_off, output_node_idx) = build_csr(|k| match *k {
+            RuntimeNodeKind::Output { bus_index } => Some(usize::from(bus_index)),
+            _ => None,
+        });
         let dirty_nodes = vec![0usize; nodes.len()].into_boxed_slice();
         Self {
             nodes,
             order,
+            group_node_off,
+            group_node_idx,
+            bus_nodes,
+            output_node_off,
+            output_node_idx,
             dirty_nodes,
             dirty_count: 0,
             max_frames,
@@ -363,15 +425,20 @@ impl GraphRuntime {
         if !has_audio(src) {
             return;
         }
-        for idx in 0..self.nodes.len() {
-            let became_dirty = if let Some(node) = self.nodes.get_mut(idx)
-                && let RuntimeNodeKind::GroupInput { group: g } = node.kind
-                && g == group
-            {
-                node.write_audio(src, 1.0, false, len)
-            } else {
-                false
+        let g = usize::from(group);
+        let (Some(&start), Some(&end)) =
+            (self.group_node_off.get(g), self.group_node_off.get(g + 1))
+        else {
+            return;
+        };
+        for pos in start as usize..end as usize {
+            let Some(&idx) = self.group_node_idx.get(pos) else {
+                continue;
             };
+            let became_dirty = self
+                .nodes
+                .get_mut(idx)
+                .is_some_and(|node| node.write_audio(src, 1.0, false, len));
             if became_dirty {
                 self.record_dirty(idx);
             }
@@ -387,32 +454,27 @@ impl GraphRuntime {
             return false;
         };
         let nonzero = has_audio(src);
-        let mut seen_bus = 0usize;
-        for idx in 0..self.nodes.len() {
-            let is_bus = self
-                .nodes
-                .get(idx)
-                .is_some_and(|n| matches!(n.kind, RuntimeNodeKind::Bus { .. }));
-            if is_bus {
-                if seen_bus == bus_index {
-                    if nonzero
-                        && let Some(node) = self.nodes.get_mut(idx)
-                        && node.write_audio(src, 1.0, false, len)
-                    {
-                        self.record_dirty(idx);
-                    }
-                    return true;
-                }
-                seen_bus += 1;
+        if let Some(&idx) = self.bus_nodes.get(bus_index) {
+            if nonzero
+                && let Some(node) = self.nodes.get_mut(idx)
+                && node.write_audio(src, 1.0, false, len)
+            {
+                self.record_dirty(idx);
             }
+            return true;
         }
+        let (Some(&start), Some(&end)) = (
+            self.output_node_off.get(bus_index),
+            self.output_node_off.get(bus_index + 1),
+        ) else {
+            return false;
+        };
         let mut delivered = false;
-        for idx in 0..self.nodes.len() {
-            let matches_out = self.nodes.get(idx).is_some_and(|n| {
-                matches!(n.kind, RuntimeNodeKind::Output { bus_index: i } if usize::from(i) == bus_index)
-                    && n.buffer.len() >= len
-            });
-            if matches_out {
+        for pos in start as usize..end as usize {
+            let Some(&idx) = self.output_node_idx.get(pos) else {
+                continue;
+            };
+            if self.nodes.get(idx).is_some_and(|n| n.buffer.len() >= len) {
                 if nonzero
                     && let Some(node) = self.nodes.get_mut(idx)
                     && node.write_audio(src, 1.0, false, len)
@@ -446,7 +508,7 @@ impl GraphRuntime {
                 let bus = *bus;
                 if let Some(b) = buses.as_mut() {
                     bus::run(b.buses, bus, b.live, b.taps, b.rate, len);
-                    self.route_bus(idx, b.buses.get(bus), len);
+                    self.route_bus(idx, b.buses.get(bus), len, outputs);
                 }
                 continue;
             }
@@ -633,7 +695,13 @@ impl GraphRuntime {
     /// Instrument bus node `idx`'s output along its edges. Its sends to other
     /// instrument buses already ran (with their fader taps and modulated
     /// levels, in [`bus::run`]): those edges only order the graph.
-    fn route_bus(&mut self, idx: usize, bus: Option<&BusState>, len: usize) {
+    fn route_bus(
+        &mut self,
+        idx: usize,
+        bus: Option<&BusState>,
+        len: usize,
+        outputs: &mut [&mut [[f32; 2]]],
+    ) {
         let Some(mix) = bus.and_then(|b| b.mix.get(..len)) else {
             return;
         };
@@ -650,6 +718,19 @@ impl GraphRuntime {
                 continue;
             };
             if gain == 0.0 {
+                continue;
+            }
+            if !sidechain
+                && let Some(dst) = self.nodes.get(to)
+                && let RuntimeNodeKind::Output { bus_index } = dst.kind
+                && dst.edges.is_empty()
+            {
+                if let Some(out) = outputs
+                    .get_mut(usize::from(bus_index))
+                    .and_then(|slice| slice.get_mut(..len))
+                {
+                    add_stereo(out, mix, gain);
+                }
                 continue;
             }
             let became_dirty = if let Some(dst) = self.nodes.get_mut(to)

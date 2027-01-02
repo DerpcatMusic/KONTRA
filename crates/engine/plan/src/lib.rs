@@ -20,8 +20,8 @@ mod zones;
 pub use engine_pars::{EnginePar, EnginePars};
 pub use route::held_time;
 pub use script::{
-    Callbacks, CcLink, Controls, Holder, KnobModPlan, LookPars, ParLaw, ParRead, ParWrite, Recall,
-    Saved, ScriptPlan,
+    Callbacks, CcLink, Controls, Executable, Holder, KnobModPlan, LookPars, ParLaw, ParRead,
+    ParWrite, Recall, Saved, ScriptPlan,
 };
 pub use soa::{SavedZoneDesc, ZoneMatch, ZonePlay, ZoneTable};
 pub use zone_index::ZoneIndex;
@@ -1647,8 +1647,10 @@ impl Plan {
             .unwrap_or(u8::MAX)
     }
 
-    /// Adds a script after the last one, in its instrument's next free slot.
-    pub fn push_script(&mut self, script: ScriptPlan) {
+    /// Adds a script after the last one, at `place` (the instrument of the
+    /// chain and the slot there), or else in the last one's instrument, in
+    /// its next free slot.
+    pub fn push_script(&mut self, script: ScriptPlan, place: Option<(u8, u8)>) {
         let count = u8::try_from(self.scripts.len()).unwrap_or(u8::MAX);
         let next = count.checked_sub(1).map_or((0, 0), |last| {
             let of = self.script_place(last).0;
@@ -1659,9 +1661,20 @@ impl Plan {
         });
         self.script_places = (0..count)
             .map(|i| self.script_place(i))
-            .chain([next])
+            .chain([place.unwrap_or(next)])
             .collect();
         self.scripts.push(script);
+    }
+
+    /// The script `slot` means to a caller (its script, whether a callback
+    /// runs): a callback counts its instrument's slots, the rack counts
+    /// places in [`Self::scripts`]. The caller's own for a negative one.
+    #[must_use]
+    pub fn script_at(&self, slot: i32, (own, in_callback): (u8, bool)) -> u8 {
+        if in_callback {
+            return self.script_index(slot, own);
+        }
+        u8::try_from(slot).unwrap_or(own)
     }
 
     fn script_place(&self, index: u8) -> (u8, u8) {

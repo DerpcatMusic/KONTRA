@@ -117,7 +117,7 @@ impl UviModule {
         (self.attrs.iter())
             .map(|a| {
                 Ok(if a.flag {
-                    f32::from(u8::from(flag(node, a.name)))
+                    kontra_format::math::bool_to_f32(flag(node, a.name))
                 } else {
                     num(node, a.name, f64::from(a.default))? as f32
                 })
@@ -264,7 +264,7 @@ pub(super) fn p(v: &[f32], i: usize, def: f32) -> f32 {
 
 #[inline]
 pub(super) fn db_lin(db: f32) -> f32 {
-    10.0_f32.powf(db / 20.0)
+    kontra_format::math::db_to_gain(db)
 }
 
 #[rustfmt::skip]
@@ -366,43 +366,36 @@ pub static THREE_BAND_SHELVES: UviModule = UviModule {
     },
 };
 
-fn digital_eq_report(node: Node, notes: &mut Notes) -> Result<(), String> {
-    for name in ["StereoMode", "Transpose", "KeyTracking", "OverallGain"] {
-        if num(node, name, 0.0)? != 0.0 {
-            notes.add(ir::Impact::Audible, &format!("DigitalEq {name}"), "");
-        }
-    }
-    Ok(())
-}
-
 /// DigitalEq (one 4-band chunk):
-/// `[GainScale, f0, g0, wq0, f1, g1, wq1, f2, g2, wq2, f3, g3, wq3, s0, s1, s2, s3, e0, e1, e2, e3]`
-/// where `wq_i` is octave `Bandwidth` for `Peak` (`s_i == 3`) and `Q` for
-/// `LowShelf`/`HighShelf`/`LowPass`/`HighPass`,
-/// `s_i`: `0 = flat, 1 = LowShelf, 2 = HighShelf, 3 = Peak, 4 = LowPass, 5 = HighPass`,
-/// and `e_i`: `> 0.5` enabled (defaults to enabled when `p.len() == 17`).
+/// `[GainScale, f0, g0, wq0, f1, g1, wq1, f2, g2, wq2, f3, g3, wq3, s0..s3, e0..e3, OverallGain, Transpose]`
+/// where `wq_i` is octave `Bandwidth` for `Peak` (`s_i == 3`) and `Q` for all other shapes,
+/// `s_i`: `0 = flat, 1 = LowShelf, 2 = HighShelf, 3 = Peak, 4 = LowPass, 5 = HighPass, 6 = Notch`,
+/// `e_i`: `> 0.5` enabled (defaults to enabled when `p.len() == 17`),
+/// `OverallGain` (dB, optional slot 21), `Transpose` (semitones, optional slot 22).
 #[rustfmt::skip]
 pub static DIGITAL_EQ: UviModule = UviModule {
-    id: ids::DIGITAL_EQ, tag: "DigitalEq", attrs: &[], report: digital_eq_report,
+    id: ids::DIGITAL_EQ, tag: "DigitalEq", attrs: &[], report: super::digital_eq::report,
     build_effect: |p, current| {
         if p.len() < 17 { return None; }
         let scale = p.first().copied()?;
+        let out_gain = DB_GAIN.eval_unclamped(p.get(21).copied().unwrap_or(0.0));
+        let freq_scale = (p.get(22).copied().unwrap_or(0.0) / 12.0).exp2();
         let make = |i: usize| -> ir::Bell {
             if p.get(17 + i).copied().unwrap_or(1.0) <= 0.5 { return ir::Bell::FLAT; }
             let b = 1 + 3 * i;
-            let (hz, gain, wq) = (p.get(b).copied().unwrap_or(1000.0), p.get(b + 1).copied().unwrap_or(0.0), p.get(b + 2).copied().unwrap_or(1.0));
-            let shape = match p.get(13 + i).copied().unwrap_or(0.0).round() as i32 {
-                1 => ir::Shape::LowShelf, 2 => ir::Shape::HighShelf, 3 => ir::Shape::Peak,
-                4 => ir::Shape::LowPass, 5 => ir::Shape::HighPass, _ => return ir::Bell::FLAT,
-            };
-            let q = match shape {
-                ir::Shape::Peak => { let w = wq.max(1e-3); 1.0 / ((w / 2.0).exp2() - (-w / 2.0).exp2()) }
-                ir::Shape::LowPass | ir::Shape::HighPass => wq.clamp(0.05, 24.0),
-                ir::Shape::LowShelf | ir::Shape::HighShelf => (2.0 * wq * wq).clamp(0.01, 1.0),
-            };
-            ir::Bell { shape, hz: hz.clamp(20.0, 20_000.0), q, gain_db: gain * scale }
+            let (raw_hz, gain, wq) = (p.get(b).copied().unwrap_or(1000.0), p.get(b + 1).copied().unwrap_or(0.0), p.get(b + 2).copied().unwrap_or(1.0));
+            let hz = (raw_hz * freq_scale).clamp(20.0, 20_000.0);
+            match p.get(13 + i).copied().unwrap_or(0.0).round() as i32 {
+                1 => ir::Bell { shape: ir::Shape::LowShelf, hz, q: (2.0 * wq * wq).clamp(0.01, 1.0), gain_db: gain * scale },
+                2 => ir::Bell { shape: ir::Shape::HighShelf, hz, q: (2.0 * wq * wq).clamp(0.01, 1.0), gain_db: gain * scale },
+                3 => { let w = wq.max(1e-3); ir::Bell { shape: ir::Shape::Peak, hz, q: 1.0 / ((w / 2.0).exp2() - (-w / 2.0).exp2()), gain_db: gain * scale } }
+                4 => ir::Bell { shape: ir::Shape::LowPass, hz, q: wq.clamp(0.05, 24.0), gain_db: 0.0 },
+                5 => ir::Bell { shape: ir::Shape::HighPass, hz, q: wq.clamp(0.05, 24.0), gain_db: 0.0 },
+                6 => ir::Bell { shape: ir::Shape::Peak, hz, q: wq.clamp(0.5, 24.0), gain_db: -36.0 },
+                _ => ir::Bell::FLAT,
+            }
         };
-        Some(eff(ir::EffectKind::Eq([make(0), make(1), make(2), make(3)]), current, 1.0, 0.0))
+        Some(eff(ir::EffectKind::Eq([make(0), make(1), make(2), make(3)]), current, out_gain, 0.0))
     },
 };
 
@@ -845,7 +838,6 @@ pub(super) fn decode_model(
     eq_chunk: usize,
     keep_disabled: bool,
 ) -> Option<(ir::KnobModel, Vec<(String, u8)>)> {
-    let val = |attr: &str, default: f64| num(node, attr, default).unwrap_or(default) as f32;
     if let Some(m) = by_tag(node.tag_name().name()).filter(|m| !m.attrs.is_empty()) {
         let mut saved = m.saved(node).ok()?;
         let knobs = saved.len();
@@ -860,96 +852,7 @@ pub(super) fn decode_model(
     }
     match node.tag_name().name() {
         "ParametricEQ" => filters::decode_parametric_eq_model(node, eq_chunk),
-        "DigitalEq" => {
-            let (mut saved, mut map, mut band, mut chunk_has_bands) =
-                ([0.0f32; 21], Vec::new(), 0usize, false);
-            saved[0] = val("GainScale", 1.0);
-            for n in 1..=16u8 {
-                let enabled = flag(node, &format!("Enabled{n}"));
-                if !(enabled
-                    || (keep_disabled && node.attribute(format!("Enabled{n}").as_str()).is_some()))
-                {
-                    continue;
-                }
-                let kind = num(node, &format!("Type{n}"), 6.0).unwrap_or(6.0) as i32;
-                let shape_code = match kind {
-                    0 => 4.0f32,
-                    1 => 5.0,
-                    4 => 1.0,
-                    5 => 2.0,
-                    6 => 3.0,
-                    _ => continue,
-                };
-                const SLOPES: [usize; 8] = [1, 2, 3, 4, 6, 8, 12, 16];
-                let slope = num(node, &format!("Slope{n}"), 0.0).unwrap_or(0.0) as usize;
-                let stages = (SLOPES
-                    .get(slope.min(SLOPES.len() - 1))
-                    .copied()
-                    .unwrap_or(2)
-                    / 2)
-                .max(1);
-                let stage_gain = if matches!(kind, 0 | 1) {
-                    0.0
-                } else {
-                    val(&format!("Gain{n}"), 0.0) / stages as f32
-                };
-                for s in 0..stages {
-                    if band / 4 == eq_chunk {
-                        let (b, base) = (band % 4, 1 + 3 * (band % 4));
-                        chunk_has_bands = true;
-                        if let Some([sf, sg, swq]) = saved.get_mut(base..base + 3) {
-                            *sf = val(&format!("Freq{n}"), 1000.0);
-                            *sg = stage_gain;
-                            let (bw, qn, q_def) = (
-                                format!("Bandwidth{n}"),
-                                format!("Q{n}"),
-                                f64::from(std::f32::consts::FRAC_1_SQRT_2),
-                            );
-                            *swq = if kind != 6 {
-                                val(&qn, q_def)
-                            } else if node.attribute(&*bw).is_some()
-                                || node.attribute(&*qn).is_none()
-                            {
-                                val(&bw, 1.0)
-                            } else {
-                                (2.0 * (0.5 / val(&qn, q_def).clamp(0.05, 24.0)).asinh()
-                                    / std::f32::consts::LN_2)
-                                    .max(1e-3)
-                            };
-                        }
-                        if let Some(slot) = saved.get_mut(13 + b) {
-                            *slot = shape_code;
-                        }
-                        if let Some(slot) = saved.get_mut(17 + b) {
-                            *slot = f32::from(u8::from(enabled));
-                        }
-                        if s == 0
-                            && let Some(idx) = u8::try_from(base).ok()
-                        {
-                            let wq_attr = if kind == 6 {
-                                format!("Bandwidth{n}")
-                            } else {
-                                format!("Q{n}")
-                            };
-                            map.extend([
-                                (format!("Freq{n}"), idx),
-                                (format!("Gain{n}"), idx + 1),
-                                (wq_attr, idx + 2),
-                            ]);
-                            if let Ok(en_idx) = u8::try_from(17 + b) {
-                                map.push((format!("Enabled{n}"), en_idx));
-                            }
-                        }
-                    }
-                    band += 1;
-                }
-            }
-            if !chunk_has_bands {
-                return None;
-            }
-            map.push(("GainScale".to_owned(), 0));
-            Some((DIGITAL_EQ.knob_model(21, &saved), map))
-        }
+        "DigitalEq" => super::digital_eq::decode_model(node, eq_chunk, keep_disabled),
         _ => None,
     }
 }

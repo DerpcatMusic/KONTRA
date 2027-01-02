@@ -22,18 +22,20 @@ fn is_boundary(raw: &[u8], j: usize) -> bool {
         || (prev.is_ascii_digit() != cur.is_ascii_digit() && cur.is_ascii_alphanumeric())
 }
 
-/// Where `word` (lower case) matches best in `raw` / `lower`: its score and
+/// Where `word` (ASCII lower case) matches best in `raw`: its score and
 /// the byte range from its first letter to its last.
-fn anchored(word: &[u8], raw: &[u8], lower: &[u8]) -> Option<(usize, Range<usize>)> {
+fn anchored(word: &[u8], raw: &[u8]) -> Option<(usize, Range<usize>)> {
     let first = *word.first()?;
     let most = (word.len() * 2).max(word.len() + 4);
     let mut best: Option<(usize, Range<usize>)> = None;
-    for start in (0..lower.len()).filter(|&s| lower.get(s) == Some(&first) && is_boundary(raw, s)) {
+    for start in (0..raw.len()).filter(|&s| {
+        raw.get(s).is_some_and(|b| b.to_ascii_lowercase() == first) && is_boundary(raw, s)
+    }) {
         let (mut next, mut prev, mut score) = (start, None::<usize>, 0);
         let mut whole = true;
         for &c in word {
-            let at = (lower.get(next..).unwrap_or_default().iter())
-                .position(|&x| x == c)
+            let at = (raw.get(next..).unwrap_or_default().iter())
+                .position(|&x| x.to_ascii_lowercase() == c)
                 .map(|k| next + k);
             let Some(j) = at.filter(|&j| j - start < most) else {
                 whole = false;
@@ -84,51 +86,45 @@ impl PreparedQuery {
         if self.words.is_empty() {
             return Some(0);
         }
-        let lowered: Vec<String> = texts.iter().map(|t| t.to_ascii_lowercase()).collect();
         let mut total = 0usize;
         for w in &self.words {
             let best = texts
                 .iter()
-                .zip(&lowered)
-                .filter_map(|(raw, lower)| anchored(w, raw.as_bytes(), lower.as_bytes()))
+                .filter_map(|raw| anchored(w, raw.as_bytes()))
                 .map(|(s, _)| s)
                 .max()?;
             total = total.saturating_add(best);
         }
         Some(total)
     }
-
-    #[allow(dead_code)]
-    pub(super) fn found(&self, texts: &[&str]) -> bool {
-        self.score(texts).is_some()
-    }
-}
-
-/// A query's words, lower case.
-fn words(query: &str) -> impl Iterator<Item = String> + '_ {
-    query.split_whitespace().map(str::to_ascii_lowercase)
 }
 
 /// Relevance score when every word of `query` matches one of `texts`; `None`
 /// when any word misses. An empty query matches everything with score `0`.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) fn score(texts: &[&str], query: &str) -> Option<usize> {
     PreparedQuery::new(query).score(texts)
 }
 
 /// Whether every word of `query` is in one of `texts` (no query finds
 /// everything).
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) fn found(texts: &[&str], query: &str) -> bool {
     score(texts, query).is_some()
 }
 
 /// The ranges of `text` the words of `query` match, in order, apart.
 pub(super) fn hits(text: &str, query: &str) -> Vec<Range<usize>> {
-    let lower = text.to_ascii_lowercase();
-    let mut hits: Vec<Range<usize>> = words(query)
-        .filter_map(|w| anchored(w.as_bytes(), text.as_bytes(), lower.as_bytes()).map(|(_, r)| r))
-        .collect();
+    let raw = text.as_bytes();
+    let mut word = Vec::new();
+    let mut hits = Vec::new();
+    for w in query.split_whitespace() {
+        word.clear();
+        word.extend(w.bytes().map(|b| b.to_ascii_lowercase()));
+        if let Some((_, r)) = anchored(&word, raw) {
+            hits.push(r);
+        }
+    }
     hits.sort_unstable_by_key(|r| r.start);
     hits.dedup_by(|b, a| b.start < a.end);
     hits

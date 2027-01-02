@@ -1,4 +1,5 @@
 //! One modulated delay line (an echo, a chorus, a flanger) and one phaser;
+use kontra_dsp_core::math::{fast_pow10_f32, fast_tanh_f32};
 use kontra_dsp_core::{Biquad, DelayLine, Side, high_pass, shelf};
 use moose_dsp::time::coeff;
 use std::borrow::Cow;
@@ -59,6 +60,8 @@ pub struct Settings {
     pub steep_low_cut: bool,
     pub body: Cow<'static, [kontra_law::Section]>,
     pub triangle_s: Option<f32>,
+    /// Sampled transfer curve on the line write, or on the dry input for
+    /// Replika. A single point in Replika specifies the Modern drive amount.
     pub shape: Cow<'static, [f32]>,
     pub noise: [f32; 2],
     pub high_shelf: Option<Shelf>,
@@ -609,7 +612,9 @@ impl ModDelay {
     }
     #[inline(always)]
     fn shape_and_noise(&mut self, line: &mut [f32; 2]) {
-        let has_shape = self.s.shape.len() > 1;
+        // Replika has already shaped the input. Keep noise and the safety
+        // ceiling on the combined line, including the returning feedback.
+        let has_shape = self.replika.is_none() && self.s.shape.len() > 1;
         let [noise_level, noise_power] = self.s.noise;
         if has_shape || noise_level > 0.0 {
             for (v, p) in line.iter_mut().zip(&mut self.power) {
@@ -685,6 +690,15 @@ impl ModDelay {
         let (damping, low_cut) = (self.damping, self.low_cut);
         let (inp_m, fb_m, out_m, direct) =
             (self.s.input, self.s.feedback, self.s.output, self.s.direct);
+        // Modern's first echo follows a dry/driven blend [ref]. Its measured
+        // repeat gain is independent of saturation even for quiet signals.
+        let input_sat = match self.s.shape.as_ref() {
+            &[amount] if amount > 0.0 && amount <= 1.0 => {
+                let drive = fast_pow10_f32(amount);
+                Some((1.0 - amount, amount / drive.sqrt(), drive))
+            }
+            _ => None,
+        };
         let mut at_a = self.at;
         let mut at_b = self.replika.as_ref().map_or(0, |r| r.at_b);
         let mut written = 0.0f32;
@@ -745,7 +759,18 @@ impl ModDelay {
             } else {
                 apply(fb_m, ya)
             };
-            let [in_a, in_b] = apply(inp_m, dry);
+            // A one-sided ping-pong burst produces half the driven channel's
+            // level. Shape each channel before the input matrix sums them.
+            let input = if dry == [0.0; 2] {
+                dry
+            } else if let Some((clean, wet, drive)) = input_sat {
+                dry.map(|x| clean * x + wet * fast_tanh_f32(drive * x))
+            } else if self.s.shape.len() > 1 {
+                dry.map(|x| shaped(&self.s.shape, x))
+            } else {
+                dry
+            };
+            let [in_a, in_b] = apply(inp_m, input);
             let mut line_a = [in_a + feed_back[0], in_b + feed_back[1]];
             self.shape_and_noise(&mut line_a);
             written = written.max(line_a[0].abs()).max(line_a[1].abs());

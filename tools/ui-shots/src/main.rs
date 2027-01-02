@@ -529,26 +529,30 @@ fn lua_page(
     let mut written = 0usize;
     let library = RefCell::new(Library::open(path));
     let meta = |p: &str| library.borrow_mut().meta(p);
-    // As init left it, as the editor reads it.
-    let now = (engine.vm(slot))
-        .and_then(kontra_engine::Vm::own_page)
-        .and_then(|p| p.downcast::<kontra_lua::Ui>().ok());
-    let mut tree = lua::tree(now.as_deref().unwrap_or(page), &meta);
-    let settle = |engine: &mut Engine, tree: &mut kontra_ui_model::Interface| {
+    let settle = |engine: &mut Engine| {
         let mut block = vec![[0f32; 2]; 512];
         for _ in 0..10 {
             engine.process(&mut block, &[]);
         }
+        // A control callback can reposition a layer without changing its
+        // text or value. Read the settled geometry before resolving layout.
+        let now = engine
+            .vm(slot)
+            .and_then(kontra_engine::Vm::own_page)
+            .and_then(|p| p.downcast::<kontra_lua::Ui>().ok());
+        let mut tree = lua::tree(now.as_deref().unwrap_or(page), &meta);
         let mut text = kontra_engine::Text::EMPTY;
         for n in 0..tree.widgets.len() {
             if let Some(look) = engine.widget(slot, n as u32) {
                 let words = engine.widget_text(slot, n as u32, &mut text);
-                lua::apply(tree, n, look, words.then(|| text.as_str()));
+                lua::apply(&mut tree, n, look, words.then(|| text.as_str()));
             }
         }
-        kontra_ui::layout::resolve(tree, 0..tree.widgets.len());
+        let count = tree.widgets.len();
+        kontra_ui::layout::resolve(&mut tree, 0..count);
+        tree
     };
-    settle(engine, &mut tree);
+    let mut tree = settle(engine);
     let untouched = tree.clone();
     let stem = name.replace(['/', ' '], "_");
     if shot(
@@ -581,7 +585,7 @@ fn lua_page(
     let mut moved = String::from("null");
     if let Some((n, knob, top)) = knob {
         engine.set_widget(slot, *n as u32, *top, None);
-        settle(engine, &mut tree);
+        tree = settle(engine);
         let now = tree.widgets.get(*n).and_then(|w| w.value.clone());
         moved = format!("{{\"knob\":{knob:?},\"to\":{top},\"now\":{now:?}}}");
         if shot(

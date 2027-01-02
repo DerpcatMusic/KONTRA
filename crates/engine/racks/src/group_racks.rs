@@ -202,10 +202,9 @@ fn eval_group_cc_source(
     }
 }
 
-/// Evaluates group-invariant CC-modulated `Eq`/`EqPass` slots promoted to a
-/// group's summed rack so live MIDI CC changes and KSP `set_engine_par` edits
-/// stay identical to per-voice evaluation.
-pub fn sync_group_cc_eq(
+/// Apply CC routes once on each active summed group. Read the current unmodulated
+/// slot on every span so script edits and CC changes never compound the gain.
+pub fn sync_group_cc_inserts(
     groups: &[Group],
     behaviour: &kontra_behaviour::Behaviour,
     owner: usize,
@@ -224,42 +223,132 @@ pub fn sync_group_cc_eq(
         let Some(base) = group.inserts.get(slot_idx).and_then(Option::as_ref) else {
             continue;
         };
-        if !is_promoted_mod_eq(group, slot_idx, base) {
+        if let (
+            ir::EffectKind::Sends(levels),
+            Some(ir::Effect {
+                kind: ir::EffectKind::Sends(active),
+                ..
+            }),
+        ) = (&base.kind, slot.as_mut())
+        {
+            *active = *levels;
+            for m in &group.mods {
+                if m.bypass {
+                    continue;
+                }
+                let r = m.route;
+                if let ir::ParamAddr::EffectParam {
+                    insert,
+                    param: ir::EffectParam::SendLevel(send),
+                } = r.target
+                    && usize::from(insert) == slot_idx
+                    && let ir::RouteLaw::Gain(curve) = r.law
+                    && let Some(level) = active.get_mut(usize::from(send))
+                    && let Some(x) = eval_group_cc_source(group, behaviour, r.source)
+                {
+                    *level *= kontra_plan::modulation::fast_curve_gain(curve, r.depth, x);
+                }
+            }
             continue;
         }
-        let mut updated = base.clone();
-        let bells = match &mut updated.kind {
+        if base.bypass {
+            continue;
+        }
+        let base_bells = match &base.kind {
             ir::EffectKind::Eq(b) | ir::EffectKind::EqPass { bands: b, .. } => b,
             _ => continue,
         };
+        let mut moved = false;
+        let mut invariant = true;
         let mut shift = [0.0f32; 4];
         let mut limit = [f32::INFINITY; 4];
         for m in &group.mods {
-            if m.bypass {
-                continue;
-            }
             let r = m.route;
-            if let ir::ParamAddr::EqBandGain { insert, band } = r.target
-                && usize::from(insert) == slot_idx
-            {
-                let lim = match r.law {
-                    ir::RouteLaw::Clamp(l) => l.abs(),
-                    _ => f32::INFINITY,
-                };
-                let input = eval_group_cc_source(group, behaviour, r.source).unwrap_or(0.0);
-                let amount = input * r.depth;
-                if let (Some(s), Some(l)) = (
-                    shift.get_mut(usize::from(band)),
-                    limit.get_mut(usize::from(band)),
-                ) {
-                    (*s, *l) = (*s + amount, l.min(lim));
+            match r.target {
+                ir::ParamAddr::EffectParam { insert, .. } if usize::from(insert) == slot_idx => {
+                    invariant = false;
+                    break;
                 }
+                ir::ParamAddr::EqBandGain { insert, band } if usize::from(insert) == slot_idx => {
+                    if r.smooth_ms != 0.0
+                        || !crate::voice_rack::is_group_invariant_source(group, r.source)
+                    {
+                        invariant = false;
+                        break;
+                    }
+                    if !m.bypass {
+                        moved = true;
+                        let lim = match r.law {
+                            ir::RouteLaw::Clamp(l) => l.abs(),
+                            _ => f32::INFINITY,
+                        };
+                        let input = eval_group_cc_source(group, behaviour, r.source).unwrap_or(0.0);
+                        let amount = input * r.depth;
+                        if let (Some(s), Some(l)) = (
+                            shift.get_mut(usize::from(band)),
+                            limit.get_mut(usize::from(band)),
+                        ) {
+                            (*s, *l) = (*s + amount, l.min(lim));
+                        }
+                    }
+                }
+                _ => {}
             }
         }
-        for ((b, s), l) in bells.iter_mut().zip(shift).zip(limit) {
+        if !invariant || !moved {
+            continue;
+        }
+        let mut next_bells = *base_bells;
+        for ((b, s), l) in next_bells.iter_mut().zip(shift).zip(limit) {
             b.gain_db = (b.gain_db + s).min(l).max(-l);
         }
-        *slot = Some(updated);
+        match (&base.kind, slot.as_mut()) {
+            (
+                ir::EffectKind::Eq(_),
+                Some(ir::Effect {
+                    kind: ir::EffectKind::Eq(active_bells),
+                    bypass,
+                    output,
+                    dry,
+                }),
+            ) => {
+                *active_bells = next_bells;
+                *bypass = base.bypass;
+                *output = base.output;
+                *dry = base.dry;
+            }
+            (
+                ir::EffectKind::EqPass { hp_hz, lp_hz, .. },
+                Some(ir::Effect {
+                    kind:
+                        ir::EffectKind::EqPass {
+                            bands: active_bells,
+                            hp_hz: active_hp,
+                            lp_hz: active_lp,
+                        },
+                    bypass,
+                    output,
+                    dry,
+                }),
+            ) => {
+                *active_bells = next_bells;
+                *active_hp = *hp_hz;
+                *active_lp = *lp_hz;
+                *bypass = base.bypass;
+                *output = base.output;
+                *dry = base.dry;
+            }
+            _ => {
+                let mut updated = base.clone();
+                match &mut updated.kind {
+                    ir::EffectKind::Eq(b) | ir::EffectKind::EqPass { bands: b, .. } => {
+                        *b = next_bells;
+                    }
+                    _ => {}
+                }
+                *slot = Some(updated);
+            }
+        }
     }
 }
 

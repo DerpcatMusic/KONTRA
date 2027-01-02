@@ -255,6 +255,40 @@ pub(crate) fn is_signed(param: &str) -> bool {
     describe(param).is_none_or(|d| d.signed)
 }
 
+/// A Send Levels insert taps the summed group, not an entry in a bus's sends.
+/// The target expressions for 113..=120 imply the same unipolar depth law as
+/// controller volume. The exact response has not been measured against Kontakt.
+/// Limit this path to controllers shared by the entire group.
+pub(crate) fn group_send_route(
+    source: ir::Source,
+    raw: ir::Source,
+    insert: u8,
+    param: &str,
+    intensity: f32,
+) -> Option<ir::ModRoute> {
+    let TargetKind::Send {
+        index,
+        sidechain: false,
+    } = describe(param)?.kind
+    else {
+        return None;
+    };
+    if !matches!(
+        raw,
+        ir::Source::Controller(_) | ir::Source::ControllerFrom { .. }
+    ) {
+        return None;
+    }
+    let target = ir::ParamAddr::EffectParam {
+        insert,
+        param: EP::SendLevel(index),
+    };
+    Some(
+        ir::ModRoute::new(source, target, intensity)
+            .law(ir::RouteLaw::Gain(crate::laws::volume(raw))),
+    )
+}
+
 /// Routes a slot-targeted modulation target (`insert`) into an `ir::ModRoute`
 /// when `model/ir` already provides the destination control.
 pub(crate) fn slot_route(
@@ -450,6 +484,11 @@ pub fn target_route(
     slot: Option<u8>,
     intensity: f32,
 ) -> Option<ir::ModRoute> {
+    if let Some(insert) = slot
+        && param.starts_with("sendLevel")
+    {
+        return group_send_route(source, source, insert, param, intensity);
+    }
     if let Some(ins) = slot
         && let Some(r) = slot_route(source, ins, param, intensity)
     {

@@ -58,7 +58,7 @@ with open(path, 'wb') as output:
 PY
 pkgbuild --root "$stage/payload" --component-plist "$work/components.plist" \
   --scripts "$(dirname "$0")/macos_installer" \
-  --identifier audio.matari.kontra.installer --version "$version" --install-location / \
+  --identifier com.derpcatmusic.kontra.installer --version "$version" --install-location / \
   --ownership recommended "$work/unsigned.pkg"
 productsign --sign "$APPLE_DEVELOPER_ID_INSTALLER" --keychain "$APPLE_SIGNING_KEYCHAIN" \
   --timestamp "$work/unsigned.pkg" "$work/KONTRA.pkg"

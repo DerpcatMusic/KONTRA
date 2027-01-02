@@ -95,22 +95,14 @@ pub(crate) fn wow_flutter(p: [f32; 9]) -> ir::Delay {
 /// knob order (`Kontakt 8.exe` [ref] and
 /// `fx_bite_dirt_freak_wowflutter_twindelay.tsv:88-96`).
 pub(crate) fn saved(version: u16, public: &[u8]) -> Option<([f32; 9], f32)> {
+    use kontra_kontakt_effects::module::{Cursor, bool_f};
     if version != 0x10 || public.len() < 33 {
         return None;
     }
-    let f = |offset: usize| {
-        let bytes = public.get(offset..offset + 4)?.try_into().ok()?;
-        Some(f32::from_le_bytes(bytes)).filter(|v| v.is_finite())
-    };
-    let wow = f(0)?;
-    let flutter = f(4)?;
-    let scrape = f(8)?;
-    let speed = f(12)?;
-    let stereo = f(16)?;
-    let age = f(20)?;
-    let saturation = f(24)?;
-    let gate = f32::from(u8::from(*public.get(28)? != 0));
-    let mix = f(29)?;
+    let mut cur = Cursor::new(public);
+    let [wow, flutter, scrape, speed, stereo, age, saturation] = cur.f32_array()?;
+    let gate = bool_f(cur.bool()?);
+    let mix = cur.f32()?;
     Some((
         [
             wow, flutter, scrape, speed, stereo, age, saturation, gate, mix,

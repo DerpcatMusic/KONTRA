@@ -26,7 +26,9 @@ use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 use moose::core::editor::ClosureBridge;
-use moose_morf::{GpuActiveBackend, MorfEditor, ParentWindow};
+#[cfg(target_os = "linux")]
+use moose_morf::GpuActiveBackend;
+use moose_morf::{MorfEditor, ParentWindow};
 use morf::{Button, Buttons, PointerInput, Rect, Vec2};
 
 use super::views;
@@ -265,15 +267,156 @@ const DEPARTURES: &[(&str, &[&str], &str)] = &[
     ),
 ];
 
+/// Non-sheet views in [`views::cases`] that render the unified 1.5 masthead.
+const MAIN_SHELL_VIEWS: &[&str] = &[
+    "rack",
+    "report",
+    "mixer",
+    "browser-hidden",
+    "part-interface",
+    "part-articulations",
+    "part-mapping",
+    "part-sound",
+    "part-info",
+    "part-scripts",
+    "part-editor",
+    "face-original",
+    "face-kontra",
+    "pick-open",
+    "pick-save",
+];
+
+/// Views that render the active Perform part header on stage.
+const PERFORM_RACK_VIEWS: &[&str] = &[
+    "rack",
+    "mixer",
+    "browser-hidden",
+    "part-interface",
+    "part-articulations",
+    "part-sound",
+    "part-info",
+    "face-original",
+    "face-kontra",
+    "pick-open",
+    "pick-save",
+];
+
+/// Views that enter `Workspace::Edit` and replace the Perform part header with the 4-tool strip.
+const EDIT_WORKSPACE_VIEWS: &[&str] = &["part-mapping", "part-scripts", "part-editor"];
+
+/// Pre-1.5.0 controls genuinely retired from explicit views in the unified Perform|Edit|Mix shell (#1687).
+const RETIRED_1_5: &[(&[&str], &[&str], &str)] = &[
+    (
+        MAIN_SHELL_VIEWS,
+        &["mixer", "midi-thru"],
+        "Unified Perform|Edit|Mix shell (#1687) replaced the header mixer toggle with primary workspace tabs and hid unsupported MIDI Thru",
+    ),
+    (
+        PERFORM_RACK_VIEWS,
+        &[
+            "part-0-fold",
+            "part-0-remove",
+            "part-1-fold",
+            "part-1-preset",
+            "part-1-next",
+            "part-1-channel",
+            "part-1-output",
+            "part-1-pan",
+            "part-1-volume",
+            "part-1-sm-solo",
+            "part-1-sm-mute",
+            "part-1-more",
+            "part-1-remove",
+            "rack-drop",
+        ],
+        "Unified Perform|Edit|Mix shell (#1687) moved fold/remove and multi-part strips into the Parts rail and More menu, rendering one active part on stage by default",
+    ),
+    (
+        EDIT_WORKSPACE_VIEWS,
+        &[
+            "part-0-fold",
+            "part-0-preset",
+            "part-0-next",
+            "part-0-channel",
+            "part-0-output",
+            "part-0-pan",
+            "part-0-volume",
+            "part-0-sm-solo",
+            "part-0-sm-mute",
+            "part-0-more",
+            "part-0-remove",
+            "part-1-fold",
+            "part-1-preset",
+            "part-1-next",
+            "part-1-channel",
+            "part-1-output",
+            "part-1-pan",
+            "part-1-volume",
+            "part-1-sm-solo",
+            "part-1-sm-mute",
+            "part-1-more",
+            "part-1-remove",
+            "rack-drop",
+        ],
+        "Unified Perform|Edit|Mix shell (#1687) replaces the Perform part header row in Workspace::Edit with the compact 4-tool Edit strip",
+    ),
+    (
+        &["report"],
+        &[
+            "search",
+            "browser-scan-machine",
+            "browser-add",
+            "browser-hide",
+            "shelf-All",
+            "shelf-Favorites",
+            "shelf-Recent",
+            "filter",
+            "browser-tiles",
+            "browser-edge",
+        ],
+        "Unified Perform|Edit|Mix shell (#1687) maps Report to Workspace::Health with LeftRail::None for full-width diagnostics",
+    ),
+];
+
+/// Retained pre-1.5.0 controls whose position intentionally changed in #1687.
+/// These still run presence (`ui.rect`) and window containment (`inside`) checks;
+/// only the origin/main centre-delta tolerance check is skipped.
+const MOVED_1_5: &[(&[&str], &[&str], &str)] = &[
+    (
+        MAIN_SHELL_VIEWS,
+        &["browser", "master-level", "keyboard"],
+        "Unified Perform|Edit|Mix shell (#1687) shifted masthead controls around the centered Perform|Edit|Mix tabs",
+    ),
+    (
+        PERFORM_RACK_VIEWS,
+        &["part-0-volume"],
+        "Unified Perform|Edit|Mix shell (#1687) shifted part-0-volume inside the active part header after removing fold/remove buttons",
+    ),
+    (
+        &["report"],
+        &["pitch", "modulation", "keybed"],
+        "Unified Perform|Edit|Mix shell (#1687) expanded the bottom keyboard bar across the full Health viewport width",
+    ),
+];
+
 fn departed(view: &str, id: &str) -> bool {
     DEPARTURES
         .iter()
         .any(|(v, ids, _)| (*v == "*" || *v == view) && ids.contains(&id))
+        || RETIRED_1_5
+            .iter()
+            .any(|(views, ids, _)| views.contains(&view) && ids.contains(&id))
 }
 
-fn has_departure(view: &str) -> bool {
-    DEPARTURES.iter().any(|(v, _, _)| *v == view)
+fn moved_on_purpose(view: &str, id: &str) -> bool {
+    MOVED_1_5
+        .iter()
+        .any(|(views, ids, _)| views.contains(&view) && ids.contains(&id))
 }
+
+/// Views whose entire pre-1.5 reference was replaced by `morf_kit_shell::Shell`
+/// and verified via dedicated replacement checks below.
+const FULLY_REPLACED_VIEWS: &[&str] = &["sheet-settings", "sheet-about"];
 
 /// What the host saw from the editor's param gestures.
 #[derive(Clone, Debug, PartialEq)]
@@ -597,11 +740,18 @@ fn every_view_renders_at_1x_and_2x_and_keeps_origin_mains_controls() {
             );
         }
         let ui = eds[0].ui();
-        let want: Vec<_> = (reference(&case.name).into_iter())
+        let ref_rects = reference(&case.name);
+        if ref_rects.is_empty() {
+            failures.push(format!("{}: no origin/main reference", case.name));
+        }
+        let want: Vec<_> = (ref_rects.into_iter())
             .filter(|(id, r)| inside(*r, window) && !departed(&case.name, id))
             .collect();
-        if want.is_empty() && !has_departure(&case.name) {
-            failures.push(format!("{}: no origin/main reference", case.name));
+        if want.is_empty() && !FULLY_REPLACED_VIEWS.contains(&case.name.as_str()) {
+            failures.push(format!(
+                "{}: no retained origin/main reference controls",
+                case.name
+            ));
         }
         let (mut missing, mut outside, mut moved, mut worst) =
             (Vec::new(), Vec::new(), Vec::new(), 0.0_f32);
@@ -615,6 +765,9 @@ fn every_view_renders_at_1x_and_2x_and_keeps_origin_mains_controls() {
                     "{id}@({:.0},{:.0} {:.0}x{:.0})",
                     r.x, r.y, r.w, r.h
                 ));
+                continue;
+            }
+            if moved_on_purpose(&case.name, id) {
                 continue;
             }
             let (dx, dy) = (centre(r).x - centre(*old).x, centre(r).y - centre(*old).y);
@@ -671,6 +824,39 @@ fn every_view_renders_at_1x_and_2x_and_keeps_origin_mains_controls() {
                         r.x, r.y, r.w, r.h
                     )),
                     None => failures.push(format!("sheet-about: missing {id}")),
+                }
+            }
+        }
+        if MAIN_SHELL_VIEWS.contains(&case.name.as_str()) {
+            for id in [
+                "browser",
+                "parts-rail",
+                "tab-Perform",
+                "tab-Edit",
+                "tab-Mix",
+                "master",
+                "master-level",
+                "keyboard",
+            ] {
+                match ui.rect(id) {
+                    Some(r) if inside(r, window) => {}
+                    Some(r) => failures.push(format!(
+                        "{}: {id}@({:.0},{:.0} {:.0}x{:.0}) outside window {window:?}",
+                        case.name, r.x, r.y, r.w, r.h
+                    )),
+                    None => failures.push(format!("{}: missing {id}", case.name)),
+                }
+            }
+        }
+        if EDIT_WORKSPACE_VIEWS.contains(&case.name.as_str()) {
+            for id in ["ed-0-tabs:0", "ed-0-tabs:1", "ed-0-tabs:2", "ed-0-tabs:3"] {
+                match ui.rect(id) {
+                    Some(r) if inside(r, window) => {}
+                    Some(r) => failures.push(format!(
+                        "{}: {id}@({:.0},{:.0} {:.0}x{:.0}) outside window {window:?}",
+                        case.name, r.x, r.y, r.w, r.h
+                    )),
+                    None => failures.push(format!("{}: missing {id}", case.name)),
                 }
             }
         }
@@ -814,6 +1000,7 @@ fn every_param_control_drives_its_own_param_in_a_gesture_that_begins_and_ends() 
 /// The GPU frame against the CPU frame, per view. A missing adapter skips
 /// the test unless `MORF_REQUIRE_GPU` is set. A frame the encoder could not
 /// take whole is drawn on the CPU: recorded, not compared.
+#[cfg(target_os = "linux")]
 #[test]
 fn every_view_on_the_gpu_matches_the_cpu() {
     let mut h = Harness::open(1.0);

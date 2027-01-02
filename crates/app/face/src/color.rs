@@ -12,27 +12,38 @@ fn argb_to_rgba(argb: u32) -> ui::Rgba {
     }
 }
 
-fn named_argb(lower: &str) -> Option<u32> {
-    match lower {
-        "black" => Some(0xFF00_0000),
-        "white" => Some(0xFFFF_FFFF),
-        "red" => Some(0xFFFF_0000),
-        "darkred" => Some(0xFF8B_0000),
-        "green" => Some(0xFF00_FF00),
-        "darkgreen" => Some(0xFF00_6400),
-        "blue" => Some(0xFF00_00FF),
-        "darkblue" => Some(0xFF00_008B),
-        "yellow" => Some(0xFFFF_FF00),
-        "orange" => Some(0xFFFF_A500),
-        "cyan" => Some(0xFF00_FFFF),
-        "magenta" => Some(0xFFFF_00FF),
-        "purple" => Some(0xFF80_0080),
-        "grey" | "gray" => Some(0xFF80_8080),
-        "darkgrey" | "darkgray" => Some(0xFF40_4040),
-        "lightgrey" | "lightgray" => Some(0xFFD3_D3D3),
-        "transparent" | "none" => Some(0x0000_0000),
-        _ => None,
+const NAMED_COLORS: &[(&str, u32)] = &[
+    ("black", 0xFF00_0000),
+    ("white", 0xFFFF_FFFF),
+    ("red", 0xFFFF_0000),
+    ("darkred", 0xFF8B_0000),
+    ("green", 0xFF00_FF00),
+    ("darkgreen", 0xFF00_6400),
+    ("blue", 0xFF00_00FF),
+    ("darkblue", 0xFF00_008B),
+    ("yellow", 0xFFFF_FF00),
+    ("orange", 0xFFFF_A500),
+    ("cyan", 0xFF00_FFFF),
+    ("magenta", 0xFFFF_00FF),
+    ("purple", 0xFF80_0080),
+    ("grey", 0xFF80_8080),
+    ("gray", 0xFF80_8080),
+    ("darkgrey", 0xFF40_4040),
+    ("darkgray", 0xFF40_4040),
+    ("lightgrey", 0xFFD3_D3D3),
+    ("lightgray", 0xFFD3_D3D3),
+    ("transparent", 0x0000_0000),
+    ("none", 0x0000_0000),
+];
+
+fn named_argb(s: &str) -> Option<u32> {
+    if !(3..=11).contains(&s.len()) || !s.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
     }
+    NAMED_COLORS
+        .iter()
+        .find(|&&(name, _)| s.eq_ignore_ascii_case(name))
+        .map(|&(_, argb)| argb)
 }
 
 fn strip_hex_prefix(s: &str) -> Option<&str> {
@@ -56,7 +67,7 @@ pub fn parse_color(raw: &str) -> Option<ui::Rgba> {
     if s.is_empty() {
         return None;
     }
-    if let Some(argb) = named_argb(&s.to_ascii_lowercase()) {
+    if let Some(argb) = named_argb(s) {
         return Some(argb_to_rgba(argb));
     }
     let hex = strip_hex_prefix(s).unwrap_or(s);
@@ -71,7 +82,7 @@ pub fn parse_color_prefixed(raw: &str) -> Option<ui::Rgba> {
     if s.is_empty() {
         return None;
     }
-    if let Some(argb) = named_argb(&s.to_ascii_lowercase()) {
+    if let Some(argb) = named_argb(s) {
         return Some(argb_to_rgba(argb));
     }
     let hex = strip_hex_prefix(s)?;

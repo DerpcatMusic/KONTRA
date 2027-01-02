@@ -46,26 +46,10 @@ fn synth_zone(
         + num(node, "Pitch", 0.0).unwrap_or(0.0)
         + tune_off;
     ir::Zone {
-        id: 0,
-        mix: Vec::new(),
-        sample: 0,
-        keys: span.keys.0..=span.keys.1,
-        velocities: span.velocities.0..=span.velocities.1,
-        velocity_fade: span.velocity_fade,
-        key_fade: span.key_fade,
-        crossfades: Vec::new(),
-        root: midi_or(node, "BaseNote", 60),
         tune,
         volume_db,
         pan: pan.clamp(-1.0, 1.0),
-        start: 0,
-        end: 0,
-        start_mod: 0,
-        loops: Vec::new(),
-        one_shot: false,
-        reverse: false,
-        slot,
-        envelopes: Vec::new(),
+        ..span.zone(node, slot)
     }
 }
 

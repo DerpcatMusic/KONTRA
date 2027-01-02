@@ -89,7 +89,7 @@ static PNG_DECODES: AtomicUsize = AtomicUsize::new(0);
 static DECODE_FAILURES: AtomicUsize = AtomicUsize::new(0);
 
 /// Maximum number of distinct decode failures retained per [`Pictures`] store.
-const MAX_FAILURES: usize = 256;
+pub const MAX_FAILURES: usize = 256;
 
 /// Whether a picture arrived since the last call.
 pub fn arrived() -> bool {
@@ -314,13 +314,27 @@ struct CachedPathSheet {
 /// or re-hashing raw compressed bytes.
 #[derive(Default)]
 struct PathSheetCache {
-    entries: HashMap<(String, bool), (u64, CachedPathSheet)>,
+    entries_1x: HashMap<String, (u64, CachedPathSheet)>,
+    entries_2x: HashMap<String, (u64, CachedPathSheet)>,
     clock: u64,
 }
 
 impl PathSheetCache {
+    fn bucket_mut(&mut self, want_2x: bool) -> &mut HashMap<String, (u64, CachedPathSheet)> {
+        if want_2x {
+            &mut self.entries_2x
+        } else {
+            &mut self.entries_1x
+        }
+    }
+
     fn get(&mut self, path: &str, want_2x: bool) -> Option<CachedPathSheet> {
-        let entry = self.entries.get_mut(&(path.to_owned(), want_2x))?;
+        let map = if want_2x {
+            &mut self.entries_2x
+        } else {
+            &mut self.entries_1x
+        };
+        let entry = map.get_mut(path)?;
         self.clock = self.clock.wrapping_add(1);
         entry.0 = self.clock;
         Some(entry.1.clone())
@@ -329,27 +343,31 @@ impl PathSheetCache {
     fn insert(&mut self, path: String, want_2x: bool, item: CachedPathSheet) {
         self.clock = self.clock.wrapping_add(1);
         let tick = self.clock;
-        let key = (path, want_2x);
-        if let Some(entry) = self.entries.get_mut(&key) {
+        if let Some(entry) = self.bucket_mut(want_2x).get_mut(&path) {
             *entry = (tick, item);
             return;
         }
-        while self.entries.len() >= PATH_SHEET_CAP {
-            let Some(oldest) = self
-                .entries
+        while self.entries_1x.len() + self.entries_2x.len() >= PATH_SHEET_CAP {
+            let oldest = self
+                .entries_1x
                 .iter()
-                .min_by_key(|(_, (t, _))| *t)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            self.entries.remove(&oldest);
+                .map(|(k, (t, _))| (*t, false, k))
+                .chain(self.entries_2x.iter().map(|(k, (t, _))| (*t, true, k)))
+                .min_by_key(|(t, _, _)| *t)
+                .map(|(_, is_2x, k)| (is_2x, k.clone()));
+            match oldest {
+                Some((is_2x, k)) => {
+                    self.bucket_mut(is_2x).remove(&k);
+                }
+                None => break,
+            }
         }
-        self.entries.insert(key, (tick, item));
+        self.bucket_mut(want_2x).insert(path, (tick, item));
     }
 
     fn invalidate_path(&mut self, path: &str) {
-        self.entries.retain(|(p, _), _| p != path);
+        self.entries_1x.remove(path);
+        self.entries_2x.remove(path);
     }
 }
 
@@ -981,10 +999,13 @@ impl Pictures {
             })
             .map(|(img, _)| img)
             .or_else(|| {
-                self.ready
-                    .iter()
-                    .find(|((a, f, _), img)| *a == asset && *f == frame && img.is_some())
-                    .and_then(|(_, img)| img.as_ref().map(|(i, _)| i))
+                (1..=MAX_SMALL_QUARTERS).find_map(|step| {
+                    let bits = (f32::from(step) * 0.25).to_bits();
+                    self.ready
+                        .get(&(asset, frame, bits))
+                        .and_then(Option::as_ref)
+                        .map(|(i, _)| i)
+                })
             })
             .or_else(|| {
                 self.sized
@@ -1452,7 +1473,19 @@ fn decode_sized(
     target_size: Option<(u32, u32)>,
 ) -> Option<(Image, f32)> {
     let (img, density) = decode_raw(bytes, meta, n, scale, target_size)?;
-    Some((apply_alpha_policy(img, meta.alpha), density))
+    // A static, transparent-white PNG is a blank interaction layer in
+    // some Kontakt libraries, despite a sidecar declaring no alpha (#1641).
+    // Check before forcing opacity, never on a frame cut from a strip.
+    let blank_layer = !meta.alpha
+        && meta.frames == 1
+        && bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        && img
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| *px == [255, 255, 255, 0]);
+    Some((apply_alpha_policy(img, meta.alpha || blank_layer), density))
 }
 
 /// Slices frame `n` out of a decoded RGBA8 sheet according to `meta.frames` and `meta.axis`.
@@ -2990,6 +3023,40 @@ mod tests {
         );
         let b1 = wait_ready(&mut pictures, Some(202), AssetRef(0), "s.png", meta, 1, 1.0);
         assert_eq!(&*b1.rgba, &[0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn kontakt_overlay_preserves_only_a_blank_white_single_frame_png() {
+        let white = [255, 255, 255, 0];
+        let opaque = ImageMeta {
+            alpha: false,
+            ..Default::default()
+        };
+        let pixels = |bytes: &[u8], meta: ImageMeta| {
+            let (image, _) = decode(&png(1, 2, bytes), meta, 0, 1.).expect("PNG frame");
+            image.rgba.to_vec()
+        };
+        assert_eq!(pixels(&white.repeat(2), opaque), white.repeat(2));
+        assert_eq!(
+            pixels(
+                &white.repeat(2),
+                ImageMeta {
+                    frames: 2,
+                    ..opaque
+                }
+            ),
+            vec![255; 4]
+        );
+        for other in [[255, 255, 255, 128], [1, 2, 3, 0]] {
+            let result = pixels(&[white, other].concat(), opaque);
+            assert!(
+                result
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|pixel| pixel.last() == Some(&255))
+            );
+        }
     }
 
     #[test]

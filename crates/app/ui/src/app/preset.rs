@@ -93,12 +93,12 @@ fn stem(folder: &str) -> &str {
 
 pub(super) fn sheet(
     ui: &mut Ui,
+    t: &morf_kit::Tokens,
     app: &mut App,
     part: usize,
     which: Sheet,
     out: &mut Vec<Action>,
 ) -> (&'static str, El) {
-    let t = app.look.kit();
     let (title, verb) = match which {
         Sheet::RenamePreset(_) => ("Rename preset", "Rename"),
         Sheet::DeletePreset(_) => ("Delete preset", "Delete"),
@@ -123,7 +123,7 @@ pub(super) fn sheet(
     let mut submitted = false;
     if matches!(which, Sheet::DeletePreset(_)) {
         items.push(ui::text(
-            &t,
+            t,
             format!("Delete \"{}\"? The file is removed.", app.view.preset_name),
             TextSize::Caption,
             TextTone::Secondary,
@@ -131,7 +131,7 @@ pub(super) fn sheet(
     } else {
         let field = ui::entry(
             ui,
-            &t,
+            t,
             "preset-name",
             "Preset name",
             &mut app.view.preset_name,
@@ -153,7 +153,7 @@ pub(super) fn sheet(
     } else {
         PressTone::Primary
     };
-    let go = ui::press(ui, &t, "preset-go", None, verb, go_tone);
+    let go = ui::press(ui, t, "preset-go", None, verb, go_tone);
     let name = app.view.preset_name.trim().to_owned();
     if (go.changed || submitted) && (verb == "Delete" || !name.is_empty()) {
         let edit = match which {
@@ -167,8 +167,8 @@ pub(super) fn sheet(
     }
     items.push(go.el);
     if let Some(current) = playing_user {
-        let rename = ui::press(ui, &t, "preset-rename", None, "Rename…", PressTone::Quiet);
-        let delete = ui::press(ui, &t, "preset-delete", None, "Delete…", PressTone::Danger);
+        let rename = ui::press(ui, t, "preset-rename", None, "Rename…", PressTone::Quiet);
+        let delete = ui::press(ui, t, "preset-delete", None, "Delete…", PressTone::Danger);
         if rename.changed {
             app.view.sheet = Some(Sheet::RenamePreset(part));
             app.view.preset_name = current;

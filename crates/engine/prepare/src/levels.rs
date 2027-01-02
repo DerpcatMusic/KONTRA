@@ -1,65 +1,132 @@
 //! A wavetable zone's cycles, band-limited at every level a voice may read.
 
+use std::sync::Arc;
+
 use kontra_stream::{Sample, StreamClient};
 use kontra_voice::{CYCLE, LEVELS, Read, SIZE, TOP, Table};
-use moose_dsp::fft::{Complex, real_forward, real_inverse};
+use moose_dsp::fft::{Complex, ComplexToReal, RealToComplex, real_forward, real_inverse};
 
 /// A level whose dropped harmonics all stay under this share of the
 /// cycle's loudest (−90 dB) keeps the next level's frames instead: the two
 /// would differ only below 16-bit noise.
 const QUIET: f32 = 3.16e-5;
+const QUIET_SQ: f32 = QUIET * QUIET;
+const INV_CYCLE: f32 = 1.0 / CYCLE as f32;
 
-/// The table of each whole cycle in `first..end`, read by `read`, at every
-/// level. Level `k` keeps a cycle's harmonics up to
-/// `TOP[k] / 2`, resynthesised at `SIZE[k]` frames; Kontakt builds the same
-/// levels at the same sizes, but keeps them as 16-bit steps of the table's
-/// peak, half its memory. `None` under one cycle in memory.
-pub(crate) fn table(
-    sample: &Sample,
-    client: &StreamClient,
-    (first, end): (u64, u64),
-    read: Read,
-) -> Option<Table> {
-    let cycles = end.checked_sub(first)? / CYCLE;
-    let forward = real_forward::<f32>(CYCLE as usize);
-    let mut frames = vec![[0.0f32; 2]; CYCLE as usize];
+/// Reusable per-thread buffers for one inverse FFT size.
+struct InvScratch {
+    plan: Arc<dyn ComplexToReal<f32>>,
+    bins: Vec<Complex<f32>>,
+    out: Vec<f32>,
+    scratch: Vec<Complex<f32>>,
+}
+
+impl InvScratch {
+    fn new(plan: Arc<dyn ComplexToReal<f32>>) -> Self {
+        let bins = plan.make_input_vec();
+        let out = plan.make_output_vec();
+        let scratch = plan.make_scratch_vec();
+        Self {
+            plan,
+            bins,
+            out,
+            scratch,
+        }
+    }
+
+    fn resynth(
+        &mut self,
+        spectrum: &[Complex<f32>],
+        harmonics: usize,
+        quadrature: bool,
+    ) -> Option<&[f32]> {
+        let keep = (harmonics + 1).min(self.bins.len()).min(spectrum.len());
+        if let (Some(dst), Some(src)) = (self.bins.get_mut(..keep), spectrum.get(..keep)) {
+            if quadrature {
+                for (bin, h) in dst.iter_mut().zip(src) {
+                    // Multiply by -i / CYCLE: (re + i*im) * (-i) = im - i*re.
+                    *bin = Complex::new(h.im * INV_CYCLE, -h.re * INV_CYCLE);
+                }
+            } else {
+                for (bin, h) in dst.iter_mut().zip(src) {
+                    *bin = Complex::new(h.re * INV_CYCLE, h.im * INV_CYCLE);
+                }
+            }
+        }
+        if let Some(rest) = self.bins.get_mut(keep..) {
+            rest.fill(Complex::new(0.0, 0.0));
+        }
+        if let Some(dc) = self.bins.first_mut() {
+            *dc = if quadrature {
+                Complex::new(0.0, 0.0)
+            } else {
+                Complex::new(dc.re, 0.0)
+            };
+        }
+        self.plan
+            .process_with_scratch(&mut self.bins, &mut self.out, &mut self.scratch)
+            .ok()?;
+        Some(&self.out)
+    }
+}
+
+type CycleChunk = (Vec<f32>, Vec<f32>, Vec<(u32, u32)>);
+
+/// Processes a contiguous slice of mono cycle samples (`cycles * CYCLE` floats)
+/// into unquantized `(data, quad, spans)` using cached plans and zero per-level
+/// allocations.
+fn build_chunk(
+    mono: &[f32],
+    forward: &Arc<dyn RealToComplex<f32>>,
+    inv_plans: &[Arc<dyn ComplexToReal<f32>>],
+    plan_for_level: &[usize; LEVELS],
+) -> Option<CycleChunk> {
+    let cycle_len = CYCLE as usize;
+    let n_cycles = mono.len() / cycle_len;
     let mut cycle = forward.make_input_vec();
     let mut spectrum = forward.make_output_vec();
-    let mut data = Vec::new();
-    let mut quad = Vec::new();
-    let mut spans = Vec::with_capacity(cycles as usize * LEVELS);
-    for c in 0..cycles {
-        if sample.read(client, first + c * CYCLE, &mut frames).missing > 0 {
-            return None;
-        }
-        for (x, [l, r]) in cycle.iter_mut().zip(&frames) {
-            *x = (l + r) * 0.5;
-        }
-        forward.process(&mut cycle, &mut spectrum).ok()?;
-        let peak = spectrum
+    let mut fwd_scratch = forward.make_scratch_vec();
+    let mut invs: Vec<InvScratch> = inv_plans
+        .iter()
+        .map(|p| InvScratch::new(Arc::clone(p)))
+        .collect();
+    // Estimate capacity: typical cycles emit ~4 Ki floats across mip levels.
+    let est = n_cycles.saturating_mul(SIZE.iter().map(|&s| s as usize).sum::<usize>() / 2);
+    let mut data = Vec::with_capacity(est);
+    let mut quad = Vec::with_capacity(est);
+    let mut spans = Vec::with_capacity(n_cycles.saturating_mul(LEVELS));
+
+    for chunk in mono.chunks_exact(cycle_len) {
+        cycle.copy_from_slice(chunk);
+        forward
+            .process_with_scratch(&mut cycle, &mut spectrum, &mut fwd_scratch)
+            .ok()?;
+        let peak_sq = spectrum
             .iter()
             .skip(1)
-            .map(|h| h.norm())
-            .fold(0.0, f32::max);
+            .map(Complex::norm_sqr)
+            .fold(0.0f32, f32::max);
+        let quiet_sq = peak_sq * QUIET_SQ;
         // The level last built, its harmonics and where it lies: a level
         // with fewer harmonics shares it within the same canonical `SIZE[k]`
         // while the ones it would drop are quiet. Keeping `span.1 == size`
         // guarantees every cycle in a table has identical span length at each
         // mip level so SIMD morph kernels stay on their equal-length fast path.
         let mut kept: Option<(usize, (u32, u32))> = None;
-        for (&top, &size) in TOP.iter().zip(&SIZE) {
+        for (level, (&top, &size)) in TOP.iter().zip(&SIZE).enumerate() {
             let harmonics = top as usize / 2;
             let quiet = |above: usize| {
-                (spectrum.get(harmonics + 1..=above))
-                    .is_none_or(|band| band.iter().all(|h| h.norm() <= peak * QUIET))
+                spectrum
+                    .get(harmonics + 1..=above)
+                    .is_none_or(|band| band.iter().all(|h| h.norm_sqr() <= quiet_sq))
             };
             let span = match kept {
                 Some((above, span)) if span.1 == size && quiet(above) => span,
                 _ => {
                     let span = (u32::try_from(data.len()).ok()?, size);
-                    let size = size as usize;
-                    data.extend(resynth(&spectrum, (harmonics, size), false)?);
-                    quad.extend(resynth(&spectrum, (harmonics, size), true)?);
+                    let inv = invs.get_mut(*plan_for_level.get(level)?)?;
+                    data.extend_from_slice(inv.resynth(&spectrum, harmonics, false)?);
+                    quad.extend_from_slice(inv.resynth(&spectrum, harmonics, true)?);
                     kept = Some((harmonics, span));
                     span
                 }
@@ -67,14 +134,109 @@ pub(crate) fn table(
             spans.push(span);
         }
     }
+    Some((data, quad, spans))
+}
+
+/// The table of each whole cycle in `first..end`, read by `read`, at every
+/// level. Level `k` keeps a cycle's harmonics up to `TOP[k] / 2`, resynthesised
+/// at `SIZE[k]` frames and stored as 16-bit steps of the table's peak.
+/// `None` under one cycle in memory.
+pub(crate) fn table(
+    sample: &Sample,
+    client: &StreamClient,
+    (first, end): (u64, u64),
+    read: Read,
+) -> Option<Table> {
+    let cycles = usize::try_from(end.checked_sub(first)? / CYCLE).ok()?;
+    let cycle_len = CYCLE as usize;
+    let mut frames = vec![[0.0f32; 2]; cycle_len];
+    let mut mono = vec![0.0f32; cycles.checked_mul(cycle_len)?];
+    for (c, dst) in mono.chunks_exact_mut(cycle_len).enumerate() {
+        if sample
+            .read(client, first + c as u64 * CYCLE, &mut frames)
+            .missing
+            > 0
+        {
+            return None;
+        }
+        for (x, &[l, r]) in dst.iter_mut().zip(&frames) {
+            *x = (l + r) * 0.5;
+        }
+    }
+
+    // Plan the forward FFT and each distinct inverse FFT size once per table
+    // instead of locking the global FFT planner mutex per cycle × level × 2.
+    let forward = real_forward::<f32>(cycle_len);
+    let mut distinct_sizes: Vec<u32> = Vec::with_capacity(LEVELS);
+    let mut inv_plans: Vec<Arc<dyn ComplexToReal<f32>>> = Vec::with_capacity(LEVELS);
+    let mut plan_for_level = [0usize; LEVELS];
+    for (slot, &sz) in plan_for_level.iter_mut().zip(&SIZE) {
+        if let Some(pos) = distinct_sizes.iter().position(|&s| s == sz) {
+            *slot = pos;
+        } else {
+            *slot = distinct_sizes.len();
+            distinct_sizes.push(sz);
+            inv_plans.push(real_inverse::<f32>(sz as usize));
+        }
+    }
+
+    let workers = if cycles >= 8 {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(cycles / 4)
+            .max(1)
+    } else {
+        1
+    };
+
+    let (data, quad, spans) = if workers <= 1 {
+        build_chunk(&mono, &forward, &inv_plans, &plan_for_level)?
+    } else {
+        let cycles_per = cycles.div_ceil(workers);
+        let chunk_floats = cycles_per * cycle_len;
+        let parts: Vec<Option<CycleChunk>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = mono
+                .chunks(chunk_floats)
+                .map(|part| {
+                    let fwd = &forward;
+                    let invs = &inv_plans;
+                    let map = &plan_for_level;
+                    scope.spawn(move || build_chunk(part, fwd, invs, map))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().ok().flatten())
+                .collect()
+        });
+        let total_samples: usize = parts
+            .iter()
+            .map(|p| p.as_ref().map_or(0, |v| v.0.len()))
+            .sum();
+        let mut data = Vec::with_capacity(total_samples);
+        let mut quad = Vec::with_capacity(total_samples);
+        let mut spans = Vec::with_capacity(cycles.saturating_mul(LEVELS));
+        for part in parts {
+            let (d, q, s) = part?;
+            let base = u32::try_from(data.len()).ok()?;
+            for (off, len) in s {
+                spans.push((base.checked_add(off)?, len));
+            }
+            data.extend_from_slice(&d);
+            quad.extend_from_slice(&q);
+        }
+        (data, quad, spans)
+    };
+
     let peak = data
         .iter()
         .chain(&quad)
         .fold(0.0f32, |m, x| m.max(x.abs()))
         .max(f32::MIN_POSITIVE);
-    let steps = |v: &[f32]| {
+    let inv_peak_scale = 32767.0 / peak;
+    let steps = |v: &[f32]| -> Arc<[i16]> {
         v.iter()
-            .map(|x| (x / peak * 32767.0).round() as i16)
+            .map(|&x| (x * inv_peak_scale).round() as i16)
             .collect()
     };
     let mut table = Table::new((steps(&data), peak / 32767.0), spans.into(), read)?;
@@ -82,34 +244,15 @@ pub(crate) fn table(
     Some(table)
 }
 
-/// The harmonics of `spectrum` (a [`CYCLE`]-frame transform) up to
-/// `harmonics`, as one cycle of `size` frames; with `quadrature`, each a
-/// quarter cycle on and no DC.
+#[cfg(test)]
 fn resynth(
     spectrum: &[Complex<f32>],
     (harmonics, size): (usize, usize),
     quadrature: bool,
 ) -> Option<Vec<f32>> {
-    let inverse = real_inverse::<f32>(size);
-    let mut bins = inverse.make_input_vec();
-    let turn = if quadrature {
-        Complex::new(0.0, -1.0)
-    } else {
-        Complex::new(1.0, 0.0)
-    };
-    for (bin, h) in bins.iter_mut().zip(spectrum).take(harmonics + 1) {
-        *bin = h * turn / CYCLE as f32;
-    }
-    if let Some(dc) = bins.first_mut() {
-        *dc = if quadrature {
-            Complex::new(0.0, 0.0)
-        } else {
-            Complex::new(dc.re, 0.0)
-        };
-    }
-    let mut out = inverse.make_output_vec();
-    inverse.process(&mut bins, &mut out).ok()?;
-    Some(out)
+    let mut inv = InvScratch::new(real_inverse::<f32>(size));
+    inv.resynth(spectrum, harmonics, quadrature)
+        .map(<[f32]>::to_vec)
 }
 
 #[cfg(test)]

@@ -69,19 +69,33 @@ pub(crate) struct InstanceStats {
     read_errors: AtomicU64,
     requests_refused: AtomicU64,
     bytes_read: AtomicU64,
+    pinned_bytes_read: AtomicU64,
 }
 
-struct Shared {
-    cache: Cache,
+/// Audio-thread request queue & refusal counter, padded to avoid false sharing
+/// with I/O-thread counters and waker state.
+#[repr(align(128))]
+struct AudioQueue {
     requests: ArrayQueue<Request>,
+    requests_refused: AtomicU64,
+}
+
+/// I/O-thread counters, stop flag, and waker state, isolated on its own cache line pair.
+#[repr(align(128))]
+struct IoState {
     stop: AtomicBool,
     pages_read: AtomicU64,
     read_errors: AtomicU64,
-    requests_refused: AtomicU64,
     bytes_read: AtomicU64,
     outstanding: AtomicU64,
     /// Wakes the I/O scheduler: on a request, and when a read completes.
     wake: Waker,
+}
+
+struct Shared {
+    cache: Cache,
+    audio: AudioQueue,
+    io: IoState,
 }
 
 /// The audio side's handle: reads the cache and queues requests.
@@ -110,22 +124,30 @@ impl StreamClient {
         &self.shared.cache
     }
 
-    pub(crate) fn push(&self, request: Request) -> bool {
-        let pushed = self.shared.requests.push(request).is_ok();
+    #[inline]
+    pub(crate) fn push_no_wake(&self, request: Request) -> bool {
+        let pushed = self.shared.audio.requests.push(request).is_ok();
         if pushed {
-            self.shared.outstanding.fetch_add(1, Ordering::AcqRel);
-            self.shared.wake.wake();
+            self.shared.io.outstanding.fetch_add(1, Ordering::AcqRel);
         } else {
-            self.shared.requests_refused.fetch_add(1, Ordering::Relaxed);
+            self.shared
+                .audio
+                .requests_refused
+                .fetch_add(1, Ordering::Relaxed);
             self.stats.requests_refused.fetch_add(1, Ordering::Relaxed);
         }
         pushed
     }
 
+    #[inline]
+    pub(crate) fn wake(&self) {
+        self.shared.io.wake.wake();
+    }
+
     /// Offline rendering only: waits until every page asked for so far is read.
     pub fn settle(&self, timeout: Duration) -> bool {
         let start = std::time::Instant::now();
-        while self.shared.outstanding.load(Ordering::Acquire) > 0 {
+        while self.shared.io.outstanding.load(Ordering::Acquire) > 0 {
             if start.elapsed() > timeout {
                 return false;
             }
@@ -146,9 +168,11 @@ impl StreamClient {
     }
 }
 
-// A short view can end halfway through a page. Its truncated payload
-// cannot satisfy a longer view at the same file offset.
-type PinnedPages = HashMap<(BlobKey, u64, usize), (Weak<[u8]>, bool)>;
+// Two-level pinned-page table keyed once per `BlobKey` so lookups hash the path
+// once per sample instead of once per page and clone zero `Arc<str>` on cache hits.
+// The inner `(frames, page)` key keeps short views from satisfying longer views.
+type SamplePinnedPages = HashMap<(u64, usize), (Weak<[u8]>, bool)>;
+type PinnedPages = HashMap<BlobKey, SamplePinnedPages>;
 type SharedPages = Arc<Mutex<PinnedPages>>;
 type HeadJob = (Arc<Sample>, Arc<dyn Source>, Range<usize>, BlobKey);
 type Registration = (SampleId, Weak<Sample>, Arc<InstanceStats>);
@@ -176,14 +200,18 @@ impl StoreCore {
         let slots = (config.cache_bytes / slot_bytes.max(1)).max(1);
         let shared = Arc::new(Shared {
             cache: Cache::new(slots, slot_bytes),
-            requests: ArrayQueue::new(config.request_capacity.max(1)),
-            stop: AtomicBool::new(false),
-            pages_read: AtomicU64::new(0),
-            read_errors: AtomicU64::new(0),
-            requests_refused: AtomicU64::new(0),
-            bytes_read: AtomicU64::new(0),
-            outstanding: AtomicU64::new(0),
-            wake: Waker::new(),
+            audio: AudioQueue {
+                requests: ArrayQueue::new(config.request_capacity.max(1)),
+                requests_refused: AtomicU64::new(0),
+            },
+            io: IoState {
+                stop: AtomicBool::new(false),
+                pages_read: AtomicU64::new(0),
+                read_errors: AtomicU64::new(0),
+                bytes_read: AtomicU64::new(0),
+                outstanding: AtomicU64::new(0),
+                wake: Waker::new(),
+            },
         });
         let (registered, registrations) = channel();
         let io = {
@@ -206,7 +234,7 @@ impl StoreCore {
 impl Drop for StoreCore {
     fn drop(&mut self) {
         if let Some(io) = self.io.take() {
-            self.shared.stop.store(true, Ordering::SeqCst);
+            self.shared.io.stop.store(true, Ordering::SeqCst);
             io.thread().unpark();
             let _ = io.join();
         }
@@ -320,9 +348,15 @@ impl Store {
     pub fn pinned_bytes(&self) -> u64 {
         lock(&self.pinned)
             .values()
+            .flat_map(HashMap::values)
             .filter_map(|(page, _)| page.upgrade())
             .map(|page| page.len() as u64)
             .sum()
+    }
+
+    #[must_use]
+    pub fn pinned_bytes_read(&self) -> u64 {
+        self.stats.pinned_bytes_read.load(Ordering::Relaxed)
     }
 
     #[must_use]
@@ -392,32 +426,36 @@ impl Store {
 
     fn load_unique(&mut self, requests: Vec<LoadRequest>) -> Vec<io::Result<Arc<Sample>>> {
         let shared = Arc::clone(&self.pinned);
-        let cold = {
+        // Hold the pinned map lock once across pruning, planning all requests,
+        // and reserving capacity (avoids N lock acquisitions + N*P BlobKey clones).
+        let mut plans: Vec<_> = {
             let mut pinned = lock(&shared);
-            pinned.retain(|_, (page, _)| page.strong_count() > 0);
-            pinned.is_empty()
+            pinned.retain(|_, pages| {
+                pages.retain(|_, (page, _)| page.strong_count() > 0);
+                !pages.is_empty()
+            });
+            let lookup = (!pinned.is_empty()).then_some(&*pinned);
+            let plans: Vec<_> = requests
+                .iter()
+                .map(|r| plan_request(r, self.shift(&r.key.fmt), lookup))
+                .collect();
+            let new_samples = plans
+                .iter()
+                .filter(|p| p.as_ref().is_ok_and(|(_, runs)| !runs.is_empty()))
+                .count();
+            pinned.reserve(new_samples);
+            plans
         };
-        let mut plans: Vec<_> = requests
-            .iter()
-            .map(|r| plan_request(r, self.shift(&r.key.fmt), (!cold).then_some(&shared)))
-            .collect();
-
-        // Reserve once before inserting a batch. Growing the table repeatedly
-        // rehashes long sample paths for every previously inserted page.
-        let additional = plans
-            .iter()
-            .flatten()
-            .flat_map(|(_, runs)| runs)
-            .map(Range::len)
-            .sum();
-        lock(&shared).reserve(additional);
         if self.defer {
             return plans
                 .into_iter()
                 .zip(requests)
                 .map(|(plan, r)| {
                     let (pages, runs) = plan?;
-                    let sample = self.new_sample(&r, pages);
+                    let last_present = pages.iter().rposition(Option::is_some).map_or(0, |i| i + 1);
+                    let last_deferred = runs.iter().map(|run| run.end).max().unwrap_or(0);
+                    let pinned_len = last_present.max(last_deferred);
+                    let sample = self.new_sample(&r, pages, pinned_len);
                     sample.heads_due.store(runs.len() as u32, Ordering::Release);
                     for run in runs {
                         self.deferred.push((
@@ -456,32 +494,42 @@ impl Store {
 
         let lanes = std::thread::available_parallelism().map_or(4, |n| n.get() * 3);
         let progress = self.progress.as_deref();
+        let stats = self.stats.as_ref();
         let read = parallel_for(&jobs, lanes, |(i, run)| {
             let result = requests.get(*i).map_or_else(
                 || Err(io::ErrorKind::InvalidInput.into()),
-                |r| read_run(&*r.source, r.key.fmt, r.frames, run, max_frame_bytes),
+                |r| read_run(&*r.source, r.key.fmt, r.frames, run, max_frame_bytes, stats),
             );
             if let (Some(progress), Ok(pages)) = (progress, &result) {
                 progress.samples(pages.iter().map(|p| p.bytes().len() as u64).sum());
             }
             (*i, run.clone(), result)
         });
-        for (i, run, result) in read {
-            let (Some(Ok((pages, _))), Some(r)) = (plans.get_mut(i), requests.get(i)) else {
-                continue;
-            };
-            match result {
-                Ok(read_pages) => {
-                    for (page, shared_page) in run.zip(read_pages) {
-                        insert_pinned(&self.pinned, &r.key, r.frames, page, &shared_page);
-                        if let Some(cell) = pages.get_mut(page) {
-                            *cell = Some(shared_page);
+        if !read.is_empty() {
+            let mut pinned = lock(&self.pinned);
+            for (i, run, result) in read {
+                let (Some(Ok((pages, _))), Some(r)) = (plans.get_mut(i), requests.get(i)) else {
+                    continue;
+                };
+                match result {
+                    Ok(read_pages) => {
+                        let entry = pinned.entry(r.key.clone()).or_default();
+                        entry.reserve(run.len());
+                        for (page, shared_page) in run.zip(read_pages) {
+                            let blocks = matches!(shared_page, Page::Blocks(_));
+                            entry.insert(
+                                (r.frames, page),
+                                (Arc::downgrade(shared_page.bytes()), blocks),
+                            );
+                            if let Some(cell) = pages.get_mut(page) {
+                                *cell = Some(shared_page);
+                            }
                         }
                     }
-                }
-                Err(e) => {
-                    if let Some(plan) = plans.get_mut(i) {
-                        *plan = Err(e);
+                    Err(e) => {
+                        if let Some(plan) = plans.get_mut(i) {
+                            *plan = Err(e);
+                        }
                     }
                 }
             }
@@ -491,14 +539,21 @@ impl Store {
             .zip(requests)
             .map(|(plan, r)| {
                 let (pages, _) = plan?;
+                let pinned_len = pages.iter().rposition(Option::is_some).map_or(0, |i| i + 1);
                 r.source.loaded();
-                Ok(self.new_sample(&r, pages))
+                Ok(self.new_sample(&r, pages, pinned_len))
             })
             .collect()
     }
 
-    fn new_sample(&self, r: &LoadRequest, pages: Vec<Option<Page>>) -> Arc<Sample> {
+    fn new_sample(
+        &self,
+        r: &LoadRequest,
+        pages: Vec<Option<Page>>,
+        pinned_len: usize,
+    ) -> Arc<Sample> {
         let id = SampleId(self.core.next_id.fetch_add(1, Ordering::Relaxed));
+        let total_pages = pages.len();
         let all_pinned = !self.defer && pages.iter().all(Option::is_some);
         let packing = r.source.packing().cloned();
         let sample = Arc::new(Sample {
@@ -509,10 +564,15 @@ impl Store {
             all_pinned,
             packing,
             source: Arc::clone(&r.source),
-            streamed: (0..pages.len()).map(|_| AtomicU32::new(ABSENT)).collect(),
+            streamed: if all_pinned {
+                Box::new([])
+            } else {
+                (0..total_pages).map(|_| AtomicU32::new(ABSENT)).collect()
+            },
             heads_due: AtomicU32::new(0),
             pinned: pages
                 .into_iter()
+                .take(pinned_len)
                 .map(|p| p.map_or_else(OnceLock::new, OnceLock::from))
                 .collect(),
         });
@@ -540,13 +600,20 @@ impl Store {
             jobs,
             max_frame_bytes: self.core.max_frame_bytes,
             shared: Arc::clone(&self.pinned),
+            stats: Arc::clone(&self.stats),
         })
     }
 }
 
 fn parallel_for<T: Sync, R: Send>(items: &[T], lanes: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    if items.len() == 1 || lanes <= 1 {
+        return items.iter().map(f).collect();
+    }
     let next = AtomicU32::new(0);
-    let workers = lanes.clamp(1, items.len().max(1));
+    let workers = lanes.clamp(1, items.len());
     std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
@@ -575,7 +642,7 @@ fn parallel_for<T: Sync, R: Send>(items: &[T], lanes: usize, f: impl Fn(&T) -> R
 fn plan_request(
     r: &LoadRequest,
     shift: u32,
-    shared: Option<&SharedPages>,
+    shared: Option<&PinnedPages>,
 ) -> io::Result<(Vec<Option<Page>>, Vec<Range<usize>>)> {
     let channels = usize::from(r.key.fmt.channels);
     if channels == 0 || channels > MAX_CHANNELS {
@@ -606,20 +673,17 @@ fn plan_request(
             }
         }
     }
-    if let Some(shared) = shared {
-        let map = lock(shared);
+    if let Some(sample_map) = shared.and_then(|map| map.get(&r.key)) {
         for (page, cell) in pages.iter_mut().enumerate() {
             if wanted.get(page).copied().unwrap_or(false) {
-                *cell = map
-                    .get(&(r.key.clone(), r.frames, page))
-                    .and_then(|(b, blocks)| {
-                        let b = b.upgrade()?;
-                        Some(if *blocks {
-                            Page::Blocks(b)
-                        } else {
-                            Page::Pcm(b)
-                        })
-                    });
+                *cell = sample_map.get(&(r.frames, page)).and_then(|(b, blocks)| {
+                    let b = b.upgrade()?;
+                    Some(if *blocks {
+                        Page::Blocks(b)
+                    } else {
+                        Page::Pcm(b)
+                    })
+                });
             }
         }
     }
@@ -661,14 +725,6 @@ fn estimate_run_bytes(r: &LoadRequest, run: &Range<usize>, max_frame_bytes: usiz
     }
 }
 
-fn insert_pinned(shared: &SharedPages, key: &BlobKey, frames: u64, page: usize, data: &Page) {
-    let blocks = matches!(data, Page::Blocks(_));
-    lock(shared).insert(
-        (key.clone(), frames, page),
-        (Arc::downgrade(data.bytes()), blocks),
-    );
-}
-
 static PINNED_READ: AtomicU64 = AtomicU64::new(0);
 
 #[must_use]
@@ -682,6 +738,7 @@ fn read_run(
     frames: u64,
     run: &Range<usize>,
     max_frame_bytes: usize,
+    stats: &InstanceStats,
 ) -> io::Result<Vec<Page>> {
     let size = 1u64 << page_shift(fmt.bytes_per_frame(), max_frame_bytes);
     let (first, end) = (run.start as u64 * size, (run.end as u64 * size).min(frames));
@@ -692,6 +749,7 @@ fn read_run(
     };
     if let Ok(pages) = &read {
         let bytes = pages.iter().map(|p| p.bytes().len() as u64).sum();
+        stats.pinned_bytes_read.fetch_add(bytes, Ordering::Relaxed);
         PINNED_READ.fetch_add(bytes, Ordering::Relaxed);
     }
     read
@@ -717,6 +775,7 @@ pub struct Heads {
     jobs: Vec<HeadJob>,
     max_frame_bytes: usize,
     shared: SharedPages,
+    stats: Arc<InstanceStats>,
 }
 
 impl Heads {
@@ -728,14 +787,24 @@ impl Heads {
                 sample.frames,
                 run,
                 self.max_frame_bytes,
+                self.stats.as_ref(),
             );
+            let mut installed = Vec::new();
             for (page, data) in run.clone().zip(read.into_iter().flatten()) {
                 let blocks = matches!(data, Page::Blocks(_));
                 let weak = Arc::downgrade(data.bytes());
                 if let Some(cell) = sample.pinned.get(page)
                     && cell.set(data).is_ok()
                 {
-                    lock(&self.shared).insert((key.clone(), sample.frames, page), (weak, blocks));
+                    installed.push((page, weak, blocks));
+                }
+            }
+            if !installed.is_empty() {
+                let mut map = lock(&self.shared);
+                let entry = map.entry(key.clone()).or_default();
+                entry.reserve(installed.len());
+                for (page, weak, blocks) in installed {
+                    entry.insert((sample.frames, page), (weak, blocks));
                 }
             }
             sample.heads_due.fetch_sub(1, Ordering::Release);
@@ -863,7 +932,7 @@ fn serve(
     track_default: bool,
 ) {
     let _coord_guard = DefaultThreadGuard::new(track_default);
-    shared.wake.bind();
+    shared.io.wake.bind();
     // At most READERS reads are in flight, so neither queue ever refuses one.
     let done = ArrayQueue::<Read>::new(READERS);
     let lanes: Vec<Lane> = (0..READERS)
@@ -889,14 +958,14 @@ fn serve(
                             .is_ok();
                         // Never full: one read in flight per lane.
                         let _ = done.push(read);
-                        shared.wake.wake();
+                        shared.io.wake.wake();
                         continue;
                     }
-                    if shared.stop.load(Ordering::Acquire) {
+                    if shared.io.stop.load(Ordering::Acquire) {
                         break;
                     }
                     lane.waker
-                        .sleep(|| !lane.job.is_empty() || shared.stop.load(Ordering::Acquire));
+                        .sleep(|| !lane.job.is_empty() || shared.io.stop.load(Ordering::Acquire));
                 }
             });
             idle.push((reader, vec![0u8; RUN * slot_bytes]));
@@ -985,8 +1054,8 @@ impl<'a> Scheduler<'a> {
         lanes: &[Lane],
         done: &ArrayQueue<Read>,
     ) {
-        while !self.shared.stop.load(Ordering::Acquire) {
-            while let Some(r) = self.shared.requests.pop() {
+        while !self.shared.io.stop.load(Ordering::Acquire) {
+            while let Some(r) = self.shared.audio.requests.pop() {
                 self.queue.push(Reverse((r.due, r.sample.0, r.page)));
             }
             self.samples.register(registrations.try_iter());
@@ -1011,10 +1080,10 @@ impl<'a> Scheduler<'a> {
             // Park until a request is pushed or a read completes: both wake
             // this thread at once, with no polling period.
             let shared = self.shared;
-            shared.wake.sleep(|| {
-                !shared.requests.is_empty()
+            shared.io.wake.sleep(|| {
+                !shared.audio.requests.is_empty()
                     || !done.is_empty()
-                    || shared.stop.load(Ordering::Acquire)
+                    || shared.io.stop.load(Ordering::Acquire)
             });
         }
     }
@@ -1039,7 +1108,7 @@ impl<'a> Scheduler<'a> {
                     .is_some_and(|e| e.load(Ordering::Relaxed) == REQUESTED)
             };
             let Some((sample, stats)) = entry.as_ref().filter(|_| requested(page)) else {
-                self.shared.outstanding.fetch_sub(1, Ordering::AcqRel);
+                self.shared.io.outstanding.fetch_sub(1, Ordering::AcqRel);
                 continue;
             };
             let pages = 1
@@ -1052,7 +1121,7 @@ impl<'a> Scheduler<'a> {
             let frames = (size * pages as u64).min(sample.frames - page as u64 * size);
             let len = frames as usize * sample.fmt.bytes_per_frame();
             if len > buf.len() {
-                self.shared.outstanding.fetch_sub(1, Ordering::AcqRel);
+                self.shared.io.outstanding.fetch_sub(1, Ordering::AcqRel);
                 continue;
             }
             self.flying.insert((id, page), 1);
@@ -1079,7 +1148,10 @@ impl<'a> Scheduler<'a> {
         let data = read.buf.get(..read.len).unwrap_or_default();
         if read.ok {
             let bytes = data.len() as u64;
-            self.shared.bytes_read.fetch_add(bytes, Ordering::Relaxed);
+            self.shared
+                .io
+                .bytes_read
+                .fetch_add(bytes, Ordering::Relaxed);
             read.stats.bytes_read.fetch_add(bytes, Ordering::Relaxed);
         }
         for (p, chunk) in (read.page..read.page + data.len().div_ceil(size)).zip(data.chunks(size))
@@ -1088,7 +1160,7 @@ impl<'a> Scheduler<'a> {
             if let Some(entry) = sample.streamed.get(p) {
                 if !read.ok {
                     let err = u64::from(p == read.page);
-                    self.shared.read_errors.fetch_add(err, Ordering::Relaxed);
+                    self.shared.io.read_errors.fetch_add(err, Ordering::Relaxed);
                     read.stats.read_errors.fetch_add(err, Ordering::Relaxed);
                     entry.store(ABSENT, Ordering::Release);
                 } else {
@@ -1112,13 +1184,16 @@ impl<'a> Scheduler<'a> {
                     if let Some(owner) = self.owners.get_mut(victim as usize) {
                         *owner = Some((Arc::downgrade(sample), p));
                     }
-                    self.shared.pages_read.fetch_add(1, Ordering::Relaxed);
+                    self.shared.io.pages_read.fetch_add(1, Ordering::Relaxed);
                     read.stats.pages_read.fetch_add(1, Ordering::Relaxed);
                 }
             }
             // Publish completion only after the page is resident and stats are updated so
             // `StreamClient::settle` observes both the cache write and the updated entry.
-            self.shared.outstanding.fetch_sub(waiting, Ordering::AcqRel);
+            self.shared
+                .io
+                .outstanding
+                .fetch_sub(waiting, Ordering::AcqRel);
         }
     }
 }

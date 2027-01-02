@@ -142,7 +142,7 @@ pub(super) fn view_original(
     let tab_state_id = format!("part-{n}-ample-orig-tab");
     let mut active_tab = *ui.local::<AmpleTab>(tab_state_id.as_str());
     if apply_original_tab(&mut face.tree, active_tab) {
-        face.gesture.note_tree_change(false);
+        face.gesture.note_tree_change(true);
     }
 
     let pad = if single {
@@ -201,15 +201,17 @@ pub(super) fn view_original(
 
     if !edits.is_empty() {
         input::apply(&mut face.tree, &edits);
-        face.gesture.note_tree_change(false);
+        face.gesture.note_edits(&edits);
     }
     if tab_switched {
         *ui.local::<AmpleTab>(tab_state_id.as_str()) = active_tab;
         apply_original_tab(&mut face.tree, active_tab);
-        face.gesture.note_tree_change(false);
+        face.gesture.note_tree_change(true);
         ui.request_frame();
     }
 
+    // Given back first, so the new index can keep what this one knew.
+    drop(page_index);
     let page_index = face.gesture.sync_index(n, &face.tree, PageRef(0));
     let now_s = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1473,6 +1475,45 @@ mod tests {
             Kind::Canvas(Vec::new()),
         ));
         assert!(is_ample(&tree));
+    }
+
+    /// The frame that switches tab shows the new tab's controls and drops the
+    /// old one's.
+    #[test]
+    fn a_tab_switch_shows_its_own_controls_at_once() {
+        let mut tree = Interface::default();
+        tree.pages.push(Page {
+            size: kontra_ui_model::Size {
+                width: 400.,
+                height: 300.,
+            },
+            ..Page::default()
+        });
+        for (i, name) in ["ample_main_x", "ample_amp_x"].into_iter().enumerate() {
+            let at = Rect::new(10, 10 + 40 * i as i32, 80, 30);
+            let kind = Kind::Button { momentary: false };
+            tree.widgets.push(Widget::new(name, PageRef(0), at, kind));
+        }
+        let mut face = Face {
+            tree,
+            pictures: crate::Pictures::new(Box::new(|_| None)),
+            gesture: input::Gesture::default(),
+            meters: Default::default(),
+        };
+        let (mut ui, mut v, mut out) = (crate::ui(), View::default(), Vec::new());
+        for (tab, shown) in [
+            (AmpleTab::Main, [true, false]),
+            (AmpleTab::Amp, [false, true]),
+        ] {
+            *ui.local::<AmpleTab>("part-0-ample-orig-tab") = tab;
+            let size = morf::prelude::Size::new(400., 300.);
+            ui.begin_frame(morf::Input::default(), size, 1. / 60.);
+            let room = (400., 300.);
+            let el = view_original(&mut ui, &mut face, &[], 0, room, false, &mut v, &mut out);
+            let _ = ui.end_frame(el);
+            let drawn = [0, 1].map(|n| ui.rect(view::surface(0, n)).is_some());
+            assert_eq!(drawn, shown, "{tab:?}");
+        }
     }
 
     #[test]

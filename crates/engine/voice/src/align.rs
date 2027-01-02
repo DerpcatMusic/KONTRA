@@ -9,9 +9,6 @@ pub(crate) const CANDIDATES: usize = SPAN + 2 * RADIUS;
 
 const STRIDE: usize = 2;
 const TAPS: usize = SPAN / STRIDE;
-const LANE: usize = CANDIDATES / STRIDE;
-const COARSE: isize = 4;
-const MARGIN: f32 = 1e-3;
 const SILENT: f32 = 1e-10;
 
 pub(crate) struct Template {
@@ -41,69 +38,14 @@ impl Template {
 /// Best shift in `-radius..=radius` for candidates `sums` (`SPAN + 2*radius`,
 /// nominal at `sums[radius]`), verified at every frame against nominal.
 pub(crate) fn best_shift(template: &Template, sums: &[f32], radius: usize) -> isize {
-    if radius > RADIUS {
-        return 0;
-    }
-    let (mut even, mut odd) = ([0.0f32; LANE], [0.0f32; LANE]);
-    let (pairs, _) = sums.as_chunks::<STRIDE>();
-    let pairs = pairs.get(..LANE).unwrap_or(pairs);
-    for ((e, o), &[a, b]) in even.iter_mut().zip(odd.iter_mut()).zip(pairs) {
-        (*e, *o) = (a, b);
-    }
-    let lanes = [
-        even.get(..pairs.len()).unwrap_or_default(),
-        odd.get(..pairs.len()).unwrap_or_default(),
-    ];
-    let reach = isize::try_from(radius).unwrap_or(0);
-    let score = |shift: isize| -> Option<f32> {
-        let start = usize::try_from(reach + shift).ok()?;
-        let win = lanes
-            .get(start % STRIDE)?
-            .get(start / STRIDE..start / STRIDE + TAPS)?;
-        norm_corr(&template.taps, template.energy, win)
-    };
-    let (mut best, mut best_score) = (0, score(0).unwrap_or(f32::NEG_INFINITY));
-    let mut consider = |shift: isize, best: &mut isize| {
-        if shift.abs() <= reach
-            && let Some(s) = score(shift)
-            && s > best_score + MARGIN
-        {
-            (*best, best_score) = (shift, s);
-        }
-    };
-    for k in (COARSE..=reach).step_by(COARSE as usize) {
-        consider(k, &mut best);
-        consider(-k, &mut best);
-    }
-    let coarse = best;
-    for d in 1..COARSE {
-        consider(coarse + d, &mut best);
-        consider(coarse - d, &mut best);
-    }
-    if best == 0 {
-        return 0;
-    }
-    // Stride-2 aliases near Fs/4; keep the shift only if every frame agrees.
-    let full = |shift: isize| -> Option<f32> {
-        let start = usize::try_from(reach + shift).ok()?;
-        norm_corr(
-            &template.frames,
-            template.frames_energy,
-            sums.get(start..start + SPAN)?,
-        )
-    };
-    let nominal = full(0).unwrap_or(f32::NEG_INFINITY);
-    if full(best).is_some_and(|s| s > nominal + MARGIN) {
-        best
-    } else {
-        0
-    }
-}
-
-#[inline]
-fn norm_corr(a: &[f32], ea: f32, b: &[f32]) -> Option<f32> {
-    let eb = dot(b, b);
-    (eb > SILENT).then(|| dot(a, b) / (ea * eb).sqrt())
+    kontra_dsp_core::simd::wsola_best_shift_128(
+        &template.taps,
+        template.energy,
+        &template.frames,
+        template.frames_energy,
+        sums,
+        radius,
+    )
 }
 
 #[inline]

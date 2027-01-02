@@ -88,29 +88,78 @@ use kontra_voice::{
     Unit, Warp,
 };
 
-const BLOCK: usize = 256;
-const BUDGET_US: f64 = (BLOCK as f64 / RATE as f64) * 1_000_000.0; // 5333.333... us
+const DEFAULT_BLOCK: usize = 256;
 const WARMUP_BLOCKS: usize = 32;
-const MEASURED_BLOCKS: usize = 240;
+const DEFAULT_MEASURED_BLOCKS: usize = 240;
+
+#[derive(Clone, Copy)]
+struct BenchConfig {
+    block: usize,
+    measured_blocks: usize,
+    cold: bool,
+    stage_timing: bool,
+}
+
+impl BenchConfig {
+    fn from_env() -> Self {
+        let block = std::env::var("KONTRA_BENCH_BLOCK")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&b| b >= 64)
+            .unwrap_or(DEFAULT_BLOCK);
+        let measured_blocks = std::env::var("KONTRA_BENCH_ITERS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_MEASURED_BLOCKS);
+        let cold = std::env::var("KONTRA_BENCH_COLD")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let stage_timing = std::env::var("KONTRA_BENCH_STAGE_TIMING")
+            .ok()
+            .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("false"));
+        Self {
+            block,
+            measured_blocks,
+            cold,
+            stage_timing,
+        }
+    }
+
+    fn budget_us(self) -> f64 {
+        (self.block as f64 / f64::from(RATE)) * 1_000_000.0
+    }
+}
 
 struct BenchMetrics {
     name: &'static str,
+    block: usize,
+    budget_us: f64,
     mean_us: f64,
+    p50_us: f64,
     p95_us: f64,
+    p99_us: f64,
     peak_us: f64,
     mean_voices: f64,
     max_voices: usize,
+    voices_sum: usize,
     max_click_boundary: f32,
     max_click_interior: f32,
     peak_amp: f32,
+    rms_l: f64,
+    rms_r: f64,
+    digest_exact: u64,
+    stats: kontra_engine::Stats,
 }
 
 impl BenchMetrics {
     fn print(&self) {
-        let ns_per_frame = (self.mean_us * 1_000.0) / BLOCK as f64;
-        let mean_cpu = (self.mean_us / BUDGET_US) * 100.0;
-        let p95_cpu = (self.p95_us / BUDGET_US) * 100.0;
-        let peak_cpu = (self.peak_us / BUDGET_US) * 100.0;
+        let ns_per_frame = (self.mean_us * 1_000.0) / self.block as f64;
+        let mean_cpu = (self.mean_us / self.budget_us) * 100.0;
+        let p50_cpu = (self.p50_us / self.budget_us) * 100.0;
+        let p95_cpu = (self.p95_us / self.budget_us) * 100.0;
+        let p99_cpu = (self.p99_us / self.budget_us) * 100.0;
+        let peak_cpu = (self.peak_us / self.budget_us) * 100.0;
         let ratio = if self.max_click_interior > 1e-9 {
             self.max_click_boundary / self.max_click_interior
         } else {
@@ -118,18 +167,32 @@ impl BenchMetrics {
         };
         println!(
             "=== {} ===\n  \
-             Mean: {:8.2} us/blk | {:7.1} ns/frame | CPU: {:5.2}% | P95: {:5.2}% | PEAK: {:5.2}%\n  \
-             Voices: mean {:5.1} (max {:3}) | Peak amp: {:.4}\n  \
+             Mean: {:8.2} us | P50: {:8.2} us ({:5.2}%) | P95: {:8.2} us ({:5.2}%) | P99: {:8.2} us ({:5.2}%) | Max: {:8.2} us ({:5.2}%)\n  \
+             Rate: {:7.1} ns/frame | Mean CPU: {:5.2}% | Voices: mean {:5.1} (max {:3}, sum {})\n  \
+             Audio: peak={:.6} rms=({:.6}, {:.6}) digest=0x{:016x} | Stats: stolen={} cut={} missing={}\n  \
              Max Click |y[n]-y[n-1]|: 64f-boundary = {:.6}, interior = {:.6} (ratio = {:.2}x)",
             self.name,
             self.mean_us,
+            self.p50_us,
+            p50_cpu,
+            self.p95_us,
+            p95_cpu,
+            self.p99_us,
+            p99_cpu,
+            self.peak_us,
+            peak_cpu,
             ns_per_frame,
             mean_cpu,
-            p95_cpu,
-            peak_cpu,
             self.mean_voices,
             self.max_voices,
+            self.voices_sum,
             self.peak_amp,
+            self.rms_l,
+            self.rms_r,
+            self.digest_exact,
+            self.stats.voices_stolen,
+            self.stats.voices_cut,
+            self.stats.missing_frames,
             self.max_click_boundary,
             self.max_click_interior,
             ratio,
@@ -349,11 +412,27 @@ fn make_ahdsr() -> Ahdsr {
 )]
 fn run_benchmark(
     name: &'static str,
+    slug: &'static str,
+    cfg: BenchConfig,
     engine: &mut Engine,
     mut block_events: impl FnMut(usize, u64, &mut Vec<Timed<Event>>),
 ) -> BenchMetrics {
-    let mut buf = vec![[0.0_f32; 2]; BLOCK];
+    let block = cfg.block;
+    let measured_blocks = cfg.measured_blocks;
+    let mut buf = vec![[0.0_f32; 2]; block];
     let mut events = Vec::with_capacity(64);
+    // 128 MiB thrash buffer evicts Ryzen X3D's 96 MiB L3 V-Cache between blocks when cold=true.
+    let mut thrash = if cfg.cold {
+        vec![0x5Au8; 128 * 1024 * 1024]
+    } else {
+        Vec::new()
+    };
+    let dump_dir = std::env::var("KONTRA_BENCH_DUMP").ok();
+    let mut dump_bytes = if dump_dir.is_some() {
+        Vec::with_capacity(measured_blocks * block * 8)
+    } else {
+        Vec::new()
+    };
 
     // Warmup blocks to reach steady-state polyphony and fill delay/reverb/convolution pipelines.
     for b in 0..WARMUP_BLOCKS {
@@ -364,27 +443,45 @@ fn run_benchmark(
         black_box(&buf);
     }
 
-    let mut timings_us = Vec::with_capacity(MEASURED_BLOCKS);
+    let mut timings_us = Vec::with_capacity(measured_blocks);
     let mut voices_sum = 0usize;
     let mut max_voices = 0usize;
     let mut max_click_boundary = 0.0_f32;
     let mut max_click_interior = 0.0_f32;
     let mut peak_amp = 0.0_f32;
-    let mut prev = buf[BLOCK - 1];
-    engine.set_stage_timing(true);
+    let mut sum_sq_l = 0.0_f64;
+    let mut sum_sq_r = 0.0_f64;
+    let mut digest_exact: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut prev = buf[block - 1];
+    engine.set_stage_timing(cfg.stage_timing);
     let mut stage_sum = [0u64; 6];
+    let mut thrash_acc: u8 = 0;
 
-    for b in 0..MEASURED_BLOCKS {
+    for b in 0..measured_blocks {
         events.clear();
         let now = engine.now().0;
         block_events(WARMUP_BLOCKS + b, now, &mut events);
 
+        if cfg.cold {
+            let mut acc = thrash_acc;
+            let len = thrash.len();
+            let mut off = (b * 4096) & (len - 1);
+            for _ in 0..(len / 64) {
+                acc = acc.wrapping_add(thrash[off]);
+                thrash[off] = acc;
+                off = (off + 64) & (len - 1);
+            }
+            thrash_acc = black_box(acc);
+        }
+
         let t0 = Instant::now();
         engine.process(&mut buf, &events);
         let elapsed_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
-        let st = engine.last_stage_ns();
-        for k in 0..6 {
-            stage_sum[k] += st[k];
+        if cfg.stage_timing {
+            let st = engine.last_stage_ns();
+            for k in 0..6 {
+                stage_sum[k] += st[k];
+            }
         }
         black_box(&buf);
 
@@ -399,6 +496,24 @@ fn run_benchmark(
                 "{name}: non-finite sample at block {b} frame {i}: {frame:?}"
             );
             peak_amp = peak_amp.max(frame[0].abs()).max(frame[1].abs());
+            sum_sq_l += f64::from(frame[0]) * f64::from(frame[0]);
+            sum_sq_r += f64::from(frame[1]) * f64::from(frame[1]);
+            let bl = if frame[0] == 0.0 {
+                0u32
+            } else {
+                frame[0].to_bits()
+            };
+            let br = if frame[1] == 0.0 {
+                0u32
+            } else {
+                frame[1].to_bits()
+            };
+            digest_exact = (digest_exact ^ u64::from(bl)).wrapping_mul(0x0100_0000_01b3);
+            digest_exact = (digest_exact ^ u64::from(br)).wrapping_mul(0x0100_0000_01b3);
+            if dump_dir.is_some() {
+                dump_bytes.extend_from_slice(&frame[0].to_le_bytes());
+                dump_bytes.extend_from_slice(&frame[1].to_le_bytes());
+            }
             let delta = (frame[0] - prev[0]).abs().max((frame[1] - prev[1]).abs());
             let global_frame = now + i as u64;
             if global_frame.is_multiple_of(64) {
@@ -410,32 +525,52 @@ fn run_benchmark(
         }
     }
 
+    if let Some(dir) = dump_dir {
+        let _ = std::fs::create_dir_all(&dir);
+        let path = format!("{dir}/{slug}_{block}.f32");
+        std::fs::write(&path, &dump_bytes).expect("write parity dump");
+    }
+
     timings_us.sort_by(|a, b| a.total_cmp(b));
-    let mean_us = timings_us.iter().sum::<f64>() / timings_us.len() as f64;
-    let p95_idx = ((timings_us.len() as f64) * 0.95) as usize;
-    let p95_us = timings_us[p95_idx.min(timings_us.len() - 1)];
+    let n = timings_us.len();
+    let mean_us = timings_us.iter().sum::<f64>() / n as f64;
+    let p50_us = timings_us[(n / 2).min(n - 1)];
+    let p95_us = timings_us[((n as f64 * 0.95) as usize).min(n - 1)];
+    let p99_us = timings_us[((n as f64 * 0.99) as usize).min(n - 1)];
     let peak_us = *timings_us.last().unwrap_or(&0.0);
 
-    let mb = MEASURED_BLOCKS as f64;
-    println!(
-        "  [STAGES us/blk] {name}: Script={:.1} Mod={:.1} Voice={:.1} VFx={:.1} Grp/Ch={:.1} Bus/MFx={:.1}",
-        stage_sum[0] as f64 / (mb * 1000.0),
-        stage_sum[1] as f64 / (mb * 1000.0),
-        stage_sum[2] as f64 / (mb * 1000.0),
-        stage_sum[3] as f64 / (mb * 1000.0),
-        stage_sum[4] as f64 / (mb * 1000.0),
-        stage_sum[5] as f64 / (mb * 1000.0),
-    );
+    if cfg.stage_timing {
+        let mb = measured_blocks as f64;
+        println!(
+            "  [STAGES us/blk] {name}: Script={:.1} Mod={:.1} Voice={:.1} VFx={:.1} Grp/Ch={:.1} Bus/MFx={:.1}",
+            stage_sum[0] as f64 / (mb * 1000.0),
+            stage_sum[1] as f64 / (mb * 1000.0),
+            stage_sum[2] as f64 / (mb * 1000.0),
+            stage_sum[3] as f64 / (mb * 1000.0),
+            stage_sum[4] as f64 / (mb * 1000.0),
+            stage_sum[5] as f64 / (mb * 1000.0),
+        );
+    }
+    let total_samples = (measured_blocks * block) as f64;
     BenchMetrics {
         name,
+        block,
+        budget_us: cfg.budget_us(),
         mean_us,
+        p50_us,
         p95_us,
+        p99_us,
         peak_us,
-        mean_voices: voices_sum as f64 / MEASURED_BLOCKS as f64,
+        mean_voices: voices_sum as f64 / measured_blocks as f64,
         max_voices,
+        voices_sum,
         max_click_boundary,
         max_click_interior,
         peak_amp,
+        rms_l: (sum_sq_l / total_samples).sqrt(),
+        rms_r: (sum_sq_r / total_samples).sqrt(),
+        digest_exact,
+        stats: engine.stats(),
     }
 }
 
@@ -450,7 +585,7 @@ fn run_benchmark(
     clippy::indexing_slicing,
     reason = "indexes fixed-size arrays or span-bounded buffers in a hot loop"
 )]
-fn scenario_1_aeria_multi_mic() -> BenchMetrics {
+fn scenario_1_aeria_multi_mic(cfg: BenchConfig) -> BenchMetrics {
     let mut store = Store::new(StoreConfig::DEFAULT).expect("store");
     let mut regions = Vec::with_capacity(6);
     for m in 0..6 {
@@ -575,6 +710,8 @@ fn scenario_1_aeria_multi_mic() -> BenchMetrics {
 
     run_benchmark(
         "Scenario 1: Aeria-like Dense Multi-Mic (264v, 36g, 4 buses)",
+        "s1_aeria",
+        cfg,
         &mut engine,
         |block, now, events| {
             if block == 0 {
@@ -606,7 +743,7 @@ fn scenario_1_aeria_multi_mic() -> BenchMetrics {
     clippy::indexing_slicing,
     reason = "indexes fixed-size arrays or span-bounded buffers in a hot loop"
 )]
-fn scenario_2_afflatus_brass() -> BenchMetrics {
+fn scenario_2_afflatus_brass(cfg: BenchConfig) -> BenchMetrics {
     let mut store = Store::new(StoreConfig::DEFAULT).expect("store");
     let mut regions = Vec::with_capacity(4);
     for m in 0..4 {
@@ -756,6 +893,8 @@ fn scenario_2_afflatus_brass() -> BenchMetrics {
 
     run_benchmark(
         "Scenario 2: Afflatus Brass-like Sustain (192v, 24g, 4 buses + Conv)",
+        "s2_afflatus",
+        cfg,
         &mut engine,
         |block, now, events| {
             if block == 0 {
@@ -776,7 +915,7 @@ fn scenario_2_afflatus_brass() -> BenchMetrics {
 /// 54 voices (18 keys × 3 layers: 2 warped+ModOsc wavetable layers + 1 sample layer),
 /// per-voice LP4 + SallenKey filters, heavy LFO/Env mod on pos/warp/cutoff/gain,
 /// Raum FDN + Choral + Phasis + Replika + Flair chain.
-fn scenario_3_conflux_wavetable_fx() -> BenchMetrics {
+fn scenario_3_conflux_wavetable_fx(cfg: BenchConfig) -> BenchMetrics {
     let mut store = Store::new(StoreConfig::DEFAULT).expect("store");
 
     let wt_read_a = Read {
@@ -1078,6 +1217,8 @@ fn scenario_3_conflux_wavetable_fx() -> BenchMetrics {
 
     run_benchmark(
         "Scenario 3: Conflux-like Wavetable + FX (54v, 2xWT+Sample, 2xFilt, 5xFX)",
+        "s3_conflux",
+        cfg,
         &mut engine,
         |block, now, events| {
             if block == 0 {
@@ -1101,7 +1242,7 @@ fn scenario_3_conflux_wavetable_fx() -> BenchMetrics {
 /// Scenario 4: Note-On Burst & Voice Stealing Stress
 /// Rapid 8-note chords (48 voices/burst) into a 128-voice pool + CC1 sweeps triggering
 /// continuous voice steals & fades.
-fn scenario_4_burst_and_steal_stress() -> BenchMetrics {
+fn scenario_4_burst_and_steal_stress(cfg: BenchConfig) -> BenchMetrics {
     let mut store = Store::new(StoreConfig::DEFAULT).expect("store");
     let mut regions = Vec::with_capacity(6);
     for m in 0..6 {
@@ -1186,6 +1327,8 @@ fn scenario_4_burst_and_steal_stress() -> BenchMetrics {
 
     run_benchmark(
         "Scenario 4: Note-On Burst & Voice Stealing Stress (128v cap, 48v/burst)",
+        "s4_burst",
+        cfg,
         &mut engine,
         |block, now, events| {
             // Rapid CC1 sweep every block.
@@ -1218,19 +1361,30 @@ fn scenario_4_burst_and_steal_stress() -> BenchMetrics {
 }
 
 fn main() {
+    let cfg = BenchConfig::from_env();
+    let filter = std::env::var("KONTRA_BENCH_FILTER").ok();
     println!(
-        "\nKONTRA Full-Engine Realistic Benchmark Suite (48 kHz, {} frames/block, {:.2} us budget, {} measured blocks)\n",
-        BLOCK, BUDGET_US, MEASURED_BLOCKS
+        "\nKONTRA Full-Engine Realistic Benchmark Suite (48 kHz, {} frames/block, {:.2} us budget, {} measured blocks, cold={}, stages={})\n",
+        cfg.block,
+        cfg.budget_us(),
+        cfg.measured_blocks,
+        cfg.cold,
+        cfg.stage_timing,
     );
 
-    let results = [
-        scenario_1_aeria_multi_mic(),
-        scenario_2_afflatus_brass(),
-        scenario_3_conflux_wavetable_fx(),
-        scenario_4_burst_and_steal_stress(),
+    type ScenarioFn = fn(BenchConfig) -> BenchMetrics;
+    let scenarios: [(&str, ScenarioFn); 4] = [
+        ("s1_aeria", scenario_1_aeria_multi_mic),
+        ("s2_afflatus", scenario_2_afflatus_brass),
+        ("s3_conflux", scenario_3_conflux_wavetable_fx),
+        ("s4_burst", scenario_4_burst_and_steal_stress),
     ];
 
-    for r in &results {
+    for (slug, run) in scenarios {
+        if filter.as_deref().is_some_and(|f| !slug.contains(f)) {
+            continue;
+        }
+        let r = run(cfg);
         r.print();
         assert!(
             r.peak_amp > 1e-4,

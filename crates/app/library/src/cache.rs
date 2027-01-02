@@ -74,6 +74,30 @@ impl Cache {
         written
     }
 
+    /// Number of cached metadata entries currently held.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// True when no cached metadata entries are held.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Drops cached entries outside `roots`, marking the cache dirty when any
+    /// out-of-scope entries are removed.
+    pub fn retain_in_scope(&mut self, roots: &[crate::Root]) -> usize {
+        let scope = crate::index::Scope::new(roots);
+        let before = self.entries.len();
+        self.entries
+            .retain(|path, _| scope.contains_descendant(path));
+        let dropped = before - self.entries.len();
+        self.dirty |= dropped > 0;
+        dropped
+    }
+
     /// Drops what the last scan did not touch.
     pub(crate) fn forget_unseen(&mut self) {
         let before = self.entries.len();

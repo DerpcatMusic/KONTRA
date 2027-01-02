@@ -223,6 +223,7 @@ impl Drop for Scope {
     }
 }
 
+#[repr(align(128))]
 struct Arena {
     owner_tid: AtomicU64,
     remote_free: AtomicPtr<RemoteNode>,
@@ -251,21 +252,43 @@ static ARENA: [Arena; ARENAS] = [const {
 static OWNERS: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
 /// Granules registered, to keep [`OWNERS`] at most half full.
 static GRANULES: AtomicUsize = AtomicUsize::new(0);
+/// Inclusive bounds of all registered pool granules, updated with `Release`
+/// before publishing granules so non-arena `System` frees bypass the 256 KiB
+/// [`OWNERS`] hash table in one hot cache-line check.
+static MIN_GRANULE: AtomicU64 = AtomicU64::new(u64::MAX);
+static MAX_GRANULE: AtomicU64 = AtomicU64::new(0);
+
+/// First probe index for granule `g` in [`OWNERS`] (`SLOTS` is a power of two).
+#[inline(always)]
+fn owner_start(g: u64) -> usize {
+    (g.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - SLOTS.trailing_zeros())) as usize
+}
 
 /// The table's slots in the order granule `g` probes them.
 fn slots(g: u64) -> impl Iterator<Item = &'static AtomicU64> {
-    let start = (g.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - SLOTS.trailing_zeros())) as usize;
-    (0..SLOTS).filter_map(move |i| OWNERS.get((start + i) % SLOTS))
+    let start = owner_start(g);
+    let mask = SLOTS - 1;
+    (0..SLOTS).filter_map(move |i| OWNERS.get((start + i) & mask))
 }
 
+#[inline(always)]
 fn granule(at: usize) -> u64 {
     (at >> SHIFT) as u64
 }
 
 /// The arena whose pool holds `p`.
+#[inline]
 fn owner(p: *mut u8) -> Option<&'static Arena> {
     let g = granule(p as usize);
-    for slot in slots(g) {
+    if g < MIN_GRANULE.load(Ordering::Acquire) || g > MAX_GRANULE.load(Ordering::Acquire) {
+        return None;
+    }
+    let start = owner_start(g);
+    let mask = SLOTS - 1;
+    for i in 0..SLOTS {
+        let Some(slot) = OWNERS.get((start + i) & mask) else {
+            break;
+        };
         match slot.load(Ordering::Acquire) {
             0 => return None,
             e if e >> INDEX_BITS == g => return ARENA.get((e & INDEX_MASK) as usize),
@@ -421,6 +444,9 @@ impl Arena {
             return false;
         }
         let first = granule(block.as_ptr() as usize);
+        let last = first.saturating_add((count as u64).saturating_sub(1));
+        MIN_GRANULE.fetch_min(first, Ordering::Release);
+        MAX_GRANULE.fetch_max(last, Ordering::Release);
         for g in (first..).take(count) {
             let entry = g << INDEX_BITS | index as u64;
             // At most half full, so a free slot is always found.
