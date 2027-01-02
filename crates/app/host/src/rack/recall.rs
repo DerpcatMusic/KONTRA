@@ -408,6 +408,7 @@ impl Rack {
         info.sounds = crate::sound::Sounds::new(self.rate, engine.group_sounds());
         info.sounds.revision = revision;
         info.editor_state.clear_for_recall();
+        info.script.level_overrides.clear();
         let mixer_rev = info.mixer.revision + 1;
         // The recalled plan holds what the part loaded with: the player's
         // mixer edits since go over it again.
@@ -427,7 +428,7 @@ impl Rack {
             return;
         };
         let Started {
-            engine,
+            mut engine,
             slots:
                 crate::state::LiveSlots {
                     types: slot_types,
@@ -449,16 +450,22 @@ impl Rack {
         let same = |d: &ir::Diagnostic, n: &ir::Diagnostic| {
             (d.impact, &d.feature) == (n.impact, &n.feature)
         };
-        old.diagnostics
-            .retain(|d| !diagnostics.iter().any(|n| same(d, n)));
+        // Its interface was built anew: an earlier failure no longer stands.
+        old.diagnostics.retain(|d| {
+            d.feature != crate::view::NOT_BUILT && !diagnostics.iter().any(|n| same(d, n))
+        });
         old.diagnostics.extend(diagnostics);
         // Its waveform displays keep the zone samples they show.
         #[cfg(feature = "compat")]
         let view = {
-            let waves = old.view.as_mut().map(|v| std::mem::take(&mut v.waves));
-            view.map(|v| v.with_waves(waves.unwrap_or_default()))
+            let waves = &mut old.editor_state.detached_waves;
+            if let Some(previous) = old.view.as_mut() {
+                *waves = std::mem::take(&mut previous.waves);
+            }
+            view.map(|v| v.with_waves(std::mem::take(waves)))
         };
         old.editor_state.clear_for_recall();
+        old.script.restore_controls(&mut engine);
         let info = Part {
             recall: engine.recall_law(),
             sounds: crate::sound::Sounds::new(self.rate, engine.group_sounds()),
@@ -473,9 +480,17 @@ impl Rack {
             slot_types,
             slot_responses,
             script: ScriptState {
+                tuning: old.script.tuning,
+                direct_macros: old.script.direct_macros,
                 vars: old.script.vars,
                 loaded,
                 slots: old.script.slots,
+                symbols: old.script.symbols,
+                statuses: old.script.statuses,
+                load_summary: old.script.load_summary,
+                missing_files: old.script.missing_files,
+                #[cfg(feature = "compat")]
+                resources: old.script.resources,
                 ..ScriptState::default()
             },
             ..old
@@ -515,17 +530,17 @@ pub(super) fn started(
     let mut engine = Box::new(Engine::new(Arc::new(plan), client.clone(), rate));
     super::requests::init_tables(&mut engine, &client);
     #[cfg(feature = "compat")]
-    let view = {
+    let (view, diagnostics) = {
         let pages: Vec<Option<kontra_lua::Ui>> = faces.iter().map(|_| None).collect();
-        crate::view::View::of(faces, &pages, &engine, path)
+        crate::view::View::of_with_diagnostics(faces, &pages, &engine, path)
     };
     #[cfg(not(feature = "compat"))]
-    let view = crate::view::View::of(&[], &engine, path);
+    let (view, diagnostics) = crate::view::View::of_with_diagnostics(&[], &engine, path);
     Started {
         engine,
         slots,
         view,
-        diagnostics: Vec::new(),
+        diagnostics,
         #[cfg(feature = "compat")]
         snapshot_base: None,
     }

@@ -1076,3 +1076,66 @@ fn zero_gain_pass_bands_roll_off_outside_their_cutoffs() {
         }
     }
 }
+
+#[test]
+fn spring_rack_tracks_tempo_and_mode_across_reset() {
+    use kontra_dsp::reverb::{DelightType, ReverbDelight, ReverbDelightSettings, Space};
+    use kontra_effects::processors::DspUnit;
+    let mut spring = ir::ReverbDelight {
+        verb_on: true,
+        verb_volume: 0.8,
+        volume: 0.75,
+        bass_db: -2.,
+        treble_db: 1.,
+        bright: true,
+        mono: false,
+        trem_on: true,
+        trem_rate: ir::Rate::Beats(0.5),
+        trem_depth: 0.65,
+        trem_sag: 0.2,
+        verb_type: ir::DelightType::SpringA,
+    };
+    let mut settings = ReverbDelightSettings {
+        verb_on: true,
+        verb_volume: 0.8,
+        volume: 0.75,
+        bass_db: -2.,
+        treble_db: 1.,
+        bright: true,
+        mono: false,
+        trem_on: true,
+        trem_speed_hz: 4.,
+        trem_depth: 0.65,
+        trem_sag: 0.2,
+        verb_type: DelightType::SpringA,
+    };
+    let mut direct = ReverbDelight::new(settings, RATE);
+    let effect = wet(ir::EffectKind::ReverbDelight(spring));
+    let Dsp::Wet(mut unit, _) = processor(Some(&effect), RATE, &Responses(&[], &[])) else {
+        panic!("missing spring")
+    };
+    for pass in 0..3 {
+        if pass == 1 {
+            spring.verb_type = ir::DelightType::SpringB;
+            unit.set(&ir::EffectKind::ReverbDelight(spring), 90.);
+            settings.verb_type = DelightType::SpringB;
+            settings.trem_speed_hz = 3.;
+            direct.set(settings);
+        } else if pass == 2 {
+            let DspUnit::Space(space @ Space::Spring(_)) = &mut unit else {
+                panic!("wrong topology")
+            };
+            space.reset();
+            direct.reset();
+        }
+        let mut actual = vec![[0., 0.]; 8192];
+        actual[0] = [0.7, -0.3];
+        let mut expected = actual.clone();
+        direct.process(&mut expected);
+        for block in actual.chunks_mut(127) {
+            unit.process(block);
+        }
+        assert!(actual[512..].iter().flatten().any(|x| x.abs() > 1e-6));
+        assert!(actual == expected, "spring diverged on pass {pass}");
+    }
+}

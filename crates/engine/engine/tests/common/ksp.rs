@@ -9,8 +9,8 @@
 use std::sync::Arc;
 
 use kontra_engine::{
-    Callbacks, Controls, Engine, EnginePar, EnginePars, Group, LookPars, ParLaw, ParRead, ParWrite,
-    Plan, ScriptPlan, Zone, ir,
+    Callbacks, Controls, Engine, EnginePar, EnginePars, Executable, Group, LookPars, ParLaw,
+    ParRead, ParWrite, Plan, ScriptPlan, Zone, ir,
 };
 use kontra_ksp::{CallbackKind, Cells, FIRST_UI_ID, SYMBOL_BASE};
 use kontra_stream::{Store, StoreConfig};
@@ -93,7 +93,7 @@ pub fn compile_plan_with(
     let by_id: Box<[Option<EnginePar>]> = script.symbols.iter().map(|s| map_sym(s)).collect();
 
     ScriptPlan {
-        program: script.program.clone(),
+        executable: Executable::bytecode(script.program.clone()),
         callbacks: Callbacks {
             init: entry(CallbackKind::Init),
             note: entry(CallbackKind::Note),
@@ -151,7 +151,6 @@ pub fn compile_plan_with(
         warp_modes: vec![],
         mod_kinds: vec![],
         knobs: vec![],
-        foreign: None,
         files: None,
         arrays,
         data: vec![],

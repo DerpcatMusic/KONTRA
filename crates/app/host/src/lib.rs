@@ -52,6 +52,8 @@ mod error {
         NoFreePart,
         #[error("multi load failed: {0}")]
         Multi(String),
+        #[error("loading crashed inside KONTRA: {0}")]
+        Crashed(String),
         #[error("a Kontakt snapshot saves over the snapshot its part loaded")]
         NotSnapshotPart,
     }

@@ -100,7 +100,13 @@ pub fn tree(page: &Ui, picture: &dyn Fn(&str) -> Option<ui::ImageMeta>) -> ui::I
         performance: page.performance,
         z_order: ui::ZOrder::SiblingLocal,
         picture_sizing: ui::PictureSizing::PreserveAuthoredRect,
-        stock_skin: ui::StockSkin::None,
+        // Native vector components compose with standard controls. Imported
+        // pages without canvases keep their authored artwork and overlays.
+        stock_skin: if page.widgets.iter().any(|w| !w.paints.is_empty()) {
+            ui::StockSkin::Minimal
+        } else {
+            ui::StockSkin::None
+        },
         text_policy: ui::TextPolicy::FALCON_LUA,
         table_style: ui::TableStyle::UVI,
         ..Default::default()
@@ -431,6 +437,7 @@ fn widget(
         "Label" if prop(w, "editable") == Some("true") => ui::Kind::TextEdit,
         "TextEditor" => ui::Kind::TextEdit,
         "Label" => ui::Kind::Label,
+        "Canvas" => ui::Kind::Canvas(w.paints.clone()),
         "Image" | "SVG" | "Path" => ui::Kind::Image,
         "XY" => ui::Kind::Xy {
             cursors: 1,
@@ -1713,6 +1720,24 @@ impl Page for Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn velocity_component_builds_two_independent_vector_controls() {
+        let script = include_str!("../../../../assets/scripts/velocity.luau");
+        let page = kontra_lua::compile(script, &[], &[]).unwrap().ui;
+        let tree = tree(&page, &|_| None);
+        assert_eq!(tree.widgets.len(), 6);
+        assert_eq!(tree.stock_skin, ui::StockSkin::Minimal);
+        for offset in [0, 3] {
+            assert!(matches!(tree.widgets[offset].kind, ui::Kind::Knob { .. }));
+            for (i, count) in [(offset + 1, 6), (offset + 2, 1)] {
+                let layer = &tree.widgets[i];
+                assert!(matches!(&layer.kind, ui::Kind::Canvas(paints) if paints.len() == count));
+                assert!(!layer.intercepts_mouse);
+            }
+        }
+        assert!(tree.assets.is_empty());
+    }
 
     #[test]
     fn table_range_cells_and_authored_colours_reach_the_page() {

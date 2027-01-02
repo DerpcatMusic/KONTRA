@@ -11,10 +11,12 @@
 
 use std::f32::consts::{PI, TAU};
 
+/// `v` clamped to `lo..=hi`, or `fallback` when not finite (all defaults are in range).
+use kontra_dsp_core::finite_clamp as finite;
 use kontra_stream::{Decoded, Mix, StreamClient};
 use moose_grain::{Grain, GrainSource, Hann, Pool, Rng, Scatter, Scheduler, Shape};
 
-use crate::synth_cores::{soft_clip, svf_step};
+use crate::synth_cores::{next_noise, soft_clip, svf_step};
 use crate::zone::Region;
 
 /// Maximum simultaneously active grains per voice (inline, zero allocation).
@@ -87,15 +89,6 @@ impl Default for GranularSpec {
     }
 }
 
-/// `v` clamped to `lo..=hi`, or `fallback` when not finite.
-fn finite(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
-    if v.is_finite() {
-        v.clamp(lo, hi)
-    } else {
-        fallback
-    }
-}
-
 /// Compact inline DSP state for non-cloud [`GranularMode`] variants.
 #[derive(Clone, Copy, Debug, Default)]
 struct ModeState {
@@ -115,11 +108,7 @@ struct ModeState {
 impl ModeState {
     #[inline(always)]
     fn next_noise(&mut self) -> f32 {
-        self.noise_seed = self
-            .noise_seed
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1);
-        ((self.noise_seed >> 40) as u32) as f32 * (1.0 / 8_388_608.0) - 1.0
+        next_noise(&mut self.noise_seed)
     }
 }
 
@@ -196,34 +185,25 @@ impl Granular {
             return 0;
         }
         let (start_f, end_f) = (region.start, region.end.min(region.sample.frames()));
+        let mut src = PageReader {
+            region,
+            client,
+            mix,
+            decoded,
+            win: scratch_win,
+            start: start_f,
+            end: end_f,
+        };
         match self.spec.mode {
             GranularMode::Cloud => {}
             GranularMode::AdaptiveStretch(_) | GranularMode::SpectralScrub(_) => {
-                let mut src = PageReader {
-                    region,
-                    client,
-                    mix,
-                    decoded,
-                    win: scratch_win,
-                    start: start_f,
-                    end: end_f,
-                };
                 return self.render_ola_mode(&mut src, step, out);
             }
             GranularMode::DualTexture(p) => {
-                let mut src = PageReader {
-                    region,
-                    client,
-                    mix,
-                    decoded,
-                    win: scratch_win,
-                    start: start_f,
-                    end: end_f,
-                };
                 return self.render_dual_texture(&mut src, p, step, out);
             }
         }
-        if end_f.saturating_sub(start_f) < 2 || scratch_win.len() < 4 {
+        if end_f.saturating_sub(start_f) < 2 || src.win.len() < 4 {
             return 0;
         }
 
@@ -260,15 +240,6 @@ impl Granular {
             };
             (Some(grain), interval)
         };
-        let mut src = PageReader {
-            region,
-            client,
-            mix,
-            decoded,
-            win: scratch_win,
-            start: start_f,
-            end: end_f,
-        };
         let (pool, sched) = (&mut self.pool, &mut self.sched);
         match spec.envelope {
             GrainEnvelope::Hann => {
@@ -290,9 +261,7 @@ impl Granular {
     ) -> [f32; 2] {
         let span = src.end.saturating_sub(src.start);
         let abs = step.abs();
-        let bank = (abs > 1.0 + 1e-6)
-            .then(|| crate::resample::SincBank::of(abs))
-            .flatten();
+        let bank = crate::resample::SincBank::above_unity(abs);
         let (before, after) = bank.map_or((1, 2), |b| (b.half, b.padded_frames - b.half));
         if span >= 8
             && let Some(win) = src.win.get_mut(..before + after + 3)
@@ -329,11 +298,7 @@ impl Granular {
         step: f64,
         out: &mut [[f32; 2]],
     ) -> u32 {
-        let sr = if self.output_rate.is_finite() {
-            self.output_rate.clamp(8000.0, 768_000.0)
-        } else {
-            48_000.0
-        };
+        let sr = finite(self.output_rate, 8000.0, 768_000.0, 48_000.0);
         let span = src.end.saturating_sub(src.start).max(1) as f64;
         let pmul =
             2.0_f64.powf(f64::from(finite(self.spec.pitch_semitones, -48.0, 48.0, 0.0)) / 12.0);
@@ -465,11 +430,7 @@ impl Granular {
         step: f64,
         out: &mut [[f32; 2]],
     ) -> u32 {
-        let sr = if self.output_rate.is_finite() {
-            self.output_rate.clamp(8000.0, 768_000.0)
-        } else {
-            48_000.0
-        };
+        let sr = finite(self.output_rate, 8000.0, 768_000.0, 48_000.0);
         let span = src.end.saturating_sub(src.start);
         let span_f = span.max(1) as f64;
         let base_tune =
@@ -648,7 +609,7 @@ impl GrainSource<()> for PageReader<'_> {
 /// Fills `win` with the source frames from `first` on (it may start before
 /// the sample): the region's frames, silence outside `start..end`. Returns
 /// the frames not in memory.
-fn fill_source(
+pub(crate) fn fill_source(
     region: &Region,
     client: &StreamClient,
     mix: Option<&Mix>,
@@ -657,15 +618,11 @@ fn fill_source(
     first: i64,
     win: &mut [[f32; 2]],
 ) -> u32 {
-    let len = win.len();
     let at = |frame: u64| {
-        usize::try_from(
-            i64::try_from(frame)
-                .unwrap_or(i64::MAX)
-                .saturating_sub(first),
-        )
-        .unwrap_or(0)
-        .min(len)
+        let offset = i64::try_from(frame)
+            .unwrap_or(i64::MAX)
+            .saturating_sub(first);
+        usize::try_from(offset).unwrap_or(0).min(win.len())
     };
     let (from, to) = (at(start), at(end));
     let (head, rest) = win.split_at_mut(from);
@@ -691,12 +648,7 @@ pub(crate) fn read_at(
     bank: Option<&crate::resample::SincBank>,
 ) -> [f32; 2] {
     if let Some(bank) = bank {
-        let centre = x.round();
-        return usize::try_from(centre as i64 - bank.half as i64)
-            .ok()
-            .and_then(|from| win.get(from..from + bank.padded_frames))
-            .and_then(|taps| bank.read(taps, x - centre))
-            .unwrap_or([0.0; 2]);
+        return bank.read_at(win, x).unwrap_or([0.0; 2]);
     }
     let b = x.floor();
     let t = (x - b) as f32;
@@ -704,10 +656,7 @@ pub(crate) fn read_at(
         .ok()
         .and_then(|from| win.get(from..from + 4))
     {
-        Some(&[y0, y1, y2, y3]) => [
-            crate::resample::hermite(y0[0], y1[0], y2[0], y3[0], t),
-            crate::resample::hermite(y0[1], y1[1], y2[1], y3[1], t),
-        ],
+        Some(&[y0, y1, y2, y3]) => crate::resample::hermite_stereo(y0, y1, y2, y3, t),
         _ => [0.0; 2],
     }
 }

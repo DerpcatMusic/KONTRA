@@ -180,6 +180,10 @@ pub struct EditLfoLive {
 /// One live group snapshot (100% `Copy`, zero RT allocs).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct EditGroupLive {
+    /// Prepared per-voice units in the eight editable insert slots.
+    pub voice_inserts: u8,
+    /// Slots processed on the group sum, including shared filters.
+    pub sum_inserts: u8,
     pub gain: f32,
     pub pan: f32,
     pub tune: f32,
@@ -1774,6 +1778,8 @@ pub fn snapshot_group_live(g: &Group, active_voices: u16, tempo: f32) -> EditGro
         };
     }
     EditGroupLive {
+        voice_inserts: 0,
+        sum_inserts: 0,
         gain: g.level.gain,
         pan: g.level.pan,
         tune: g.level.tune as f32,

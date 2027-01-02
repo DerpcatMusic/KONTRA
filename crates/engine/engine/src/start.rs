@@ -198,15 +198,43 @@ impl Engine {
                 now: now_secs,
                 ..modulators::Age::START
             };
-            let mut lfo_phase = std::mem::take(&mut self.lfo_phase_scratch);
-            self.lfo_phase_offsets(zone, &n, pre_age, &mut lfo_phase);
+            let group_idx = zone.group as usize;
+            let (
+                has_lfo_phase,
+                has_env_stage,
+                has_start_mod,
+                has_loop_shift,
+                has_zone_mix,
+                has_wavetable,
+            ) = if let Some(g) = self.groups.get(group_idx) {
+                let mod_idx = self.group_mod_index(group_idx, g);
+                (
+                    g.has_mod(mod_bits::LFO_PARAM) && mod_idx.is_none_or(|idx| idx.has_lfo_phase()),
+                    g.has_mod(mod_bits::ENV_STAGE) && mod_idx.is_none_or(|idx| idx.has_env_stage()),
+                    g.has_mod(mod_bits::SAMPLE_START),
+                    g.has_mod(mod_bits::LOOP_SHIFT),
+                    g.has_mod(mod_bits::ZONE_MIX),
+                    g.wavetable.is_some(),
+                )
+            } else {
+                (false, false, false, false, false, false)
+            };
+            let mut lfo_phase = has_lfo_phase.then(|| {
+                let mut lp = std::mem::take(&mut self.lfo_phase_scratch);
+                self.lfo_phase_offsets(zone, &n, pre_age, &mut lp);
+                lp
+            });
             let pre_onset = modulators::Age {
-                lfo_phase: &lfo_phase,
+                lfo_phase: lfo_phase.as_deref().unwrap_or(&[]),
                 ..pre_age
             };
-            let frames = self.start_offset(zone, &n, pre_onset);
+            let frames = if zone.start_mod != 0 && has_start_mod {
+                self.start_offset(zone, &n, pre_onset)
+            } else {
+                0
+            };
             if region.reverse {
-                // Kontakt reverse offset: subtract from end.
+                // Reverse offset subtracts from end.
                 region.end = region
                     .end
                     .saturating_sub(script)
@@ -220,9 +248,13 @@ impl Engine {
                     .clamp(zone.region.start, region.end);
             }
             // A reversed region shifts its mirrored loops the other way.
-            let loop_shift = match self.loop_shift(zone, &n, pre_onset) {
-                [start, length] if region.reverse => [-start, -length],
-                shift => shift,
+            let loop_shift = if has_loop_shift {
+                match self.loop_shift(zone, &n, pre_onset) {
+                    [s, l] if region.reverse => [-s, -l],
+                    shift => shift,
+                }
+            } else {
+                [0.0; 2]
             };
             let start_frame = if region.reverse {
                 zone.region.end.saturating_sub(region.end) as f64
@@ -233,42 +265,61 @@ impl Engine {
                 now: now_secs,
                 ..modulators::Age::at_start(start_frame)
             };
-            // Read first: the onset targets below see the stretched envelopes
-            // and the note-on latched LFO phase offsets.
-            let mut stretch = std::mem::take(&mut self.stretch_scratch);
-            self.stretches(
-                zone,
-                &n,
-                modulators::Age {
-                    lfo_phase: &lfo_phase,
+            // Read first: onset targets see stretched envelopes and note-on LFO phase offsets.
+            let stretch = has_env_stage.then(|| {
+                let mut st = std::mem::take(&mut self.stretch_scratch);
+                let age = modulators::Age {
+                    lfo_phase: lfo_phase.as_deref().unwrap_or(&[]),
                     ..timing_age
-                },
-                &mut stretch,
-            );
+                };
+                self.stretches(zone, &n, age, &mut st);
+                st
+            });
             let onset_base = modulators::Age {
-                stretch: &stretch,
+                stretch: stretch.as_deref().unwrap_or(&[]),
                 ..timing_age
             };
-            self.lfo_phase_offsets(zone, &n, onset_base, &mut lfo_phase);
+            if let Some(lp) = lfo_phase.as_deref_mut() {
+                self.lfo_phase_offsets(zone, &n, onset_base, lp);
+            }
             let onset = modulators::Age {
-                lfo_phase: &lfo_phase,
+                lfo_phase: lfo_phase.as_deref().unwrap_or(&[]),
                 ..onset_base
             };
-            let mix = self.voice_mix(zone, &n, onset);
-            let read = self.voice_read(zone, &n, onset);
+            let mix = (zone.region.mix.is_some() && has_zone_mix)
+                .then(|| self.voice_mix(zone, &n, onset))
+                .flatten();
+            let read = has_wavetable
+                .then(|| self.voice_read_cached(zone, &n, onset, None))
+                .flatten();
             let pan = self.group_pan(zone);
-            let (gain, lag) = self.voice_gain(zone, &n, factor, onset, pan);
-            let (step, bend) = self.step(zone, &n, onset);
-            let (release_base, oscillator, granular, speed) =
-                match self.groups.get(zone.group as usize) {
-                    Some(g) => (
-                        g.envelope.release,
-                        g.oscillator,
-                        g.granular,
-                        g.speed.map_or(1.0, f64::from),
-                    ),
-                    None => (0, None, None, 1.0),
-                };
+            let mut base_step_cache = (f64::NAN, 0.0, 1.0);
+            let (gain_opt, step_opt) = self.voice_gain_and_step_cached(
+                None,
+                true,
+                true,
+                zone,
+                &n,
+                factor,
+                onset,
+                onset,
+                pan,
+                Some(&mut base_step_cache),
+            );
+            let (gain, lag) = gain_opt.unwrap_or((
+                effects::IDENTITY,
+                [kontra_voice::Lag::NONE; kontra_voice::LAGS],
+            ));
+            let (step, bend) = step_opt.unwrap_or((1.0, voice_gain::Bend::NONE));
+            let (release_base, oscillator, granular, speed) = match self.groups.get(group_idx) {
+                Some(g) => (
+                    g.envelope.release,
+                    g.oscillator,
+                    g.granular,
+                    g.speed.map_or(1.0, f64::from),
+                ),
+                None => (0, None, None, 1.0),
+            };
             let start = VoiceStart {
                 region,
                 loop_shift,
@@ -293,14 +344,21 @@ impl Engine {
             if let Some(times) = &mut self.dispatch_ns {
                 filters::add_ns(&mut times[3], slot_start);
             }
-            let Some(i) = slot_index.inspect(|&i| self.live_end = self.live_end.max(i + 1)) else {
+            let Some(i) = slot_index
+                .filter(|&i| i < self.voices.len())
+                .inspect(|&i| self.live_end = self.live_end.max(i + 1))
+            else {
                 std::hint::cold_path();
                 #[cfg(feature = "trace")]
                 if let Some(trace) = &self.trace {
                     trace.routes.finish_onset(None);
                 }
-                self.lfo_phase_scratch = lfo_phase;
-                self.stretch_scratch = stretch;
+                if let Some(lp) = lfo_phase {
+                    self.lfo_phase_scratch = lp;
+                }
+                if let Some(st) = stretch {
+                    self.stretch_scratch = st;
+                }
                 continue;
             };
             #[cfg(feature = "trace")]
@@ -365,12 +423,14 @@ impl Engine {
                             .is_some_and(|z| z.group == zone.group)
                 })
                 .map(|s| kontra_behaviour::source_mode::voice_phase(&s.voice));
-            let source_deltas = self.source_mod_deltas(zone, &n, onset).unwrap_or_default();
-            let base_reverse = zone.region.reverse;
+            let source_deltas = self
+                .groups
+                .get(group_idx)
+                .is_some_and(|g| g.has_mod(mod_bits::SOURCE_PARAM))
+                .then(|| self.source_mod_deltas(zone, &n, onset))
+                .flatten()
+                .unwrap_or_default();
             let Some(slot) = self.voices.get_mut(i) else {
-                std::hint::cold_path();
-                self.lfo_phase_scratch = lfo_phase;
-                self.stretch_scratch = stretch;
                 continue;
             };
             #[cfg(feature = "trace")]
@@ -389,55 +449,50 @@ impl Engine {
                 });
             }
             slot.voice.start(start);
-            let rate_ratio = if zone.sample_rate == self.rate {
+            slot.voice.set_rate_ratio(if zone.sample_rate == self.rate {
                 1.0
             } else {
                 f64::from(zone.sample_rate) / f64::from(self.rate)
+            });
+            let (g_lfos, g_envs, g_has_chaos) = if let Some(g) = self.groups.get(group_idx) {
+                crate::refresh::apply_slot_source_mode_with(
+                    slot,
+                    zone,
+                    g,
+                    &self.extras,
+                    self.tempo,
+                    self.rate,
+                    Some(note.event_id()),
+                    prev_ph,
+                    false,
+                    source_deltas,
+                );
+                if !g.followers.is_empty() {
+                    for (ef, spec) in slot.followers.iter_mut().zip(&g.followers) {
+                        *ef = kontra_dsp::dynamics::EnvelopeFollower::new(
+                            kontra_dsp::dynamics::EnvelopeFollowerSettings {
+                                attack_ms: spec.attack_ms,
+                                release_ms: spec.release_ms,
+                                adaption_ms: spec.adaption_ms,
+                                gain_db: spec.gain_db,
+                            },
+                            self.rate.max(1),
+                        );
+                    }
+                    if let Some(fv) = slot.follower_vals.get_mut(..g.followers.len()) {
+                        fv.fill(0.0);
+                    }
+                }
+                (
+                    g.lfos.len(),
+                    g.envelopes.len(),
+                    g.lfos
+                        .iter()
+                        .any(|l| matches!(l.wave, ir::Wave::Chaos { .. })),
+                )
+            } else {
+                (0, 0, false)
             };
-            slot.voice.set_rate_ratio(rate_ratio);
-            if let Some(g) = self.groups.get(zone.group as usize) {
-                if !self.extras.is_no_machine_event(note.event_id()) {
-                    let mut deltas = source_deltas;
-                    let unit = self
-                        .extras
-                        .group_speed_unit
-                        .get(zone.group as usize)
-                        .copied()
-                        .unwrap_or(0);
-                    kontra_behaviour::source_mode::apply_speed_unit(
-                        &mut deltas,
-                        unit,
-                        f64::from(self.tempo),
-                        zone.region.end.saturating_sub(zone.region.start),
-                        self.rate,
-                    );
-                    kontra_behaviour::source_mode::attach_group_mode_with_mods(
-                        &mut slot.voice,
-                        self.rate,
-                        zone.region.start,
-                        zone.region.end,
-                        &g.held,
-                        Some(zone.slot),
-                        prev_ph,
-                        f64::from(self.tempo),
-                        false,
-                        base_reverse,
-                        deltas,
-                    );
-                }
-                for (ef, spec) in slot.followers.iter_mut().zip(&g.followers) {
-                    *ef = kontra_dsp::dynamics::EnvelopeFollower::new(
-                        kontra_dsp::dynamics::EnvelopeFollowerSettings {
-                            attack_ms: spec.attack_ms,
-                            release_ms: spec.release_ms,
-                            adaption_ms: spec.adaption_ms,
-                            gain_db: spec.gain_db,
-                        },
-                        self.rate.max(1),
-                    );
-                }
-                slot.follower_vals.fill(0.0);
-            }
             slot.note = Some(note);
             slot.zone = index;
             started_any = true;
@@ -445,8 +500,13 @@ impl Engine {
             slot.factor = factor;
             slot.bend = bend.lagging.map(|(st, _)| [st; 2]);
             slot.pan = [pan; 2];
-            slot.warp.fill(0.0);
-            slot.chaos.fill(modulators::CHAOS_START);
+            slot.base_step_cache = base_step_cache;
+            if let Some(w) = slot.warp.get_mut(..g_lfos) {
+                w.fill(0.0);
+            }
+            if g_has_chaos && let Some(c) = slot.chaos.get_mut(..g_lfos) {
+                c.fill(modulators::CHAOS_START);
+            }
             slot.release_base = release_base;
             slot.slide = slide;
             slot.start_frame = start_frame;
@@ -465,11 +525,26 @@ impl Engine {
                 filters::add_ns(&mut times[4], rack);
             }
             if let Some(slot) = self.voices.get_mut(i) {
-                std::mem::swap(&mut slot.lfo_phase, &mut lfo_phase);
-                std::mem::swap(&mut slot.stretch, &mut stretch);
+                if let Some(mut lp) = lfo_phase {
+                    std::mem::swap(&mut slot.lfo_phase, &mut lp);
+                    self.lfo_phase_scratch = lp;
+                } else if let Some(lp) = slot.lfo_phase.get_mut(..g_lfos) {
+                    lp.fill(0.0);
+                }
+                if let Some(mut st) = stretch {
+                    std::mem::swap(&mut slot.stretch, &mut st);
+                    self.stretch_scratch = st;
+                } else if let Some(st) = slot.stretch.get_mut(..g_envs) {
+                    st.fill(modulators::EnvScale::UNITY);
+                }
+            } else {
+                if let Some(lp) = lfo_phase {
+                    self.lfo_phase_scratch = lp;
+                }
+                if let Some(st) = stretch {
+                    self.stretch_scratch = st;
+                }
             }
-            self.lfo_phase_scratch = lfo_phase;
-            self.stretch_scratch = stretch;
             self.record_start(&mut batch, i);
             #[cfg(feature = "trace")]
             if let Some(trace) = &self.trace {

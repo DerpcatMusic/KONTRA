@@ -1,4 +1,4 @@
-//! Declarative, versioned schema for open `.kontra` instrument patches (v1 & v2).
+//! Declarative, versioned schema for open `.kontra` instrument patches (v1 through v3).
 //!
 //! Serializes cleanly to human-readable TOML, JSON, binary envelopes, unpacked
 //! creator folders (`*.kontra.d/`), and 4 KiB-aligned seekable `.kontra` v2
@@ -32,7 +32,9 @@ pub use crate::mods_schema::{
 pub use crate::ui_schema::NativeUiSpec;
 
 /// Current native `.kontra` schema version.
-pub const FORMAT_VERSION: u16 = 2;
+pub const FORMAT_VERSION: u16 = 3;
+/// Continue writing v2 for ordinary instruments without authoring rules.
+pub(crate) const DATA_VERSION: u16 = 2;
 
 /// Legacy v1 binary envelope magic (`"KTRA"` + version `1` LE).
 pub const BINARY_MAGIC: &[u8; 6] = b"KTRA\x01\x00";
@@ -41,7 +43,7 @@ pub const BINARY_MAGIC: &[u8; 6] = b"KTRA\x01\x00";
 pub const BUNDLE_MAGIC: &[u8; 6] = b"KTRA\x02\x00";
 
 const fn default_version() -> u16 {
-    FORMAT_VERSION
+    DATA_VERSION
 }
 
 const fn default_voices() -> u16 {
@@ -415,9 +417,19 @@ fn apply_semantic_param(spec: &mut InstrumentSpec, key: &str, val: &DeltaValueSp
     }
 }
 
-/// Top-level native `.kontra` v2 instrument specification (backwards-compatible with v1).
+/// A v3 project opts in explicitly. Folder entries are resolved before translation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuilderSpec {
+    Source(String),
+    Entry(String),
+}
+
+/// Top-level native instrument, backwards-compatible with v1 and v2.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct InstrumentSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builder: Option<BuilderSpec>,
     #[serde(default = "default_version")]
     pub version: u16,
     #[serde(default)]
@@ -483,7 +495,8 @@ pub struct InstrumentSpec {
 impl Default for InstrumentSpec {
     fn default() -> Self {
         Self {
-            version: FORMAT_VERSION,
+            version: DATA_VERSION,
+            builder: None,
             name: String::new(),
             metadata: None,
             ui: None,
@@ -1132,6 +1145,9 @@ pub struct BeatSliceGridSpec {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ZoneSpec {
+    /// Author metadata consumed before playback.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tags: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<u32>,
     #[serde(default)]

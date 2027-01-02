@@ -43,9 +43,5 @@ kontra-ui-view = { path = "../ui-view", default-features = false }
 skrifa = "0.46.2"
 
 [[test]]
-name = "conflux_nui_proofs"
-required-features = ["compat"]
-
-[[test]]
-name = "pb_ui_fidelity_proofs"
+name = "integration"
 required-features = ["compat"]

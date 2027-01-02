@@ -53,9 +53,7 @@ use morf_kit_overlay::{
 
 use super::super::Action;
 use super::tree::existing_sample_path;
-use super::widgets::{
-    WorkbenchUiState, drag_tx_id, emit_edit, format_pan, plot_style, resolve_group,
-};
+use super::widgets::{WorkbenchUiState, drag_tx_id, emit_edit, plot_style, resolve_group};
 
 /// Columns of the waveform of the open sample.
 const WAVE_COLUMNS: usize = 1600;
@@ -140,7 +138,7 @@ impl Default for MappingWaveLocal {
     fn default() -> Self {
         Self {
             mode: ViewMode::Mapping,
-            inspector_split: 0.745,
+            inspector_split: 0.77,
             map_zoom_mode: 0,
             map_drag: None,
             wave_drag: None,
@@ -203,10 +201,6 @@ fn format_db(v: f64) -> String {
     format!("{v:+.1} dB")
 }
 
-fn format_st(v: f64) -> String {
-    format!("{v:+.1} st")
-}
-
 fn format_pct(v: f64) -> String {
     format!("{:.0}%", v * 100.0)
 }
@@ -242,6 +236,7 @@ pub(super) fn view(
     t: &Tokens,
     snap: &EditorSnapshot,
     part: usize,
+    pane_h: f32,
     playing: Option<u8>,
     selection: &mut EditorSelection,
     state: &mut WorkbenchUiState,
@@ -450,7 +445,7 @@ pub(super) fn view(
         .filter(|_| state.automap_open);
 
     // --- 3. Spatial Height Split: Top Row (Zone Mapping) vs Resizable Sample Bed ---
-    let stage_h = stage_height(ui, part);
+    let stage_h = pane_h - CONTROL - HAIR;
     let show_waveform_canvas = local.mode == ViewMode::Mapping && selected_zone.is_some();
     let has_slices = selected_zone.is_some_and(|z| !z.slices.is_empty());
     let sample_chrome_est = if selected_zone.is_some() {
@@ -589,9 +584,9 @@ pub(super) fn view(
         let center_pane = center_view.grow(1.0).min_w(0);
         let right_pane = region(t, Plane::Sidebar, right_inspector)
             .w(Len::Pct(
-                ((1.0 - local.inspector_split) * 100.0).clamp(24.0, 42.0),
+                ((1.0 - local.inspector_split) * 100.0).clamp(22.0, 42.0),
             ))
-            .min_w(CONTROL * 10.0)
+            .min_w(CONTROL * 9.0)
             .h(top_h)
             .shrink(0)
             .id(format!("ed-{part}-mw-inspector"));
@@ -1528,7 +1523,7 @@ fn build_sample_waveform_editor(
 
     let sample_footer = ui::fields(
         t,
-        CONTROL * 4.5,
+        CONTROL * 6.5,
         vec![
             start_r.el,
             end_r.el,
@@ -1842,7 +1837,7 @@ fn zone_add(
 }
 
 /// The waveform of `zone` inside `[lo, hi]`, parts of its length. Empty where the sample is over.
-fn zone_wave(
+pub(super) fn zone_wave(
     t: &Tokens,
     id: &str,
     zone: &EditorZone,
@@ -2338,74 +2333,7 @@ fn build_zone_mapping_inspector(
         );
 
         // --- B. Breathable Zone Mapping Fields (`ui::fields` on `Plane::Panel`) ---
-        // `Vol` uses `ParamKind::Level` (fills cleanly left-to-right, NEVER bipolar from center!).
-        let mut vol_v = f64::from(zone.volume_db);
-        let vol_r = param(
-            ui,
-            t,
-            ParamKind::Level,
-            &mut ScalarValue::new(format!("ed-{part}-z-{z}-vol"), &mut vol_v, -60.0..=12.0)
-                .label("Vol")
-                .default(0.0)
-                .widest_text("-60.0 dB")
-                .format(format_db),
-            None,
-        );
-
-        let mut pan_v = f64::from(zone.pan);
-        let pan_r = param(
-            ui,
-            t,
-            ParamKind::Bar,
-            &mut ScalarValue::new(format!("ed-{part}-z-{z}-pan"), &mut pan_v, -1.0..=1.0)
-                .label("Pan")
-                .default(0.0)
-                .bipolar(true)
-                .widest_text("L100")
-                .format(format_pan)
-                .no_parse(),
-            None,
-        );
-
-        let mut tune_v = f64::from(zone.tune_semitones);
-        let tune_r = param(
-            ui,
-            t,
-            ParamKind::Box,
-            &mut ScalarValue::new(format!("ed-{part}-z-{z}-tune"), &mut tune_v, -24.0..=24.0)
-                .label("Tune")
-                .default(0.0)
-                .bipolar(true)
-                .widest_text("-24.0 st")
-                .format(format_st),
-            None,
-        );
-
-        if vol_r.changed || pan_r.changed || tune_r.changed {
-            for tz in &target_zones {
-                emit_edit(
-                    out,
-                    part,
-                    drag_tx_id(part, 14, grp, tz.index),
-                    EditOp::SetZoneMix {
-                        group: grp,
-                        zone: tz.index,
-                        volume_db: if vol_r.changed {
-                            vol_v as f32
-                        } else {
-                            tz.volume_db
-                        },
-                        pan: if pan_r.changed { pan_v as f32 } else { tz.pan },
-                        tune_semitones: if tune_r.changed {
-                            tune_v as f32
-                        } else {
-                            tz.tune_semitones
-                        },
-                        reverse: tz.reverse,
-                    },
-                );
-            }
-        }
+        let [volume, pan, tune] = zone_mix(ui, t, part, zone, &target_zones, out);
 
         let mut root_v = f64::from(zone.root);
         let root_r = param(
@@ -2607,8 +2535,8 @@ fn build_zone_mapping_inspector(
                 t,
                 CONTROL * 5.0,
                 vec![
-                    vol_r.el, pan_r.el, tune_r.el, root_r.el, klo_r.el, khi_r.el, vlo_r.el,
-                    vhi_r.el, ki_r.el, ko_r.el, vi_r.el, vo_r.el,
+                    volume, pan, tune, root_r.el, klo_r.el, khi_r.el, vlo_r.el, vhi_r.el, ki_r.el,
+                    ko_r.el, vi_r.el, vo_r.el,
                 ],
             )
             .id(format!("ed-{part}-zone-mapping-fields")),
@@ -2626,12 +2554,15 @@ fn build_zone_mapping_inspector(
         blocks.push(region(
             t,
             Plane::Panel,
-            row![text(
-                t,
-                "Drop audio files on the grid or add a sample below",
-                TextSize::Caption,
-                TextTone::Secondary
-            )]
+            row![
+                label(t, "Drop audio files on the grid or add a sample below")
+                    .ty(Type::Caption)
+                    .tone(Tone::Dim)
+                    .el()
+                    .wrap_text()
+                    .grow(1)
+                    .min_w(0)
+            ]
             .pad(SPACE),
         ));
     }
@@ -2720,7 +2651,79 @@ fn build_zone_context_menu(
     menu_open.then_some(el)
 }
 
-fn short_sample_name(raw: &str, zone_index: usize) -> String {
+/// The Graph view edits one zone. Map can fan the same gesture out to a selection.
+pub(super) fn zone_mix(
+    ui: &mut Ui,
+    t: &Tokens,
+    part: usize,
+    zone: &EditorZone,
+    target_zones: &[&EditorZone],
+    out: &mut Vec<Action>,
+) -> [El; 3] {
+    let z = zone.index;
+    let grp = zone.group;
+    // `Vol` uses `ParamKind::Level` (fills cleanly left-to-right, NEVER bipolar from center!).
+    let mut vol_v = f64::from(zone.volume_db);
+    let vol_r = param(
+        ui,
+        t,
+        ParamKind::Level,
+        &mut ScalarValue::new(format!("ed-{part}-z-{z}-vol"), &mut vol_v, -60.0..=12.0)
+            .label("Vol")
+            .default(0.0)
+            .widest_text("-60.0 dB")
+            .format(format_db),
+        None,
+    );
+
+    let mut pan_v = f64::from(zone.pan);
+    let pan_r = param(
+        ui,
+        t,
+        ParamKind::Bar,
+        &mut ui::pan_value(format!("ed-{part}-z-{z}-pan"), &mut pan_v),
+        None,
+    );
+
+    let mut tune_v = f64::from(zone.tune_semitones);
+    let tune_r = param(
+        ui,
+        t,
+        ParamKind::Bar,
+        &mut ui::tune_value(format!("ed-{part}-z-{z}-tune"), &mut tune_v),
+        None,
+    );
+
+    if vol_r.changed || pan_r.changed || tune_r.changed {
+        for tz in target_zones {
+            emit_edit(
+                out,
+                part,
+                drag_tx_id(part, 14, grp, tz.index),
+                EditOp::SetZoneMix {
+                    group: grp,
+                    zone: tz.index,
+                    volume_db: if vol_r.changed {
+                        vol_v as f32
+                    } else {
+                        tz.volume_db
+                    },
+                    pan: if pan_r.changed { pan_v as f32 } else { tz.pan },
+                    tune_semitones: if tune_r.changed {
+                        tune_v as f32
+                    } else {
+                        tz.tune_semitones
+                    },
+                    reverse: tz.reverse,
+                },
+            );
+        }
+    }
+
+    [vol_r.el, pan_r.el, tune_r.el]
+}
+
+pub(super) fn short_sample_name(raw: &str, zone_index: usize) -> String {
     if raw.is_empty() {
         return format!("Zone {}", zone_index + 1);
     }
@@ -2891,14 +2894,6 @@ fn parse_note_hint(path: &str) -> Option<u8> {
     None
 }
 
-/// What the main pane leaves under the toolbar and its seam.
-fn stage_height(ui: &Ui, part: usize) -> f32 {
-    ui.rect(format!("ed-{part}-main-scroll"))
-        .map_or(CONTROL * 22.0, |r| r.h)
-        - CONTROL
-        - HAIR
-}
-
 #[cfg(test)]
 mod tests {
     use kontra_design::Look;
@@ -2953,9 +2948,11 @@ mod tests {
             let mut bench = Bench::new(size);
             Look::GRAPHITE.sync(&mut bench.ui);
             let mut build = |ui: &mut Ui| {
-                view(ui, &t, &snap, 0, None, &mut sel, &mut state, &mut out)
-                    .w(size.0)
-                    .h(size.1)
+                view(
+                    ui, &t, &snap, 0, size.1, None, &mut sel, &mut state, &mut out,
+                )
+                .w(size.0)
+                .h(size.1)
             };
             bench.frame(Input::default(), &mut build);
             bench.frame(Input::default(), &mut build);

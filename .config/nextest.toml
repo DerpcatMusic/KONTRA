@@ -19,10 +19,10 @@ filter = """
 test(=tests::auto_align_reports_the_latest_part_and_holds_the_other)
 | test(=tests::real_instruments_load_play_save_and_reload)
 | test(=tests::a_part_playing_a_snapshot_reopens_with_it_without_a_library_scan)
-| test(=uvi_loads_use_the_same_progress_path)
+| test(=formats::instruments::uvi_loads_use_the_same_progress_path)
 | test(=tests::an_analog_strings_snapshot_on_its_other_buses_sounds)
-| test(=an_analog_strings_snapshot_is_its_instrument_with_its_saved_values)
-| test(=a_user_snapshot_binds_to_its_instrument_by_name)
+| test(=kontakt::an_analog_strings_snapshot_is_its_instrument_with_its_saved_values)
+| test(=kontakt::a_user_snapshot_binds_to_its_instrument_by_name)
 | test(=instrument::tests::a_projects_saved_state_picks_the_samples_a_program_loads)
 """
 priority = 100

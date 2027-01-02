@@ -332,7 +332,7 @@ fn installed_ample_corpus_loads_validates_and_streams_pcm() -> TestResult {
     let mut notes = Notes::default();
     let mut cx = LoadCx::new(&mut notes, &opts);
     let dropped = Ample.load(
-        &EntryRef::new(&corpus_root.join("AMH_Library/AMHBg_DBConfig.cf")),
+        &EntryRef::new(corpus_root.join("AMH_Library/AMHBg_DBConfig.cf")),
         &mut cx,
     )?;
     assert!(dropped.groups.iter().any(|g| g.name.contains(":Sus9")
@@ -1992,6 +1992,124 @@ fn ram_bloat_skips_muted_layers_and_envelopes_use_preset_release_times() -> Test
         sus.envelope.release >= 0.19,
         "default Sustain release should be ~200 ms, got {} s",
         sus.envelope.release
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn preset_play_mode_envelope_decay_sustain_pedal_tone_and_multitap_delay() -> TestResult {
+    // 1. Multi-tap Delay emits DualDelay preserving L/R times, feedback, volume_db, and width;
+    //    Pedal tone shapes Overdrive smooth_hz and mid/bass/treble emits pre-amp tone EQ.
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<AEG_STATE Name="LeadSolo" Lib="Neck">
+  <Parameter Name="Play Mode" Value="2"/>
+  <Parameter Name="M-Decay Time" Value="350"/>
+  <Parameter Name="M-Sustain DB" Value="-6"/>
+  <Parameter Name="FX-Bypassed" Value="1"/>
+  <Parameter Name="AMP-Enabled" Value="1"/>
+  <Parameter Name="AMP-Type-Index" Value="Metal Treble"/>
+  <Parameter Name="AMP-Triple-PreODEnabled" Value="1"/>
+  <Parameter Name="AMP-Triple-PreODType" Value="MT2"/>
+  <Parameter Name="Pedal-MT2-Dist" Value="8"/>
+  <Parameter Name="Pedal-MT2-Level" Value="5"/>
+  <Parameter Name="Pedal-MT2-Tone" Value="10"/>
+  <Parameter Name="Pedal-MT2-Mid" Value="-6"/>
+  <Parameter Name="Pedal-MT2-MidFreq" Value="800"/>
+  <Parameter Name="FX-Delay-Toggle" Value="1"/>
+  <Parameter Name="FX-Delay-Grid" Value="4"/>
+  <Parameter Name="FX-Delay-BPM" Value="120"/>
+  <Parameter Name="FX-Delay-BPMSync" Value="1"/>
+  <Parameter Name="FX-Delay-Send" Value="-6"/>
+  <Parameter Name="FX-Delay-Activated1" Value="1"/>
+  <Parameter Name="FX-Delay-Enabled1" Value="1"/>
+  <Parameter Name="FX-Delay-Time1" Value="2"/>
+  <Parameter Name="FX-Delay-Feedback1" Value="30"/>
+  <Parameter Name="FX-Delay-Pan1" Value="-40"/>
+  <Parameter Name="FX-Delay-VolumeGain1" Value="0"/>
+  <Parameter Name="FX-Delay-Activated2" Value="1"/>
+  <Parameter Name="FX-Delay-Enabled2" Value="1"/>
+  <Parameter Name="FX-Delay-Time2" Value="3"/>
+  <Parameter Name="FX-Delay-Feedback2" Value="45"/>
+  <Parameter Name="FX-Delay-Pan2" Value="40"/>
+  <Parameter Name="FX-Delay-VolumeGain2" Value="-6"/>
+</AEG_STATE>"#;
+    let p = preset::parse_xml(xml)?;
+    assert!(p.play_mode_explicit);
+    assert_eq!(p.play_mode_index, 2);
+
+    let mut inst = ir::Instrument::DEFAULT;
+    preset::apply_fx(&p, &mut inst);
+    // Pre-amp pedal EQ is emitted right after Overdrive when pedal mid/bass/treble is active,
+    // and pedal Tone shapes Overdrive::smooth_hz.
+    assert!(
+        inst.inserts.iter().flatten().any(|fx| matches!(
+            &fx.kind,
+            ir::EffectKind::Overdrive(od) if od.smooth_hz[2] > 9000.0
+        )),
+        "expected Overdrive pedal insert with bright tone smooth_hz"
+    );
+    assert!(
+        inst.inserts.iter().flatten().any(|fx| matches!(
+            fx.kind,
+            ir::EffectKind::Eq(b) if b[1].gain_db < -1.0 && (b[1].hz - 800.0).abs() < 1.0
+        )),
+        "expected pre-amp pedal Mid EQ insert: {:?}",
+        inst.inserts
+    );
+    // 2 enabled taps emit DualDelay with L=0.5 beat, R=0.75 beat, feedback L=0.30/R=0.45, width=0.80.
+    let ir::EffectKind::DualDelay(dd) = &inst.sends[0].as_ref().ok_or("missing delay send")?.kind
+    else {
+        return Err(format!("expected DualDelay, got {:?}", inst.sends[0]).into());
+    };
+    assert_eq!(dd.time_l, ir::DelayTime::Beats(0.5));
+    assert_eq!(dd.time_r, ir::DelayTime::Beats(0.75));
+    assert!((dd.feedback_l - 0.30).abs() < 1e-4);
+    assert!((dd.feedback_r - 0.45).abs() < 1e-4);
+    assert!((dd.level_l - 1.0).abs() < 1e-4);
+    assert!((dd.level_r - 10f32.powf(-6.0 / 20.0)).abs() < 1e-3);
+    assert!((dd.width - 0.80).abs() < 1e-4);
+
+    // 2. Load with preset XML: Solo Play Mode (2) sets exclusive + legato monophonic voice groups,
+    //    and M-Decay Time (350 ms) / M-Sustain DB (-6 dB) shape Sustain group envelope.
+    let dir = make_temp_dir("play-mode-env-parity")?;
+    let lib_dir = dir.join("AGMPk");
+    fs::create_dir_all(&lib_dir)?;
+    let frames = vec![vec![2_000_000i32, 2_000_000i32]; 4096];
+    let b0 = encode_aswv_block(2, &frames);
+    fs::write(lib_dir.join("AGMPk_01.ascf"), &b0)?;
+    let db_xml = build_db_xml("AGMPk", "AGMPk_01.ascf", &[("Sus1", 64, 64, 84, 1, 0)]);
+    let cf_path = lib_dir.join("AGMPk_DBConfig.cf");
+    fs::write(&cf_path, juce_b64::encode(db_xml.as_bytes()))?;
+    let preset_path = lib_dir.join("LeadSolo.aspreset");
+    fs::write(&preset_path, xml)?;
+
+    let opts = LoadOptions::default();
+    let mut notes = Notes::default();
+    let mut cx = LoadCx::new(&mut notes, &opts);
+    let loaded = Ample.load(&EntryRef::new(&preset_path), &mut cx)?;
+    let sus = loaded
+        .groups
+        .iter()
+        .find(|g| g.name.contains("Sus1"))
+        .ok_or("missing Sus1")?;
+    let vg = loaded
+        .voice_groups
+        .get(sus.voice_group.ok_or("missing voice_group")?)
+        .ok_or("missing vg")?;
+    assert_eq!(vg.voices, 1);
+    assert!(vg.legato);
+    assert!(vg.exclusive.is_some());
+    assert!(
+        (sus.envelope.decay - 0.35).abs() < 1e-4,
+        "{:?}",
+        sus.envelope
+    );
+    assert!(
+        (sus.envelope.sustain - 10f32.powf(-6.0 / 20.0)).abs() < 1e-3,
+        "{:?}",
+        sus.envelope
     );
 
     let _ = fs::remove_dir_all(&dir);

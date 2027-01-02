@@ -5,7 +5,6 @@
 //! every picture again. Printed, not asserted (`--ignored --nocapture`).
 
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use kontra_host::state::Saved;
@@ -26,8 +25,8 @@ fn counts() -> Counts {
     Counts {
         decodes: kontra_ui::pictures::decodes(),
         built: kontra_ui::view::widgets_built(),
-        faces: FACES.load(Ordering::Relaxed),
-        resolves: RESOLVES.load(Ordering::Relaxed),
+        faces: faces_count(),
+        resolves: resolves_count(),
     }
 }
 

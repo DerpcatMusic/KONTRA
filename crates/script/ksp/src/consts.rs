@@ -61,6 +61,29 @@ pub fn is_catalog(name: &str) -> bool {
             .lines()
             .collect()
     });
+    let mut stack_buf = [0u8; 128];
+    if name.is_ascii() && name.len() <= stack_buf.len() {
+        let mut len = 0usize;
+        let mut digits = false;
+        for &b in name.as_bytes() {
+            if !b.is_ascii_digit() {
+                if let Some(slot) = stack_buf.get_mut(len) {
+                    *slot = b;
+                    len += 1;
+                }
+            } else if !digits && let Some(slot) = stack_buf.get_mut(len) {
+                *slot = b'#';
+                len += 1;
+            }
+            digits = b.is_ascii_digit();
+        }
+        if let Some(key) = stack_buf
+            .get(..len)
+            .and_then(|s| std::str::from_utf8(s).ok())
+        {
+            return catalog.contains(key);
+        }
+    }
     let mut key = String::with_capacity(name.len());
     let mut digits = false;
     for c in name.chars() {

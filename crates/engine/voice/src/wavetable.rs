@@ -211,21 +211,25 @@ pub struct Osc {
 }
 
 impl Osc {
+    /// The stretched read and sideband phases at `cursor`.
     #[inline(always)]
-    fn advance_stretch(&mut self, cursor: f64, init_stretch: f64, stretch: f64) -> f64 {
-        let (sp, sb) = if !self.stretch_init {
-            self.stretch_init = true;
-            (cursor * init_stretch, cursor * (1.0 - init_stretch))
-        } else {
+    fn stretch_at(&self, cursor: f64, init_stretch: f64, stretch: f64) -> (f64, f64) {
+        let (sp, sb) = if self.stretch_init {
             let dc = cursor - self.last_cursor;
             (
                 self.stretch_phase + dc * stretch,
                 self.ssb_phase + dc * (1.0 - stretch),
             )
+        } else {
+            (cursor * init_stretch, cursor * (1.0 - init_stretch))
         };
-        self.last_cursor = cursor;
-        self.stretch_phase = sp - sp.floor();
-        self.ssb_phase = sb - sb.floor();
+        (sp - sp.floor(), sb - sb.floor())
+    }
+
+    #[inline(always)]
+    fn advance_stretch(&mut self, cursor: f64, init_stretch: f64, stretch: f64) -> f64 {
+        (self.stretch_phase, self.ssb_phase) = self.stretch_at(cursor, init_stretch, stretch);
+        (self.stretch_init, self.last_cursor) = (true, cursor);
         self.stretch_phase
     }
 
@@ -792,17 +796,7 @@ impl Table {
             let ph_step = f64::from(p1.ph - p0.ph) * inv_n;
             let stretch = if quad_active { p0.stretch } else { 1.0 };
             let (base_p0, step_p0, step_p_inc, ssb_info) = if quad_active {
-                let (sp0, sb0) = if !st.stretch_init {
-                    (cursor0 * stretch, cursor0 * (1.0 - stretch))
-                } else {
-                    let dc0 = cursor0 - st.last_cursor;
-                    (
-                        st.stretch_phase + dc0 * stretch,
-                        st.ssb_phase + dc0 * (1.0 - stretch),
-                    )
-                };
-                let sp0 = sp0 - sp0.floor();
-                let sb0 = sb0 - sb0.floor();
+                let (sp0, sb0) = st.stretch_at(cursor0, stretch, stretch);
                 let ssb_dp = cs0 * (1.0 - stretch);
                 let ssb_ddp = c_ddp * (1.0 - stretch);
                 (
@@ -831,12 +825,15 @@ impl Table {
                 && !w1_shaper
                 && !w2_shaper;
             let at_step_signed = f64::from(p1.pos - p0.pos) * max_cycle * inv_n;
+            // Where among the cycles frame `k` (from 1) reads.
+            let at_frame = |k: usize| {
+                (f64::from(p0.pos) + f64::from(p1.pos - p0.pos) * (k as f64 * inv_n))
+                    .clamp(0.0, 1.0)
+                    * max_cycle
+            };
             let mut idx = 0usize;
             while idx < n {
-                let t_cur = (idx + 1) as f64 * inv_n;
-                let at_cur = (f64::from(p0.pos) + f64::from(p1.pos - p0.pos) * t_cur)
-                    .clamp(0.0, 1.0)
-                    * max_cycle;
+                let at_cur = at_frame(idx + 1);
                 let c0 = (at_cur as usize).min(self.cycles - 1);
                 let c1 = (c0 + 1).min(self.cycles - 1);
                 let mut end = n;
@@ -847,14 +844,7 @@ impl Table {
                     let left = ((at_cur - c0 as f64) / -at_step_signed).floor() as usize + 1;
                     end = (idx + left.max(1)).min(n);
                 }
-                while end > idx + 1 {
-                    let t_e = end as f64 * inv_n;
-                    let at_e = (f64::from(p0.pos) + f64::from(p1.pos - p0.pos) * t_e)
-                        .clamp(0.0, 1.0)
-                        * max_cycle;
-                    if (at_e as usize).min(self.cycles - 1) == c0 {
-                        break;
-                    }
+                while end > idx + 1 && (at_frame(end) as usize).min(self.cycles - 1) != c0 {
                     end -= 1;
                 }
                 let ms = span_quad(&self.spans, &self.data, c0, c1, l0, l1);
@@ -1082,15 +1072,12 @@ impl Table {
             stretch,
         };
         let prev = st.prev.unwrap_or(cur);
-        let has_warps = [w1.shape, w2.shape].iter().any(|&s| s != Shape::Off)
-            || [w1.shaper, w2.shaper].iter().any(|&s| s != Shaper::Off);
+        let warps = |w: Warp| w.shape != Shape::Off || w.shaper != Shaper::Off;
         let ramps = ((pos1 - prev.pos).abs() > 1e-7 && self.cycles > 1)
             || (ph1 - prev.ph).abs() > 1e-7
             || (gain - prev.gain).abs() > 1e-7
-            || ((w1.amount - prev.w1).abs() > 1e-7
-                && (w1.shape != Shape::Off || w1.shaper != Shaper::Off))
-            || ((w2.amount - prev.w2).abs() > 1e-7
-                && (w2.shape != Shape::Off || w2.shaper != Shaper::Off))
+            || ((w1.amount - prev.w1).abs() > 1e-7 && warps(w1))
+            || ((w2.amount - prev.w2).abs() > 1e-7 && warps(w2))
             || (osc.kind != ModOscKind::Off
                 && ((a - prev.mod_a).abs() > 1e-7
                     || (mod_step - prev.mod_step).abs() > 1e-12
@@ -1098,7 +1085,8 @@ impl Table {
             || (self.quad.is_some() && (stretch - prev.stretch).abs() > 1e-7);
         let lofi = self.read.quality == Quality::Lofi;
         let n = out.len();
-        let fast_clean = !ramps && osc.kind == ModOscKind::Off && !quad_active && !has_warps;
+        let fast_clean =
+            !ramps && osc.kind == ModOscKind::Off && !quad_active && !warps(w1) && !warps(w2);
 
         if !fast_clean {
             let p0 = if ramps { prev } else { cur };

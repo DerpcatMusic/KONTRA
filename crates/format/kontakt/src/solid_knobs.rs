@@ -97,10 +97,11 @@ pub(crate) fn solid_model_v11(
     pass_freq: [f32; 2],
     pass_on: [bool; 2],
 ) -> ir::KnobModel {
+    use kontra_kontakt_effects::module::bool_f;
     let [p0, p1, p2, p3, p4, p5, p6, p7, p8, p9] = saved;
-    let [b0, b1] = bells.map(|on| f32::from(u8::from(on)));
+    let [b0, b1] = bells.map(bool_f);
     let [hp_f, lp_f] = pass_freq;
-    let [hp_on, lp_on] = pass_on.map(|on| f32::from(u8::from(on)));
+    let [hp_on, lp_on] = pass_on.map(bool_f);
     SOLID_EQ_MODULE.knob_model(&[
         p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, b0, b1, hp_f, lp_f, hp_on, lp_on,
     ])
@@ -111,7 +112,15 @@ pub(crate) fn solid_model_v11(
 /// switch also moves the threshold).
 pub(crate) fn bus_model(saved: [f32; 6], link: bool) -> ir::KnobModel {
     let [p0, p1, p2, p3, p4, p5] = saved;
-    SOLID_BUS_MODULE.knob_model(&[p0, p1, p2, p3, p4, p5, f32::from(u8::from(link))])
+    SOLID_BUS_MODULE.knob_model(&[
+        p0,
+        p1,
+        p2,
+        p3,
+        p4,
+        p5,
+        kontra_kontakt_effects::module::bool_f(link),
+    ])
 }
 
 #[cfg(test)]

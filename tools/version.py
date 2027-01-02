@@ -103,14 +103,93 @@ def section(version, text=None):
     raise SystemExit(f'CHANGELOG.md has no section for {version}')
 
 
+CATEGORY_HEADINGS = (
+    ('feat', 'Features'),
+    ('optimization', 'Performance'),
+    ('improvement', 'Improvements'),
+    ('fix', 'Fixes'),
+)
+CATEGORY_PREFIX = re.compile(r'^(feat|optimization|improvement|fix):\s+', re.I)
+
+
+def _strip_prefix(item):
+    return CATEGORY_PREFIX.sub('', item.strip(), count=1)
+
+
+def format_notes_body(body):
+    """Format a CHANGELOG section as concise, grouped release notes without dropping any bullet."""
+    lines = [ln.rstrip() for ln in body.splitlines()]
+    has_subheadings = any(ln.lstrip().startswith('### ') for ln in lines)
+    if has_subheadings:
+        out = []
+        for raw in lines:
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            if stripped.startswith('#'):
+                if out and out[-1] != '':
+                    out.append('')
+                out.append(stripped)
+            elif stripped.startswith('>'):
+                out.append(stripped)
+                out.append('')
+            elif stripped.startswith(('- ', '* ')):
+                out.append(f'- {_strip_prefix(stripped[2:])}')
+            else:
+                out.append(stripped)
+        return '\n'.join(out).strip()
+
+    lead_ins = []
+    grouped = {cat: [] for cat, _ in CATEGORY_HEADINGS}
+    other = []
+    for raw in lines:
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        if stripped.startswith('>'):
+            lead_ins.append(stripped)
+            continue
+        item = stripped[2:].strip() if stripped.startswith(('- ', '* ')) else stripped
+        m = CATEGORY_PREFIX.match(item)
+        if m:
+            grouped[m.group(1).lower()].append(item[m.end():].strip())
+        else:
+            other.append(item)
+
+    active = [(title, grouped[cat]) for cat, title in CATEGORY_HEADINGS if grouped[cat]]
+    out = []
+    if lead_ins:
+        out.extend(lead_ins)
+        out.append('')
+    total_categorized = sum(len(items) for _, items in active)
+    if len(active) >= 2 or (len(active) == 1 and total_categorized >= 2):
+        for title, items in active:
+            if out and out[-1] != '':
+                out.append('')
+            out.append(f'### {title}')
+            out.extend(f'- {item}' for item in items)
+        if other:
+            if out and out[-1] != '':
+                out.append('')
+            out.append('### Other')
+            out.extend(f'- {item}' for item in other)
+    else:
+        for _, items in active:
+            out.extend(f'- {item}' for item in items)
+        out.extend(f'- {item}' for item in other)
+    return '\n'.join(out).strip()
+
+
 def notes(version):
     body, previous = section(version)
-    out = [body, '', 'KONTRA is alpha software: expect rough edges, and '
+    formatted = format_notes_body(body)
+    out = [formatted, '', 'KONTRA is alpha software: expect rough edges, and '
            f'[tell us]({REPO}/issues/new/choose) what breaks.', '',
            '### Install', '',
-           '- **Windows and Linux:** download the ZIP below, extract it and run the install script inside.',
-           '- **macOS:** run the universal `.pkg` installer.', '',
-           'KONTRA loads as a CLAP or VST3 plugin; rescan plugins in your DAW after installing.', '']
+           '- **In-app updates:** open **Settings** or **About -> Updates** for signed one-click updates.',
+           '- **Windows and Linux:** download the ZIP below, extract it, and run the install script inside.',
+           '- **macOS:** run the signed universal `.pkg` installer (or copy from the ZIP).', '',
+           'KONTRA loads as a CLAP, VST3, AU (macOS), or Standalone app; rescan plugins in your DAW after installing.', '']
     if previous:
         out += [f'**Full changelog:** [v{previous}...v{version}]({REPO}/compare/v{previous}...v{version})', '']
     return '\n'.join(out)

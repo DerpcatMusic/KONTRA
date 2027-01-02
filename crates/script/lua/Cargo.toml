@@ -25,3 +25,7 @@ system-allocator = []
 # Purely additive: counts allocations/deallocations on threads inside `alloc::audit`
 # while keeping `Routed` installed. Enabled only via dev-dependencies in test crates.
 alloc-audit = []
+
+[[bench]]
+name = "lua_bench"
+harness = false

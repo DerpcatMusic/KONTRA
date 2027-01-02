@@ -5,8 +5,18 @@ use kontra_stream::{Mix, StreamClient};
 use crate::resample::{
     BANK_PHASES, ExactRow, SincBank, hermite_stereo, sinc_half_for, sinc_params,
 };
-use crate::zone::{Loops, Region};
+use crate::zone::{Loop, Region};
 use crate::{SCRATCH, Scratch};
+
+/// Resampling law for ordinary sample voices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SampleInterpolation {
+    /// Hermite at or below unity, band-limited sinc above it.
+    Native,
+    Linear,
+    /// Four-point cubic in both pitch directions, without a low-pass filter.
+    Lagrange,
+}
 
 /// Which pre-decoded window buffer holds the source frames for the current chunk.
 #[derive(Clone, Copy)]
@@ -51,6 +61,42 @@ impl Ramp {
     }
 }
 
+/// Single-run forward offset when `lo >= 0` stays inside a non-crossfaded 0/1-loop region.
+#[inline(always)]
+pub(crate) fn simple_forward_pos(
+    region: &Region,
+    loops: &[Loop],
+    lo: i64,
+    len: usize,
+    released: Option<u64>,
+) -> Option<u64> {
+    if region.reverse || lo < 0 {
+        return None;
+    }
+    let (pos, n) = (lo as u64, len as u64);
+    let p = region.start.saturating_add(pos);
+    if loops.is_empty() {
+        return (p.saturating_add(n) <= region.end).then_some(p);
+    }
+    let [l] = loops else { return None };
+    if l.alternating
+        || l.count != 0
+        || (l.until_release && released.is_some())
+        || l.start >= l.end
+        || l.start < region.start
+        || l.end > region.end
+    {
+        return None;
+    }
+    let safe_end = l.end - l.crossfade.min(l.end - l.start).min(l.start);
+    let mapped = if p < l.end {
+        p
+    } else {
+        l.start + (p - l.start) % (l.end - l.start)
+    };
+    (mapped.saturating_add(n) <= safe_end).then_some(mapped)
+}
+
 /// Fills `window` with the source frames from unrolled position `lo` on:
 /// each run of the loops read (reversed when it plays backwards), its
 /// crossfade blended in, silence where no run reaches. Returns the frames
@@ -58,13 +104,21 @@ impl Ramp {
 pub(crate) fn fill_window(
     region: &Region,
     client: &StreamClient,
-    (loops, released, mix): (&Loops, Option<u64>, Option<&Mix>),
+    (loops, released, mix): (&[Loop], Option<u64>, Option<&Mix>),
     lo: i64,
     partner: &mut [[f32; 2]],
-    [main, blend_cache]: &mut [Box<kontra_stream::Decoded>; 2],
+    (main, blend_cache): (
+        &mut kontra_stream::Decoded,
+        &mut Box<kontra_stream::Decoded>,
+    ),
     window: &mut [[f32; 2]],
 ) -> u32 {
     let sample = &region.sample;
+    if let Some(sp) = simple_forward_pos(region, loops, lo, window.len(), released) {
+        return sample
+            .read_cached(client, sp, window, mix, Some(main))
+            .missing;
+    }
     let mut missing = 0;
     // Runs tile the window from the first one's offset; each read writes
     // all its frames, so only what no run covers needs zeroing.
@@ -94,7 +148,7 @@ pub(crate) fn fill_window(
             )
         {
             missing += sample
-                .read_cached(client, xf.partner_low, blend, mix, Some(blend_cache))
+                .read_cached(client, xf.partner_low, blend, mix, Some(&mut **blend_cache))
                 .missing;
             if xf.descending {
                 blend.reverse();
@@ -126,25 +180,21 @@ pub(crate) fn window_span_with_bank(
     (base, frames, first_step): (f64, u64, f64),
     ramp: Ramp,
     bank: Option<&'static SincBank>,
-    linear: bool,
+    interp: SampleInterpolation,
 ) -> (i64, usize) {
-    let (p0, p_last) = if ramp.per_frame == 0.0 {
+    let (p0, p_last, peak) = if ramp.per_frame == 0.0 {
         let start = base + first_step * frames as f64;
-        (start, start + first_step * (n - 1) as f64)
+        (start, start + first_step * (n - 1) as f64, first_step)
     } else {
         (
             base + ramp.travel(first_step, frames),
             base + ramp.travel(first_step, frames + (n as u64 - 1)),
+            ramp.peak(first_step),
         )
     };
-    let peak = if ramp.per_frame == 0.0 {
-        first_step
-    } else {
-        ramp.peak(first_step)
-    };
-    let (left_pad, right_pad) = if linear {
+    let (left_pad, right_pad) = if interp == SampleInterpolation::Linear {
         (1, 3)
-    } else if peak > 1.0 {
+    } else if interp == SampleInterpolation::Native && peak > 1.0 {
         let h = bank.map_or_else(|| sinc_half_for(peak), |b| b.half) as i64 + 1;
         (h + 1, h + 5)
     } else {
@@ -157,13 +207,14 @@ pub(crate) fn window_span_with_bank(
 
 /// Whether the interpolator has every frame it needs at window position `x`.
 #[inline]
-pub(crate) fn reads(window: usize, x: f64, step: f64, linear: bool) -> bool {
-    if !x.is_finite() || x < if linear { 0.0 } else { 1.0 } {
+pub(crate) fn reads(window: usize, x: f64, step: f64, interp: SampleInterpolation) -> bool {
+    if interp == SampleInterpolation::Linear {
+        return x.is_finite() && x >= 0.0 && (x.floor() as usize) + 2 <= window;
+    }
+    if !x.is_finite() || x < 1.0 {
         return false;
     }
-    if linear {
-        (x.floor() as usize) + 2 <= window
-    } else if step > 1.0 {
+    if interp == SampleInterpolation::Native && step > 1.0 {
         if let Some(bank) = SincBank::of(step) {
             usize::try_from(x.round() as isize)
                 .is_ok_and(|c| c >= bank.half && c - bank.half + bank.padded_frames <= window)
@@ -183,17 +234,17 @@ pub(crate) fn window_frames(
     n: usize,
     cursor: (f64, u64, f64),
     ramp: Ramp,
-    linear: bool,
+    interp: SampleInterpolation,
 ) -> usize {
     let (base, frames, first_step) = cursor;
-    let (lo, span) = window_span_with_bank(n, cursor, ramp, None, linear);
+    let (lo, span) = window_span_with_bank(n, cursor, ramp, None, interp);
     let Some(window) = scratch.window.get(..span.min(SCRATCH)).map(<[_]>::len) else {
         return 0;
     };
     (0..n.min(scratch.raw.len()) as u64)
         .take_while(|&i| {
             let x = base + ramp.travel(first_step, frames + i) - lo as f64;
-            reads(window, x, ramp.step_at(first_step, frames + i), linear)
+            reads(window, x, ramp.step_at(first_step, frames + i), interp)
         })
         .count()
 }
@@ -210,24 +261,38 @@ pub(crate) fn interpolate_window(
     ramp: Ramp,
     cached_bank: Option<&'static SincBank>,
     rows: &mut [ExactRow],
-    linear: bool,
+    interp: SampleInterpolation,
 ) -> usize {
-    // Constant-step fast paths: unity copy, linear, Hermite, or banked sinc.
+    // Integer unity playback is a direct copy for all three laws.
+    let n = n.min(raw_buf.len());
+    let raw = raw_buf.split_at_mut(n).0;
+    if n == 0 {
+        return 0;
+    }
     if ramp.per_frame == 0.0
-        && n > 0
-        && let Some(raw) = raw_buf.get_mut(..n)
+        && first_step == 1.0
+        && base.fract() == 0.0
+        && let Ok(start) = usize::try_from(base as i64 + frames as i64 - lo)
+        && start >= 1
+        && start + n + 2 <= window.len()
+        && let Some(src) = window.get(start..start + n)
     {
-        if first_step == 1.0
-            && base.fract() == 0.0
-            && let Ok(start) = usize::try_from(base as i64 + frames as i64 - lo)
-            && start >= 1
-            && start + n + 2 <= window.len()
-            && let Some(src) = window.get(start..start + n)
-        {
-            raw.copy_from_slice(src);
-            return n;
-        }
-        if linear {
+        raw.copy_from_slice(src);
+        return n;
+    }
+    if interp == SampleInterpolation::Lagrange {
+        return kontra_dsp_core::simd::wavetable::lagrange_stereo_fast(
+            window,
+            raw,
+            base,
+            lo,
+            frames,
+            first_step,
+            (ramp.per_frame, ramp.frames),
+        );
+    }
+    if ramp.per_frame == 0.0 {
+        if interp == SampleInterpolation::Linear {
             return kontra_stream::Sample::resample_linear_const_stereo(
                 window, raw, base, lo, frames, first_step,
             );
@@ -269,7 +334,7 @@ pub(crate) fn interpolate_window(
             );
         }
     }
-    if linear {
+    if interp == SampleInterpolation::Linear {
         return kontra_stream::Sample::resample_linear_ramp_stereo(
             window,
             raw_buf,
@@ -421,29 +486,19 @@ mod tests {
                 for (base, first, n) in [(0.0, 0, 64), (0.0, 1, 64), (0.0, 33, 64), (7.0, 1, 17)] {
                     for chunk in 0..4_000 {
                         let cursor = (base, first + chunk * n as u64, step);
-                        let (lo, span) = window_span_with_bank(n, cursor, ramp, None, false);
-                        let window = vec![[0.5; 2]; span];
-                        let got = interpolate_window(
-                            &window, &mut raw, lo, n, cursor, ramp, None, &mut rows, false,
-                        );
-                        if got != n {
-                            short.push((key, ramp.frames, cursor, n, got));
-                        }
-                        let (lo_lin, span_lin) = window_span_with_bank(n, cursor, ramp, None, true);
-                        let window_lin = vec![[0.5; 2]; span_lin];
-                        let got_lin = interpolate_window(
-                            &window_lin,
-                            &mut raw,
-                            lo_lin,
-                            n,
-                            cursor,
-                            ramp,
-                            None,
-                            &mut rows,
-                            true,
-                        );
-                        if got_lin != n {
-                            short.push((key, ramp.frames, cursor, n, got_lin));
+                        for interp in [
+                            SampleInterpolation::Native,
+                            SampleInterpolation::Linear,
+                            SampleInterpolation::Lagrange,
+                        ] {
+                            let (lo, span) = window_span_with_bank(n, cursor, ramp, None, interp);
+                            let window = vec![[0.5; 2]; span];
+                            let got = interpolate_window(
+                                &window, &mut raw, lo, n, cursor, ramp, None, &mut rows, interp,
+                            );
+                            if got != n {
+                                short.push((key, ramp.frames, cursor, interp, n, got));
+                            }
                         }
                     }
                 }

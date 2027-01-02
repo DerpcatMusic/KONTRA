@@ -288,6 +288,12 @@ impl Resources {
         self.read_direct_bounded(name, None)
     }
 
+    /// Reads `Resources/<name>` while distinguishing absence (`Ok(None)`) from
+    /// a present resource whose file or archive member failed to read (`Err`).
+    pub(crate) fn read_checked(&mut self, name: &str) -> Result<Option<Vec<u8>>, String> {
+        self.read_direct_bounded_checked(name, None)
+    }
+
     /// Reads at most `max_bytes` from `Resources/<name>` without decrypting or
     /// allocating the rest of large archive members (e.g. PNG/SVG headers).
     pub fn read_prefix(&mut self, name: &str, max_bytes: usize) -> Option<Vec<u8>> {
@@ -295,6 +301,16 @@ impl Resources {
     }
 
     fn read_direct_bounded(&mut self, name: &str, max_bytes: Option<usize>) -> Option<Vec<u8>> {
+        self.read_direct_bounded_checked(name, max_bytes)
+            .ok()
+            .flatten()
+    }
+
+    fn read_direct_bounded_checked(
+        &mut self,
+        name: &str,
+        max_bytes: Option<usize>,
+    ) -> Result<Option<Vec<u8>>, String> {
         let normalized = kontra_format::paths::normalize_separators(name);
         let want = format!(
             "/{}",
@@ -304,35 +320,74 @@ impl Resources {
             format!("/{}", stored.replace(['|', '\\'], "/").to_ascii_lowercase()).ends_with(&want)
         };
         let cap_u64 = max_bytes.map_or(LIMIT, |m| (m as u64).min(LIMIT));
+        let mut first_error: Option<String> = None;
         for i in 0..self.sources.len() {
-            let found = match self.sources.get_mut(i)? {
-                Source::Loose(dir) => loose_file_or_image_leaf(dir, &normalized)
-                    .and_then(|path| File::open(path).ok())
-                    .and_then(|f| {
-                        let mut bytes = Vec::new();
-                        f.take(cap_u64).read_to_end(&mut bytes).ok()?;
-                        Some(bytes)
-                    }),
-                Source::Nicnt(file, table, _) => table
-                    .items
-                    .iter()
-                    .find(|item| matches(&item.filename))
-                    .and_then(|item| {
-                        let mut bytes = table.read_item(&mut *file, item, LIMIT).ok()?;
-                        if let Some(max) = max_bytes {
-                            bytes.truncate(max);
+            let Some(source) = self.sources.get_mut(i) else {
+                break;
+            };
+            match source {
+                Source::Loose(dir) => {
+                    let Some(path) = loose_file_or_image_leaf(dir, &normalized) else {
+                        continue;
+                    };
+                    match File::open(&path) {
+                        Ok(f) => {
+                            let mut bytes = Vec::new();
+                            match f.take(cap_u64).read_to_end(&mut bytes) {
+                                Ok(_) => return Ok(Some(bytes)),
+                                Err(e) => {
+                                    first_error.get_or_insert_with(|| format!("read failed: {e}"));
+                                }
+                            }
                         }
-                        Some(bytes)
-                    }),
-                Source::RawNicnt(_) => None,
+                        Err(e) => {
+                            first_error.get_or_insert_with(|| format!("open failed: {e}"));
+                        }
+                    }
+                }
+                Source::Nicnt(file, table, _) => {
+                    let Some(item) = table.items.iter().find(|item| matches(&item.filename)) else {
+                        continue;
+                    };
+                    match table.read_item(&mut *file, item, LIMIT) {
+                        Ok(mut bytes) => {
+                            if let Some(max) = max_bytes {
+                                bytes.truncate(max);
+                            }
+                            return Ok(Some(bytes));
+                        }
+                        Err(e) => {
+                            first_error
+                                .get_or_insert_with(|| format!("container read failed: {e}"));
+                        }
+                    }
+                }
+                Source::RawNicnt(_) => {}
                 Source::Nkr(file, archive, index, _) => {
                     let Some(entry_name) = index.find(&want).map(str::to_owned) else {
                         continue;
                     };
-                    let Ok(Some(entry)) = archive.member(&mut *file, &entry_name) else {
-                        continue;
+                    let entry = match archive.member(&mut *file, &entry_name) {
+                        Ok(Some(entry)) => entry,
+                        Ok(None) => continue,
+                        Err(e) => {
+                            first_error
+                                .get_or_insert_with(|| format!("archive member unreadable: {e}"));
+                            continue;
+                        }
                     };
-                    if max_bytes.is_none() && entry.size > LIMIT {
+                    // Large animated wallpaper strips can exceed the general
+                    // resource budget. The picture decoder bounds decoded frames
+                    // separately and can read non-interlaced strips row by row.
+                    let member_limit = if want.starts_with("/pictures/") && want.ends_with(".png") {
+                        48 << 20
+                    } else {
+                        LIMIT
+                    };
+                    if max_bytes.is_none() && entry.size > member_limit {
+                        first_error.get_or_insert_with(|| {
+                            format!("exceeds {member_limit}-byte limit ({} bytes)", entry.size)
+                        });
                         continue;
                     }
                     let needs_builtin_v100 = entry.header_version == 0x100
@@ -341,42 +396,56 @@ impl Resources {
                         self.keyed = true;
                         self.key = crate::access::library_key(&self.instrument).ok();
                     }
-                    let max_read = cap_u64 as usize;
-                    let found = archive
-                        .read_entry_prefix_with_key(
-                            &mut *file,
-                            &entry.name,
-                            max_read,
-                            self.key.as_deref(),
-                        )
-                        .ok();
-                    // An encrypted archive need not flag its members
-                    // (Afflatus, Dolce): a failed read fetches the key once.
-                    if found.is_none() && !self.keyed {
-                        self.keyed = true;
-                        self.key = crate::access::library_key(&self.instrument).ok();
-                        archive
-                            .read_entry_prefix_with_key(
-                                &mut *file,
-                                &entry.name,
-                                max_read,
-                                self.key.as_deref(),
-                            )
-                            .ok()
-                    } else {
-                        found
+                    let max_read =
+                        max_bytes.map_or(member_limit, |n| (n as u64).min(member_limit)) as usize;
+                    match archive.read_entry_prefix_with_key(
+                        &mut *file,
+                        &entry.name,
+                        max_read,
+                        self.key.as_deref(),
+                    ) {
+                        Ok(bytes) => return Ok(Some(bytes)),
+                        Err(first_err) => {
+                            // An encrypted archive need not flag its members
+                            // (Afflatus, Dolce): a failed read fetches the key once.
+                            if !self.keyed {
+                                self.keyed = true;
+                                self.key = crate::access::library_key(&self.instrument).ok();
+                                match archive.read_entry_prefix_with_key(
+                                    &mut *file,
+                                    &entry.name,
+                                    max_read,
+                                    self.key.as_deref(),
+                                ) {
+                                    Ok(bytes) => return Ok(Some(bytes)),
+                                    Err(retry_err) => {
+                                        first_error.get_or_insert_with(|| {
+                                            format!("archive read failed: {retry_err}")
+                                        });
+                                    }
+                                }
+                            } else {
+                                first_error.get_or_insert_with(|| {
+                                    format!("archive read failed: {first_err}")
+                                });
+                            }
+                        }
                     }
                 }
-            };
-            if found.is_some() {
-                return found;
             }
         }
-        let wallpaper = self.wallpaper(normalized.strip_prefix("pictures/")?)?;
+        let Some(wallpaper) = normalized
+            .strip_prefix("pictures/")
+            .and_then(|rel| self.wallpaper(rel))
+        else {
+            return first_error.map_or(Ok(None), Err);
+        };
         let mut bytes = Vec::new();
-        let file = File::open(wallpaper).ok()?;
-        file.take(cap_u64).read_to_end(&mut bytes).ok()?;
-        Some(bytes)
+        let file = File::open(wallpaper).map_err(|e| format!("open failed: {e}"))?;
+        file.take(cap_u64)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("read failed: {e}"))?;
+        Ok(Some(bytes))
     }
 
     /// The picture an instrument names by its path from the preset
@@ -646,10 +715,22 @@ pub(crate) fn root(path: &Path) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// Whether `dir` is a filesystem or drive root (e.g. `/` or `C:\`).
+/// A drive root is never a Kontakt library root even if a top-level `Samples`
+/// or `Resources` folder exists on that drive.
+pub(crate) fn is_drive_root(dir: &Path) -> bool {
+    dir.parent().is_none()
+}
+
 /// A library root supported by one unambiguous NICNT ancestor.
 pub(crate) fn known_root(path: &Path) -> Option<PathBuf> {
     let mut root = None;
-    for dir in path.ancestors().skip(1).take(DEPTH) {
+    for dir in path
+        .ancestors()
+        .skip(1)
+        .take(DEPTH)
+        .filter(|dir| !is_drive_root(dir))
+    {
         let count = entries(dir)
             .iter()
             .filter(|p| {
@@ -695,7 +776,12 @@ fn find_file_case_insensitive(dir: &Path, file: &OsStr) -> Option<PathBuf> {
 }
 
 fn find_root(path: &Path) -> Option<PathBuf> {
-    let ancestors: Vec<&Path> = path.ancestors().skip(1).take(DEPTH).collect();
+    let ancestors: Vec<&Path> = path
+        .ancestors()
+        .skip(1)
+        .take(DEPTH)
+        .filter(|dir| !is_drive_root(dir))
+        .collect();
     // 1. Walk nearest-first: prefer the nearest `.nicnt` registration file so
     //    libraries with nested `Instruments/Sub/Samples` folders still resolve
     //    their root `.nicnt` and `Resources/`, unless a nearer ancestor is
@@ -1298,6 +1384,46 @@ fn make_plain_nkr_nested(segments: &[&str], payload: &[u8]) -> Vec<u8> {
 
 #[cfg(test)]
 #[test]
+fn archived_picture_png_has_a_separate_bounded_read_budget() {
+    let dir = std::env::temp_dir().join(format!("kontra-picture-budget-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("Samples")).unwrap();
+    let instrument = dir.join("Patch.nki");
+    std::fs::write(&instrument, []).unwrap();
+    for (name, size, allowed) in [
+        ("picture.png", LIMIT + 1, true),
+        ("oversized.png", (48 << 20) + 1, false),
+        ("control.txt", LIMIT + 1, false),
+    ] {
+        let marker = b"fixture";
+        let mut bytes = make_plain_nkr_nested(&["Resources", "pictures", name], marker);
+        let size_offset = bytes.len() - marker.len() - 8;
+        bytes[size_offset..size_offset + 4].copy_from_slice(&(size as u32).to_le_bytes());
+        let archive = dir.join(format!("{name}.nkr"));
+        std::fs::write(&archive, &bytes).unwrap();
+        File::options()
+            .write(true)
+            .open(&archive)
+            .unwrap()
+            .set_len(bytes.len() as u64 - marker.len() as u64 + size)
+            .unwrap();
+        let mut resources = Resources::open(&instrument);
+        let path = format!("pictures/{name}");
+        assert_eq!(
+            resources.read_prefix(&path, marker.len()).as_deref(),
+            Some(marker.as_slice())
+        );
+        let full = resources.read_checked(&path);
+        if allowed {
+            assert_eq!(full.unwrap().unwrap().len() as u64, size);
+        } else {
+            assert!(full.unwrap_err().contains("exceeds"), "{name}");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(test)]
+#[test]
 fn preferred_nkr_is_selected_ahead_of_alphabetically_earlier_nkr() {
     let dir = std::env::temp_dir().join(format!("kontra-preferred-nkr-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -1672,4 +1798,19 @@ fn wallpaper_resolves_k4_relative_and_mixed_case_paths() {
     assert_eq!(res.read("pictures/alicia_skin.tga"), None);
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn drive_root_is_never_treated_as_library_root() {
+    let fs_root = Path::new(std::path::MAIN_SEPARATOR_STR);
+    assert!(is_drive_root(fs_root));
+    assert!(!is_drive_root(&fs_root.join("kontra_not_a_root")));
+    // Even if a top-level `Samples` or `Resources` folder existed at the
+    // filesystem root, an instrument inside a direct child folder must never
+    // resolve the drive root as its Kontakt library root.
+    let preset = fs_root
+        .join("kontra_nonexistent_library_1644")
+        .join("Patch.nki");
+    assert_ne!(find_root(&preset).as_deref(), Some(fs_root));
+    assert_ne!(known_root(&preset).as_deref(), Some(fs_root));
 }

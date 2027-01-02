@@ -157,7 +157,7 @@ impl Rack {
             );
             #[cfg(not(feature = "compat"))]
             let mut started = started(plan, &Default::default(), saved, (client, rate), near_ref);
-            started.diagnostics = diagnostics;
+            started.diagnostics.extend(diagnostics);
             #[cfg(feature = "compat")]
             {
                 started.snapshot_base = opened_base;

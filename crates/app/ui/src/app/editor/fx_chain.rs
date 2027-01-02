@@ -20,7 +20,9 @@ use super::super::{Action, Part, View};
 use super::beside_thumb;
 use super::fx_stack::{self, count_active, is_loaded};
 use super::modulation::typed;
-use super::widgets::{WorkbenchUiState, derive_active_rack, drag_tx_id, emit_edit, resolve_group};
+use super::widgets::{
+    WorkbenchUiState, derive_active_rack, drag_tx_id, emit_edit, fact, resolve_group,
+};
 
 pub(super) const OUT_LABELS: [&str; 16] = [
     "st.1", "st.2", "st.3", "st.4", "st.5", "st.6", "st.7", "st.8", "st.9", "st.10", "st.11",
@@ -118,14 +120,20 @@ pub(super) fn view(
     _p: &Part,
     v: &mut View,
     part: usize,
+    pane_h: f32,
     state: &mut WorkbenchUiState,
     out: &mut Vec<Action>,
 ) -> El {
-    let pane = ui
-        .rect(format!("ed-{part}-main-scroll"))
-        .map_or(CONTROL * 22.0, |r| r.h);
-    let (page, picker) =
-        rack_inspector(ui, t, snap, part, &mut v.editor_selection, state, pane, out);
+    let (page, picker) = rack_inspector(
+        ui,
+        t,
+        snap,
+        part,
+        &mut v.editor_selection,
+        state,
+        pane_h,
+        out,
+    );
     stack([page, picker]).w(Len::Fill)
 }
 
@@ -353,7 +361,7 @@ fn bus_sends(
     out: &mut Vec<Action>,
 ) -> Vec<El> {
     let mut rows = Vec::with_capacity(bus.sends.len());
-    for &(send, ref name, level_db) in &bus.sends {
+    for &(send, _, ref name, level_db) in &bus.sends {
         let mut now = f64::from(level_db);
         let id = format!("ed-{part}-bus-{}-send-{send}", bus.index);
         let mut v = level(id, &mut now, 6.0, -60.0).label(name.clone());
@@ -488,8 +496,4 @@ pub(super) fn bus_inserts(
         );
     }
     rows
-}
-
-fn fact(t: &Tokens, s: &str) -> El {
-    ui::text(t, s, TextSize::Caption, TextTone::Secondary)
 }

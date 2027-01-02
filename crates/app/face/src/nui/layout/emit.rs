@@ -20,10 +20,8 @@ fn color_arg(args: &[Prop], default: [f64; 4]) -> [f64; 4] {
     }
 }
 
-fn effect_kind(args: &[Prop]) -> Option<String> {
-    text(arg(args, "kind"))
-        .or_else(|| text(arg(args, "type")))
-        .map(str::to_ascii_lowercase)
+fn effect_kind(args: &[Prop]) -> Option<&str> {
+    text(arg(args, "kind")).or_else(|| text(arg(args, "type")))
 }
 
 fn rebind_widget(base: ui::Widget, rect: ui::Rect) -> ui::Widget {
@@ -174,9 +172,11 @@ pub(super) fn emit_border(bld: &mut Builder<'_>, r: ui::Rect, args: &[Prop], env
 
 /// Under-node visual layers from `.effect(...)` (shadow, blur).
 pub(super) fn emit_effect_under(bld: &mut Builder<'_>, r: ui::Rect, args: &[Prop], env: Env) {
-    match effect_kind(args).as_deref() {
-        Some("shadow" | "drop_shadow") => emit_shadow(bld, r, args, env),
-        Some("blur") => emit_blur(bld, r, args, env),
+    match effect_kind(args) {
+        Some(k) if k.eq_ignore_ascii_case("shadow") || k.eq_ignore_ascii_case("drop_shadow") => {
+            emit_shadow(bld, r, args, env);
+        }
+        Some(k) if k.eq_ignore_ascii_case("blur") => emit_blur(bld, r, args, env),
         _ => {
             if let Some(sub) = arg(args, "shadow").or_else(|| arg(args, "drop_shadow")) {
                 emit_shadow(bld, r, std::slice::from_ref(sub), env);
@@ -190,7 +190,7 @@ pub(super) fn emit_effect_under(bld: &mut Builder<'_>, r: ui::Rect, args: &[Prop
 
 /// Over-node visual layers from `.effect(...)` (border).
 pub(super) fn emit_effect_over(bld: &mut Builder<'_>, r: ui::Rect, args: &[Prop], env: Env) {
-    if effect_kind(args).as_deref() == Some("border") {
+    if effect_kind(args).is_some_and(|k| k.eq_ignore_ascii_case("border")) {
         emit_border(bld, r, args, env);
     } else if let Some(sub) = arg(args, "border") {
         emit_border(bld, r, std::slice::from_ref(sub), env);

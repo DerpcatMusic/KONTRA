@@ -35,7 +35,7 @@ pub(crate) fn high_cut_hz(x: f32) -> f32 {
 /// `(200 + 200·max(0, x − 0.5)) / A^(1/4)` Hz, where `A = 10^(−24x / 20)`.
 pub(crate) fn low_shelf_hz(x: f32) -> f32 {
     let x = x.clamp(0.0, 1.0);
-    let a = 10f32.powf(-24.0 * x / 20.0);
+    let a = kontra_format::math::db_to_gain(-24.0 * x);
     (200.0 + 200.0 * (x - 0.5).max(0.0)) / a.sqrt().sqrt()
 }
 
@@ -154,32 +154,28 @@ pub(crate) fn raum(p: [f32; 15]) -> ir::Reverb {
 /// (`Kontakt 8.exe` [ref] and
 /// `fx_raum_delight_psyche_vibrato_phasis_replika.tsv:78-97`).
 pub(crate) fn saved(version: u16, public: &[u8]) -> Option<([f32; 15], f32, Vec<&'static str>)> {
+    use kontra_kontakt_effects::module::{bool_f, f32_le, flag_at, i32_le};
     if version != 0x10 || public.len() < 67 {
         return None;
     }
-    let kind = i32::from_le_bytes(public.get(0..4)?.try_into().ok()?);
+    let kind = i32_le(public, 0)?;
     if !(0..=2).contains(&kind) {
         return None;
     }
-    let f = |offset: usize| {
-        let bytes = public.get(offset..offset + 4)?.try_into().ok()?;
-        Some(f32::from_le_bytes(bytes)).filter(|v| v.is_finite())
-    };
-    let flag = |offset: usize| public.get(offset).map(|&b| b != 0);
-    let predelay = f(4)?;
-    let feedback = f(8)?;
-    let low_shelf = f(12)?;
-    let high_cut = f(16)?;
-    let reverb = f(20)?;
-    let diffusion = f(24)?;
-    let decay = f(28)?;
-    let modulation = f(32)?;
-    let size = f(36)?;
-    let damping = f(40)?;
-    let rate = f(44)?;
-    let freeze = flag(52)?;
-    let sparse = flag(53)?;
-    let sync_beats = f(54)?;
+    let predelay = f32_le(public, 4)?;
+    let feedback = f32_le(public, 8)?;
+    let low_shelf = f32_le(public, 12)?;
+    let high_cut = f32_le(public, 16)?;
+    let reverb = f32_le(public, 20)?;
+    let diffusion = f32_le(public, 24)?;
+    let decay = f32_le(public, 28)?;
+    let modulation = f32_le(public, 32)?;
+    let size = f32_le(public, 36)?;
+    let damping = f32_le(public, 40)?;
+    let rate = f32_le(public, 44)?;
+    let freeze = flag_at(public, 52)?;
+    let sparse = flag_at(public, 53)?;
+    let sync_beats = f32_le(public, 54)?;
     let sync_unit =
         crate::psyche::beats_to_sync_unit(Some(sync_beats).filter(|&b| b > 1e-9)) as f32;
     Some((
@@ -195,8 +191,8 @@ pub(crate) fn saved(version: u16, public: &[u8]) -> Option<([f32; 15], f32, Vec<
             modulation,
             rate,
             feedback,
-            f32::from(u8::from(freeze)),
-            f32::from(u8::from(sparse)),
+            bool_f(freeze),
+            bool_f(sparse),
             reverb,
             sync_unit,
         ],

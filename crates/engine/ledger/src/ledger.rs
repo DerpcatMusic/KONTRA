@@ -134,6 +134,8 @@ pub struct Note {
     /// "From script" modulator values, `(index, value)`, ±1 000 000.
     // ponytail: four indices per note; a ring when a library sends more.
     pub mod_values: [Option<(u16, Ramp)>; 4],
+    /// Fast O(1) flag set once any per-note script modulator value is written.
+    pub has_mod_values: bool,
     /// The first script slot that sees the note: 0 for a host note, one past
     /// the slot that played it.
     pub first: u8,
@@ -153,6 +155,10 @@ pub struct Note {
     /// Seconds the key had been held when the note's zones last started:
     /// the release-trigger counter's input.
     pub held: f32,
+    /// Monotonic per-note voice ordinal assigned on admission.
+    pub voice_ordinal: u32,
+    /// Per-phrase voice ordinal (resets when no note is currently held).
+    pub legato_ordinal: u32,
 }
 
 impl Note {
@@ -196,6 +202,7 @@ impl Note {
             custom: [0; 16],
             zone_slot: -1,
             mod_values: [None; 4],
+            has_mod_values: false,
             first: 0,
             pass: 0,
             marks: 0,
@@ -204,6 +211,8 @@ impl Note {
             output_index: 0,
             end_epoch: 0,
             held: 0.0,
+            voice_ordinal: 0,
+            legato_ordinal: 0,
         }
     }
 
@@ -233,6 +242,7 @@ impl Note {
         frames: u64,
         from: i32,
     ) {
+        self.has_mod_values = true;
         set_ramp(&mut self.mod_values, index, value, now, frames, from);
     }
 
@@ -380,6 +390,8 @@ pub struct Ledger {
 
 /// The most notes a ledger holds: an event id keeps 16 bits of the slot.
 pub const MAX_NOTES: usize = 1 << 16;
+/// How far up a chain of scripts' notes a walk goes.
+const MAX_DEPTH: usize = 32;
 
 impl Ledger {
     /// Room for `capacity` notes, at most [`MAX_NOTES`] (more would share
@@ -447,18 +459,33 @@ impl Ledger {
     }
 
     /// Whether the release of `r` is still to come: its key's, its own
-    /// scheduled end or its parent's. A parent with no set end counts while
-    /// it `sounds`: a silent one stays only for its children.
-    pub fn awaits_release(&self, r: NoteRef, sounds: &impl Fn(NoteRef) -> bool) -> bool {
-        self.get(r).is_some_and(|n| match n.origin {
-            Origin::Host => !n.is_up() || n.pedal_held || n.sostenuto_held,
-            _ if n.is_up() => false,
-            Origin::Script => n.end_epoch != 0,
-            Origin::Child(p) => {
-                let ends = |p| sounds(p) && self.get(p).is_some_and(|n| !n.is_up());
-                n.end_epoch != 0 || ends(p) || self.awaits_release(p, sounds)
+    /// scheduled end or its parent's. For a note a script ignored, a parent
+    /// with no set end counts while it `sounds`: a silent one stays only for
+    /// its children.
+    pub fn awaits_release(&self, r: NoteRef, sounds: impl Fn(NoteRef) -> bool) -> bool {
+        let held = |n: &Note| !n.is_up() || n.pedal_held || n.sostenuto_held;
+        let mut at = r;
+        for _ in 0..MAX_DEPTH {
+            let Some(n) = self.get(at) else { return false };
+            let parent = match n.origin {
+                Origin::Host => return held(n),
+                _ if n.is_up() => return false,
+                Origin::Child(p) => Some(p),
+                Origin::Script => None,
+            };
+            if at == r && !n.ignored {
+                return parent.and_then(|p| self.get(p)).is_some_and(held);
             }
-        })
+            if n.end_epoch != 0 {
+                return true;
+            }
+            let Some(p) = parent else { return false };
+            if sounds(p) && self.get(p).is_some_and(|n| !n.is_up()) {
+                return true;
+            }
+            at = p;
+        }
+        false
     }
 
     /// As [`Self::get`], to change it.

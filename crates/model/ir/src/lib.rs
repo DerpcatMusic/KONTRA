@@ -1830,6 +1830,47 @@ pub struct Diagnostic {
     pub detail: String,
 }
 
+/// Stable support categories shared by the host, inspector and parity checks.
+/// Match producer IDs exactly so "missing script file" cannot imply a compile failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiagnosticKind {
+    Sample,
+    ScriptCompile,
+    Asset,
+    Other,
+}
+
+impl Diagnostic {
+    #[must_use]
+    pub fn kind(&self) -> DiagnosticKind {
+        match self.feature.as_str() {
+            "samples not found"
+            | "sample file"
+            | "sample-open"
+            | "sample-load"
+            | "missing sample"
+            | "missing sample table entry"
+            | "xml_missing_sample"
+            | "xml_sample_error"
+            | "ir.zone.sample_out_of_bounds"
+            | "zone skipped (unresolved sample)"
+            | "sample.missing"
+            | "group reload" => DiagnosticKind::Sample,
+            "script compile" | "script.compile" => DiagnosticKind::ScriptCompile,
+            "missing script file"
+            | "script linked file missing"
+            | "script linked file unreadable"
+            | "missing impulse response"
+            | "impulse-open"
+            | "missing impulse response table entry"
+            | "missing picture"
+            | "missing asset"
+            | "missing file" => DiagnosticKind::Asset,
+            _ => DiagnosticKind::Other,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Impact {
     /// Nothing audible.

@@ -5,3 +5,11 @@ xtask = "run -p xtask --"
 # unification silently re-enables `compat` from tools/tests (e.g. kontra-inspect, ui-shots)
 # even when building `kontra-plugin --no-default-features --features clap,vst3,matari`,
 # which would leak proprietary/DRM format crates into the zero-DRM open-source build.
+
+# The exported Core workspace has its own Cargo config. Never inherit a parent
+# workspace's release key or support endpoint in personal builds.
+[env]
+MOOSE_UPDATE_NAMESPACE = "DerpcatMusic/KONTRA"
+MOOSE_DEFAULT_UPDATE_ENDPOINT = "https://derpcatmusic.github.io/KONTRA/updates/latest.json"
+MOOSE_DEFAULT_UPDATE_KEYS = "629b70934fdcc08fb8e1658ce489be0e31998487322517dc0edae9e5c794b703"
+MOOSE_DEFAULT_DIAGNOSTICS_ENDPOINT = ""

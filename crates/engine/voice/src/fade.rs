@@ -2,34 +2,28 @@
 //! which keeps running underneath. A stopping fade ends the voice at
 //! silence; any other holds where it arrives until the next.
 
-/// The shape `c(t)` of a fade, `t` 0..=1 of its length. Rising, the gain is
-/// `from + (to − from)·c(t)`; falling, `to + (from − to)·c(1 − t)`, so a
-/// fade out mirrors the fade in.
+/// The shape `c(t)` of a fade, `t` 0..=1 of its length.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FadeCurve {
-    /// `t`.
     #[default]
     Linear,
-    /// `sin(πt/2)`: equal power.
     QuarterSine,
-    /// `(1 − cos πt)/2`.
     HalfCosine,
-    /// `t²`.
     Square,
-    /// `1 − (1 − t)²`.
     InverseSquare,
 }
-
 impl FadeCurve {
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub fn at(self, t: f32) -> f32 {
-        use std::f32::consts::{FRAC_PI_2, PI};
         let t = t.clamp(0.0, 1.0);
         match self {
             Self::Linear => t,
-            Self::QuarterSine => (FRAC_PI_2 * t).sin(),
-            Self::HalfCosine => 0.5 * (1.0 - (PI * t).cos()),
+            Self::QuarterSine => kontra_dsp_core::math::fast_quarter_sine_f32(t),
+            Self::HalfCosine => {
+                let s = kontra_dsp_core::math::fast_quarter_sine_f32(t);
+                s * s
+            }
             Self::Square => t * t,
             Self::InverseSquare => {
                 let u = 1.0 - t;
@@ -38,19 +32,13 @@ impl FadeCurve {
         }
     }
 }
-
 /// Where a fade goes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FadeTarget {
-    /// To silence, where the voice ends.
     End,
-    /// To this gain (0 silent, 1 full), where the voice plays on.
     Hold(f32),
-    /// To full gain from silence, or from the current gain if already fading in.
     In,
 }
-
-/// The fade gain and where it is going.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Fade {
     level: f32,
@@ -62,9 +50,7 @@ pub(crate) struct Fade {
     stop: bool,
     curve: FadeCurve,
 }
-
 impl Fade {
-    /// Full level, not moving.
     pub(crate) const NONE: Self = Self {
         level: 1.0,
         from: 1.0,
@@ -75,16 +61,11 @@ impl Fade {
         stop: false,
         curve: FadeCurve::Linear,
     };
-
-    /// Silent, not moving: where a voice that fades in from its start begins.
     pub(crate) const SILENT: Self = Self {
         level: 0.0,
         to: 0.0,
         ..Self::NONE
     };
-
-    /// Ramps from where it is to `target` over `frames` (at least 2) along
-    /// `curve`. An ending fade is final: a later one may only end it sooner.
     pub(crate) fn start(&mut self, target: FadeTarget, frames: u32, curve: FadeCurve) {
         let frames = frames.max(2);
         let (to, stop) = match target {
@@ -96,11 +77,7 @@ impl Fade {
         if self.stop && !(stop && frames < self.left) {
             return;
         }
-        // Kontakt `fade_in`: starting a fade-in on a
-        // voice that is not already mid-fade-in resets its level to 0 first.
         let mid_fade_in = !self.stop && self.left > 0 && self.to > self.from;
-        // Already silent when asked to end: finish on the next frame instead
-        // of holding the voice slot open for a silent fade-out on rapid repeats.
         if stop && !mid_fade_in && self.level <= 0.0 {
             *self = Self {
                 level: 0.0,
@@ -131,38 +108,69 @@ impl Fade {
             ..*self
         };
     }
-
     #[inline(always)]
     pub(crate) fn level(&self) -> f32 {
         self.level
     }
-
-    /// The gain for the next frame.
+    #[inline(always)]
+    fn gain_at(&self, curve: FadeCurve, frame: u32) -> f32 {
+        let t = frame as f32 * self.inv_frames;
+        if self.to >= self.from {
+            self.from + (self.to - self.from) * curve.at(t)
+        } else {
+            self.to + (self.from - self.to) * curve.at(1.0 - t)
+        }
+    }
     #[inline(always)]
     pub(crate) fn next(&mut self) -> f32 {
         if self.left > 0 {
             self.left -= 1;
-            if self.left == 0 {
-                self.level = self.to;
-            } else {
-                let t = (self.frames - self.left) as f32 * self.inv_frames;
-                self.level = if self.to >= self.from {
-                    self.from + (self.to - self.from) * self.curve.at(t)
-                } else {
-                    self.to + (self.from - self.to) * self.curve.at(1.0 - t)
-                };
-            }
+            self.level = match self.left {
+                0 => self.to,
+                left => self.gain_at(self.curve, self.frames - left),
+            };
         }
         self.level
     }
-
-    /// No ramp in flight: each frame returns the same level.
+    #[inline(never)]
+    pub(crate) fn scale(&mut self, levels: &mut [f32]) {
+        match self.curve {
+            FadeCurve::Linear => self.scale_along(FadeCurve::Linear, levels),
+            FadeCurve::Square => self.scale_along(FadeCurve::Square, levels),
+            FadeCurve::InverseSquare => self.scale_along(FadeCurve::InverseSquare, levels),
+            curve => self.scale_along(curve, levels),
+        }
+    }
+    #[inline(always)]
+    fn scale_along(&mut self, curve: FadeCurve, levels: &mut [f32]) {
+        let ramp = levels.len().min(self.left.saturating_sub(1) as usize);
+        let (head, tail) = levels.split_at_mut(ramp);
+        let (fade, played) = (*self, self.frames - self.left);
+        for (i, level) in head.iter_mut().enumerate() {
+            *level *= fade.gain_at(curve, played + 1 + i as u32);
+        }
+        if ramp > 0 {
+            self.left -= ramp as u32;
+            self.level = self.gain_at(curve, self.frames - self.left);
+        }
+        for level in tail {
+            *level *= self.next();
+        }
+    }
     #[inline(always)]
     pub(crate) fn settled(&self) -> bool {
         self.left == 0
     }
-
-    /// Whether a stopping fade has reached silence.
+    pub(crate) fn is_ending(&self) -> bool {
+        self.stop
+    }
+    pub(crate) fn live_frames(&self, requested: usize) -> usize {
+        if self.stop {
+            requested.min(self.left.max(1) as usize)
+        } else {
+            requested
+        }
+    }
     #[inline(always)]
     pub(crate) fn ended(&self) -> bool {
         self.stop && self.left == 0
@@ -175,6 +183,44 @@ mod tests {
 
     fn run(fade: &mut Fade, frames: usize) -> Vec<f32> {
         (0..frames).map(|_| fade.next()).collect()
+    }
+
+    #[test]
+    fn scaling_a_block_matches_frame_by_frame_playback() {
+        use FadeCurve::{HalfCosine, InverseSquare, Linear, QuarterSine, Square};
+        for curve in [Linear, QuarterSine, HalfCosine, Square, InverseSquare] {
+            for target in [FadeTarget::End, FadeTarget::In, FadeTarget::Hold(0.3)] {
+                for frames in [2, 63, 64, 65, 997] {
+                    for block in [1, 7, 64] {
+                        let mut fast = Fade::NONE;
+                        fast.start(target, frames, curve);
+                        let mut slow = fast;
+                        for _ in 0..frames as usize / block + 2 {
+                            let mut got: Vec<f32> =
+                                (0..block).map(|i| 0.9 - i as f32 * 0.01).collect();
+                            let want: Vec<u32> = got
+                                .iter()
+                                .map(|level| (level * slow.next()).to_bits())
+                                .collect();
+                            fast.scale(&mut got);
+                            let got: Vec<u32> = got.iter().map(|v| v.to_bits()).collect();
+                            assert_eq!(got, want, "{curve:?} {target:?} {frames} {block}");
+                            assert_eq!(fast, slow);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scaling_by_a_settled_fade_of_any_length_holds_its_level() {
+        let mut fade = Fade::NONE;
+        fade.start(FadeTarget::Hold(0.5), u32::MAX, FadeCurve::Linear);
+        (fade.left, fade.level) = (0, fade.to);
+        let mut levels = [1.0; 3];
+        fade.scale(&mut levels);
+        assert_eq!(levels, [0.5; 3]);
     }
 
     #[test]

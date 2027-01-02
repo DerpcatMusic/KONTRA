@@ -1,6 +1,8 @@
 //! EQ bands and filters as stages on summed audio.
 
-use kontra_dsp::eq::{Bell, Biquad, Side};
+use kontra_dsp::core::eq::{
+    Bell, Biquad, Side, process_cascade, process_cascade_batch_4, process_cascade_batch_8,
+};
 use kontra_dsp::filter::{
     ArMode, Formant, LadderKind, MonarkMode, Pass, PassBank, PassBankSettings, Shape, SvDualMode,
     Svf, VowelSet, Vowels,
@@ -95,15 +97,54 @@ impl VoiceEq {
         self.rate = rate;
     }
 
+    #[inline]
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
         if self.pass_cfg.hp_on || self.pass_cfg.lp_on {
             self.pass.process(io);
         }
-        for (f, b) in self.biquads.iter_mut().zip(&self.bells) {
-            if b.sounds() || !f.is_silent() {
-                f.process(io);
+        process_cascade(&mut self.biquads, io);
+    }
+
+    #[inline]
+    pub fn process_4_batch(mut eqs: [&mut Self; 4], mut io: [&mut [[f32; 2]]; 4]) {
+        for (eq, buf) in eqs.iter_mut().zip(io.iter_mut()) {
+            if eq.pass_cfg.hp_on || eq.pass_cfg.lp_on {
+                eq.pass.process(buf);
             }
         }
+        let [e0, e1, e2, e3] = eqs;
+        process_cascade_batch_4(
+            [
+                &mut e0.biquads,
+                &mut e1.biquads,
+                &mut e2.biquads,
+                &mut e3.biquads,
+            ],
+            io,
+        );
+    }
+
+    #[inline]
+    pub fn process_8_batch(mut eqs: [&mut Self; 8], mut io: [&mut [[f32; 2]]; 8]) {
+        for (eq, buf) in eqs.iter_mut().zip(io.iter_mut()) {
+            if eq.pass_cfg.hp_on || eq.pass_cfg.lp_on {
+                eq.pass.process(buf);
+            }
+        }
+        let [e0, e1, e2, e3, e4, e5, e6, e7] = eqs;
+        process_cascade_batch_8(
+            [
+                &mut e0.biquads,
+                &mut e1.biquads,
+                &mut e2.biquads,
+                &mut e3.biquads,
+                &mut e4.biquads,
+                &mut e5.biquads,
+                &mut e6.biquads,
+                &mut e7.biquads,
+            ],
+            io,
+        );
     }
 
     pub fn is_silent(&self) -> bool {

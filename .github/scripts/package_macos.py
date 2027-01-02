@@ -22,7 +22,7 @@ def app_info(version: str) -> dict:
         'CFBundleDevelopmentRegion': 'en',
         'CFBundleDisplayName': 'KONTRA',
         'CFBundleExecutable': 'KONTRA',
-        'CFBundleIdentifier': 'audio.matari.kontra-v3.standalone',
+        'CFBundleIdentifier': 'com.derpcatmusic.kontra.standalone',
         'CFBundleInfoDictionaryVersion': '6.0',
         'CFBundleName': 'KONTRA',
         'CFBundlePackageType': 'APPL',

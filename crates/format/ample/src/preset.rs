@@ -79,6 +79,8 @@ pub struct Preset {
     pub sound_mode: Option<SoundMode>,
     /// Ample playing mode (`Play Mode`: `0` = Instrument, `1` = Keyboard, `2` = Solo).
     pub play_mode_index: u8,
+    /// Whether the preset XML explicitly declared a `Play Mode` parameter.
+    pub play_mode_explicit: bool,
     /// Sample pre-attack start offset in milliseconds (`M-Start Time`, default `35.0` ms).
     pub start_time_ms: f32,
     /// Envelope attack time in milliseconds (`M-Attack Time`, default `1.0` ms).
@@ -149,6 +151,7 @@ impl Default for Preset {
             mic2_gain: 1.0,
             sound_mode: None,
             play_mode_index: 0,
+            play_mode_explicit: false,
             start_time_ms: 35.0,
             attack_time_ms: 1.0,
             decay_time_ms: 500.0,
@@ -435,7 +438,7 @@ fn linear_to_db(gain: f32) -> f32 {
     if !gain.is_finite() || gain <= 1e-4 {
         -96.0
     } else {
-        (20.0 * gain.log10()).clamp(-96.0, 24.0)
+        kontra_format::math::gain_to_db(gain).clamp(-96.0, 24.0)
     }
 }
 
@@ -447,11 +450,7 @@ fn parse_send_level(raw: f32, is_state_doc: bool) -> (f32, f32) {
     }
     if raw < 0.0 || (is_state_doc && raw == 0.0) {
         let db = raw.clamp(-96.0, 6.0);
-        let lin = if db <= -90.0 {
-            0.0
-        } else {
-            10.0_f32.powf(db / 20.0).clamp(0.0, 1.0)
-        };
+        let lin = kontra_format::math::db_to_gain_floor(db, -90.0).clamp(0.0, 1.0);
         (lin, db)
     } else {
         let lin = raw.clamp(0.0, 1.0);
@@ -666,7 +665,9 @@ pub fn parse_xml(xml: &str) -> Result<Preset, crate::dbconfig::ParseError> {
     let fx_enabled = get_bool("FX-Bypassed", true);
 
     let sound_mode = get_str("Sound Mode").and_then(SoundMode::parse);
-    let play_mode_index = get_f32("Play Mode", 0.0).round().clamp(0.0, 2.0) as u8;
+    let play_mode_opt = get_f32_opt("Play Mode");
+    let play_mode_explicit = play_mode_opt.is_some();
+    let play_mode_index = play_mode_opt.unwrap_or(0.0).round().clamp(0.0, 2.0) as u8;
     let start_time_ms = get_f32("M-Start Time", 35.0).clamp(0.0, 50.0);
     let attack_time_ms = get_f32("M-Attack Time", 1.0).clamp(0.0, 500.0);
     let decay_time_ms = get_f32("M-Decay Time", 500.0).clamp(1.0, 10_000.0);
@@ -693,6 +694,7 @@ pub fn parse_xml(xml: &str) -> Result<Preset, crate::dbconfig::ParseError> {
         mic2_gain,
         sound_mode,
         play_mode_index,
+        play_mode_explicit,
         start_time_ms,
         attack_time_ms,
         decay_time_ms,
@@ -1315,6 +1317,25 @@ fn parse_reverb(
     }
 }
 
+fn inline_fx(kind: ir::EffectKind) -> Option<ir::Effect> {
+    Some(ir::Effect {
+        kind,
+        bypass: false,
+        output: 1.0,
+        dry: 0.0,
+    })
+}
+
+fn tap_delay_time(delay: &DelaySettings, tap: &DelayTap) -> ir::DelayTime {
+    let steps_per_beat = f32::from(delay.grid.max(1));
+    let beats = (tap.time_steps / steps_per_beat).clamp(0.0625, 8.0);
+    if delay.bpm_sync {
+        ir::DelayTime::Beats(beats)
+    } else {
+        ir::DelayTime::Ms(((60_000.0 / delay.bpm) * beats).clamp(1.0, 4000.0))
+    }
+}
+
 /// Translates [`Preset`] FX settings into `ir::Instrument` inserts and sends.
 pub fn apply_fx(preset: &Preset, inst: &mut ir::Instrument) {
     inst.output.volume_db = preset.master_volume_db;
@@ -1328,28 +1349,55 @@ pub fn apply_fx(preset: &Preset, inst: &mut ir::Instrument) {
         && amp.enabled
     {
         if amp.overdrive {
-            let (drive, level) = amp.pedal.as_ref().map_or_else(
-                || ((amp.gain * 6.0).max(0.8), 1.0),
+            let (drive, level, tone) = amp.pedal.as_ref().map_or_else(
+                || ((amp.gain * 6.0).max(0.8), 1.0, 0.5),
                 |p| {
                     (
                         (p.drive * 6.0).max(0.8),
                         (0.75 + p.level * 0.6).clamp(0.5, 1.5),
+                        p.tone.clamp(0.0, 1.0),
                     )
                 },
             );
-            inst.inserts.push(Some(ir::Effect {
-                kind: ir::EffectKind::Overdrive(ir::Overdrive {
+            inst.inserts
+                .push(inline_fx(ir::EffectKind::Overdrive(ir::Overdrive {
                     split_hz: [250.0, 1200.0, 4500.0],
-                    smooth_hz: [400.0, 2500.0, 6000.0],
+                    smooth_hz: [350.0, 1400.0 + tone * 2200.0, 2200.0 + tone * 7600.0],
                     drive,
                     mix: 1.0,
                     level,
                     curve: std::borrow::Cow::Borrowed(&[]),
-                }),
-                bypass: false,
-                output: 1.0,
-                dry: 0.0,
-            }));
+                })));
+            if let Some(p) = &amp.pedal
+                && (p.bass_db.abs() > 0.1 || p.mid_db.abs() > 0.1 || p.treble_db.abs() > 0.1)
+            {
+                let mut bands = [ir::Bell::FLAT; 4];
+                if p.bass_db.abs() > 0.1 {
+                    bands[0] = ir::Bell {
+                        shape: ir::Shape::LowShelf,
+                        hz: 120.0,
+                        q: 0.7,
+                        gain_db: p.bass_db,
+                    };
+                }
+                if p.mid_db.abs() > 0.1 {
+                    bands[1] = ir::Bell {
+                        shape: ir::Shape::Peak,
+                        hz: p.mid_freq_hz.clamp(200.0, 5000.0),
+                        q: 1.2,
+                        gain_db: p.mid_db,
+                    };
+                }
+                if p.treble_db.abs() > 0.1 {
+                    bands[2] = ir::Bell {
+                        shape: ir::Shape::HighShelf,
+                        hz: 4000.0,
+                        q: 0.7,
+                        gain_db: p.treble_db,
+                    };
+                }
+                inst.inserts.push(inline_fx(ir::EffectKind::Eq(bands)));
+            }
         }
         // Calibrate normalized 0..1 Ample amp knobs onto `ir::AmpStack`'s real
         // preamp/master gain domain (matching `kontakt-effects/src/amps.rs`),
@@ -1382,8 +1430,8 @@ pub fn apply_fx(preset: &Preset, inst: &mut ir::Instrument) {
                 (0.85 + amp.master * 0.85).clamp(0.5, 1.8),
             ),
         };
-        inst.inserts.push(Some(ir::Effect {
-            kind: ir::EffectKind::AmpStack(ir::AmpStack {
+        inst.inserts
+            .push(inline_fx(ir::EffectKind::AmpStack(ir::AmpStack {
                 voicing,
                 preamp_gain,
                 alt_preamp_gain: preamp_gain,
@@ -1406,11 +1454,7 @@ pub fn apply_fx(preset: &Preset, inst: &mut ir::Instrument) {
                 geq_enabled: false,
                 mono: false,
                 geq_db: [0.0; 9],
-            }),
-            bypass: false,
-            output: 1.0,
-            dry: 0.0,
-        }));
+            })));
     }
 
     if let Some(cab) = &preset.cabinet
@@ -1435,8 +1479,8 @@ pub fn apply_fx(preset: &Preset, inst: &mut ir::Instrument) {
     if let Some(comp) = &preset.compressor
         && comp.enabled
     {
-        inst.inserts.push(Some(ir::Effect {
-            kind: ir::EffectKind::Compressor(ir::Compressor {
+        inst.inserts
+            .push(inline_fx(ir::EffectKind::Compressor(ir::Compressor {
                 threshold_db: comp.threshold_db,
                 ratio: comp.ratio,
                 knee_db: if comp.soft_knee { 6.0 } else { 0.0 },
@@ -1454,22 +1498,12 @@ pub fn apply_fx(preset: &Preset, inst: &mut ir::Instrument) {
                 },
                 sidechain_hz: None,
                 sidechain_bus: None,
-            }),
-            bypass: false,
-            output: 1.0,
-            dry: 0.0,
-        }));
+            })));
     }
 
     if preset.eq_enabled && !preset.eq_bands.is_empty() {
         for chunk in preset.eq_bands.chunks(4) {
-            let flat = ir::Bell {
-                shape: ir::Shape::Peak,
-                hz: 1000.0,
-                q: 1.0,
-                gain_db: 0.0,
-            };
-            let mut bands = [flat; 4];
+            let mut bands = [ir::Bell::FLAT; 4];
             for (dst, src) in bands.iter_mut().zip(chunk.iter()) {
                 *dst = ir::Bell {
                     shape: src.shape,
@@ -1478,12 +1512,7 @@ pub fn apply_fx(preset: &Preset, inst: &mut ir::Instrument) {
                     gain_db: src.gain_db,
                 };
             }
-            inst.inserts.push(Some(ir::Effect {
-                kind: ir::EffectKind::Eq(bands),
-                bypass: false,
-                output: 1.0,
-                dry: 0.0,
-            }));
+            inst.inserts.push(inline_fx(ir::EffectKind::Eq(bands)));
         }
     }
 
@@ -1500,40 +1529,65 @@ pub fn apply_fx(preset: &Preset, inst: &mut ir::Instrument) {
                 *level = delay.send;
             }
             has_sends = true;
-            let time = if delay.bpm_sync {
-                ir::DelayTime::Beats(delay.beats)
+            let active_taps: Vec<&DelayTap> = delay.taps.iter().filter(|t| t.enabled).collect();
+            if let [t0, t1, ..] = active_taps.as_slice() {
+                let (tap_l, tap_r) = if t0.pan <= t1.pan {
+                    (*t0, *t1)
+                } else {
+                    (*t1, *t0)
+                };
+                inst.sends
+                    .push(inline_fx(ir::EffectKind::DualDelay(ir::DualDelay {
+                        predelay_l: ir::DelayTime::Ms(0.0),
+                        predelay_r: ir::DelayTime::Ms(0.0),
+                        time_l: tap_delay_time(delay, tap_l),
+                        time_r: tap_delay_time(delay, tap_r),
+                        feedback_l: tap_l.feedback,
+                        feedback_r: tap_r.feedback,
+                        cross_feedback: 0.0,
+                        level_l: kontra_format::math::db_to_gain(tap_l.volume_db).clamp(0.0, 2.0),
+                        level_r: kontra_format::math::db_to_gain(tap_r.volume_db).clamp(0.0, 2.0),
+                        width: (tap_r.pan - tap_l.pan).abs().clamp(0.25, 1.0),
+                    })));
             } else {
-                ir::DelayTime::Ms(delay.time_ms)
-            };
-            let fb = delay.feedback;
-            inst.sends.push(Some(ir::Effect {
-                kind: ir::EffectKind::Delay(ir::Delay {
-                    time,
-                    depth_ms: 0.0,
-                    second_head: false,
-                    input: ir::IDENTITY,
-                    feedback: [[fb, 0.0], [0.0, fb]],
-                    output: [
-                        [1.0 - delay.pan.max(0.0), 0.0],
-                        [0.0, 1.0 + delay.pan.min(0.0)],
-                    ],
-                    damping_hz: delay.high_cut_hz,
-                    low_cut_hz: delay.low_cut_hz,
-                    steep_low_cut: false,
-                    body: std::borrow::Cow::Borrowed(&[]),
-                    triangle_s: None,
-                    shape: std::borrow::Cow::Borrowed(&[]),
-                    noise: [0.0, 0.0],
-                    high_shelf: None,
-                    spread_ms: 0.0,
-                    rate: ir::Rate::Hz(0.5),
-                    phase: 0.0,
-                    direct: 0.0,
-                }),
-                bypass: false,
-                output: 1.0,
-                dry: 0.0,
-            }));
+                let time = if delay.bpm_sync {
+                    ir::DelayTime::Beats(delay.beats)
+                } else {
+                    ir::DelayTime::Ms(delay.time_ms)
+                };
+                let fb = delay.feedback;
+                let tap_gain = active_taps.first().map_or(1.0, |t| {
+                    kontra_format::math::db_to_gain(t.volume_db).clamp(0.0, 2.0)
+                });
+                inst.sends.push(Some(ir::Effect {
+                    kind: ir::EffectKind::Delay(ir::Delay {
+                        time,
+                        depth_ms: 0.0,
+                        second_head: false,
+                        input: ir::IDENTITY,
+                        feedback: [[fb, 0.0], [0.0, fb]],
+                        output: [
+                            [1.0 - delay.pan.max(0.0), 0.0],
+                            [0.0, 1.0 + delay.pan.min(0.0)],
+                        ],
+                        damping_hz: delay.high_cut_hz,
+                        low_cut_hz: delay.low_cut_hz,
+                        steep_low_cut: false,
+                        body: std::borrow::Cow::Borrowed(&[]),
+                        triangle_s: None,
+                        shape: std::borrow::Cow::Borrowed(&[]),
+                        noise: [0.0, 0.0],
+                        high_shelf: None,
+                        spread_ms: 0.0,
+                        rate: ir::Rate::Hz(0.5),
+                        phase: 0.0,
+                        direct: 0.0,
+                    }),
+                    bypass: false,
+                    output: tap_gain,
+                    dry: 0.0,
+                }));
+            }
         }
     }
 
@@ -1547,8 +1601,8 @@ pub fn apply_fx(preset: &Preset, inst: &mut ir::Instrument) {
                 *level = rev.send;
             }
             has_sends = true;
-            inst.sends.push(Some(ir::Effect {
-                kind: ir::EffectKind::Reverb(ir::Reverb {
+            inst.sends
+                .push(inline_fx(ir::EffectKind::Reverb(ir::Reverb {
                     seconds: rev.seconds,
                     size: rev.size,
                     network: None,
@@ -1560,20 +1614,12 @@ pub fn apply_fx(preset: &Preset, inst: &mut ir::Instrument) {
                     stereo: 1.0,
                     modulation_ms: 0.0,
                     modulation_hz: 0.5,
-                }),
-                bypass: false,
-                output: 1.0,
-                dry: 0.0,
-            }));
+                })));
         }
     }
 
     if has_sends {
-        inst.inserts.push(Some(ir::Effect {
-            kind: ir::EffectKind::Sends(send_levels),
-            bypass: false,
-            output: 1.0,
-            dry: 0.0,
-        }));
+        inst.inserts
+            .push(inline_fx(ir::EffectKind::Sends(send_levels)));
     }
 }

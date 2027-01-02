@@ -63,6 +63,46 @@ class VersionTest(unittest.TestCase):
         self.assertIn('python3 tools/matari.py release cut kontra', res.stderr)
         self.assertIn('.changes/kontra/*.toml', res.stderr)
 
+    def test_format_notes_body_groups_and_strips_prefixes_without_dropping_items(self):
+        flat = (
+            '- fix: Fix Kontakt tempo sync.\n'
+            '- optimization: Cut audio-thread CPU load by 36%.\n'
+            '- feat: Add macro strip.\n'
+            '- improvement: Tighten mixer spacing.\n'
+        )
+        self.assertEqual(
+            version.format_notes_body(flat),
+            '### Features\n'
+            '- Add macro strip.\n'
+            '\n'
+            '### Performance\n'
+            '- Cut audio-thread CPU load by 36%.\n'
+            '\n'
+            '### Improvements\n'
+            '- Tighten mixer spacing.\n'
+            '\n'
+            '### Fixes\n'
+            '- Fix Kontakt tempo sync.',
+        )
+
+        grouped = (
+            '> Major speed, parity, and UI release.\n\n'
+            '### Performance\n'
+            '- optimization: Faster voice resampling.\n\n'
+            '### Fixes\n'
+            '- fix: Preserve live compressor controls.\n'
+        )
+        self.assertEqual(
+            version.format_notes_body(grouped),
+            '> Major speed, parity, and UI release.\n'
+            '\n'
+            '### Performance\n'
+            '- Faster voice resampling.\n'
+            '\n'
+            '### Fixes\n'
+            '- Preserve live compressor controls.',
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

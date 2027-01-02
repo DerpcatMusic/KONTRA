@@ -1,6 +1,6 @@
 //! Reverb Delight (module `0x7a`, saved v`0x10`, `$EFFECT_TYPE_REVERBDELIGHT` = 71).
 use crate::module::{
-    Cursor, KNOBS, MixMode, Module, RAW_LAW, UNIT_LAW, exp_range, ids, knob_row, unit,
+    Cursor, KNOBS, MixMode, Module, bool_f, exp_range, ids, sync_beats, sync_code, unit,
 };
 use kontra_ir as ir;
 
@@ -125,6 +125,7 @@ pub static MODULE: Module = Module {
         else {
             return None;
         };
+        let synced = sync_beats(trem_unit.round() as i32);
         let d = ReverbDelight {
             volume,
             treble,
@@ -138,10 +139,10 @@ pub static MODULE: Module = Module {
             verb_volume,
             verb_on: verb_on > 0.5,
             mono: mono > 0.5,
-            trem_speed_unit_beats: trem_unit,
+            trem_speed_unit_beats: synced.unwrap_or(-1.0),
             trem_speed_free: trem_speed,
             trem_sync_unk: 0.0,
-            trem_sync_flag: trem_unit >= 0.0,
+            trem_sync_flag: synced.is_some(),
         };
         Some(effect(d))
     },
@@ -149,25 +150,20 @@ pub static MODULE: Module = Module {
 
 #[must_use]
 pub fn model(d: ReverbDelight) -> ir::KnobModel {
-    let unit_val = if d.trem_sync_flag {
-        d.trem_speed_unit_beats
-    } else {
-        -1.0
-    };
     MODULE.knob_model(&[
         d.volume,
         d.treble,
         d.bass,
-        f32::from(u8::from(d.bright)),
+        bool_f(d.bright),
         d.trem_speed,
         d.trem_depth,
         d.trem_sag,
-        f32::from(u8::from(d.trem_on)),
+        bool_f(d.trem_on),
         d.verb_type as f32,
         d.verb_volume,
-        f32::from(u8::from(d.verb_on)),
-        f32::from(u8::from(d.mono)),
-        unit_val,
+        bool_f(d.verb_on),
+        bool_f(d.mono),
+        sync_code(d.trem_sync_flag, d.trem_speed_unit_beats),
     ])
 }
 
@@ -178,23 +174,63 @@ pub fn slot_type() -> ir::SlotType {
 
 #[must_use]
 pub fn rows() -> Vec<(&'static str, ir::KnobTarget, ir::Law)> {
-    const SPECS: &[(&str, u8, bool)] = &[
-        ("$ENGINE_PAR_REVERBDELIGHT_VOLUME", 0, false),
-        ("$ENGINE_PAR_REVERBDELIGHT_TREBLE", 1, false),
-        ("$ENGINE_PAR_REVERBDELIGHT_BASS", 2, false),
-        ("$ENGINE_PAR_REVERBDELIGHT_BRIGHT", 3, true),
-        ("$ENGINE_PAR_REVERBDELIGHT_TREM_SPEED", 4, false),
-        ("$ENGINE_PAR_REVERBDELIGHT_TREM_DEPTH", 5, false),
-        ("$ENGINE_PAR_REVERBDELIGHT_TREM_SAG", 6, false),
-        ("$ENGINE_PAR_REVERBDELIGHT_TREM_ON", 7, true),
-        ("$ENGINE_PAR_REVERBDELIGHT_VERB_TYPE", 8, true),
-        ("$ENGINE_PAR_REVERBDELIGHT_VERB_VOLUME", 9, false),
-        ("$ENGINE_PAR_REVERBDELIGHT_VERB_ON", 10, true),
-        ("$ENGINE_PAR_REVERBDELIGHT_MONO", 11, true),
-        ("$ENGINE_PAR_REVERBDELIGHT_TREM_SPEED_UNIT", 12, true),
-    ];
-    SPECS
-        .iter()
-        .map(|&(n, i, raw)| knob_row(n, i, if raw { RAW_LAW } else { UNIT_LAW }))
-        .collect()
+    crate::knob_rows!(
+        "REVERBDELIGHT_";
+        0 => VOLUME: unit,
+        1 => TREBLE: unit,
+        2 => BASS: unit,
+        3 => BRIGHT: raw,
+        4 => TREM_SPEED: unit,
+        5 => TREM_DEPTH: unit,
+        6 => TREM_SAG: unit,
+        7 => TREM_ON: raw,
+        8 => VERB_TYPE: raw,
+        9 => VERB_VOLUME: unit,
+        10 => VERB_ON: raw,
+        11 => MONO: raw,
+        12 => TREM_SPEED_UNIT: raw,
+    )
+    .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ksp_sync_unit_decodes_abs_and_musical_divisions() {
+        let mut params = model(INIT).saved.to_vec();
+        // $NI_SYNC_UNIT_ABS = 0 -> free-running Hz rate.
+        params[12] = 0.0;
+        let ir::EffectKind::ReverbDelight(free) = MODULE.build_kind(&params).unwrap() else {
+            panic!("expected ReverbDelight");
+        };
+        assert!(matches!(free.trem_rate, ir::Rate::Hz(hz) if hz >= 0.5));
+
+        // $NI_SYNC_UNIT_QUARTER = 9 -> 1.0 beat; $NI_SYNC_UNIT_EIGHTH = 12 -> 0.5 beat.
+        params[12] = 9.0;
+        let ir::EffectKind::ReverbDelight(qtr) = MODULE.build_kind(&params).unwrap() else {
+            panic!("expected ReverbDelight");
+        };
+        assert_eq!(qtr.trem_rate, ir::Rate::Beats(1.0));
+
+        params[12] = 12.0;
+        let ir::EffectKind::ReverbDelight(eighth) = MODULE.build_kind(&params).unwrap() else {
+            panic!("expected ReverbDelight");
+        };
+        assert_eq!(eighth.trem_rate, ir::Rate::Beats(0.5));
+
+        // Saved synced state roundtrips cleanly through `model` -> `MODULE.build`.
+        let synced = ReverbDelight {
+            trem_sync_flag: true,
+            trem_speed_unit_beats: 0.25,
+            ..INIT
+        };
+        let km = model(synced);
+        assert_eq!(km.saved[12], 15.0);
+        let ir::EffectKind::ReverbDelight(built) = MODULE.build_kind(&km.saved).unwrap() else {
+            panic!("expected ReverbDelight");
+        };
+        assert_eq!(built.trem_rate, ir::Rate::Beats(0.25));
+    }
 }

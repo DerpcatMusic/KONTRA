@@ -7,16 +7,16 @@
 //! The kit owns the gesture (`morf-kit-mod`). This module owns what is legal, which target is nearest,
 //! and the edits. The editor calls [`begin`] once a frame before its views, and draws [`cable`] over them.
 
-use kontra_design::ui;
-use kontra_design::{CONTROL, HAIR, SPACE};
+use kontra_design::ui::{self, Plane};
+use kontra_design::{CONTROL, HAIR, NOTCH, SPACE};
 use kontra_protocol::edit::{EditOp, EditorModRoute, EditorSnapshot};
 use morf::geometry::Point;
 use morf::prelude::*;
 use morf_kit::Tokens;
 use morf_kit::behavior::carried;
 use morf_kit_mod::{
-    CablePreview, ModBadgeAction, ModDepthBadge, ModPolarity, ModSourcePill, cable_overlay,
-    format_depth_percent, mod_depth_badge, mod_drop_target, mod_source_pill,
+    CablePreview, ModBadgeAction, ModDepthBadge, ModPolarity, ModSourcePill, active_mod_source,
+    cable_overlay, format_depth_percent, mod_depth_badge, mod_drop_target, mod_source_pill,
 };
 
 use super::super::Action;
@@ -24,6 +24,8 @@ use super::widgets::{drag_tx_id, emit_edit, routes_into, source_slot, target_key
 
 /// How far from a destination a drop still lands on it.
 const SNAP_REACH: f32 = CONTROL;
+/// Compact pie badge diameter sitting in the top half of a parameter cell (`12 px`).
+const BADGE_SIDE: f32 = CONTROL * 0.5;
 /// What a new route starts at.
 const NEW_DEPTH: f32 = 0.5;
 
@@ -49,6 +51,7 @@ struct Held {
 #[derive(Debug, Clone, PartialEq)]
 struct Socket {
     id: Id,
+    pane: Id,
     key: String,
     groups: Vec<usize>,
 }
@@ -56,6 +59,8 @@ struct Socket {
 /// What the pull keeps between frames, one for each part.
 #[derive(Default)]
 pub(super) struct ModLinkState {
+    /// Clip destinations to their own pane. Sound's bank stays outside the scrolling stages.
+    pub(super) pane: Id,
     /// The destinations drawn last frame, whose places are known, and those of this one.
     seen: Vec<Socket>,
     drawn: Vec<Socket>,
@@ -86,28 +91,52 @@ impl ModLinkState {
 pub(super) enum SourceFace {
     /// A `+`, where the modulator's name already stands beside it.
     Plus,
-    /// The modulator's name.
-    Named,
+    /// Next to a numbered selector, keep the count in the tooltip.
+    Numbered,
+    /// Short played-source keycap in the unified bottom modulator bank `(label, selected)`.
+    Compact(&'static str, bool),
 }
 
 // --- What may drive what ---
 
 /// Maximum LFO count mirrored from `kontra_plan::edit::MAX_GROUP_LFOS`.
 pub(super) const MAX_MOD_LFOS: usize = 16;
+/// Maximum modulation envelope count mirrored from `kontra_plan::modulation::INDEXED_MODS`.
+pub(super) const MAX_MOD_ENVELOPES: usize = 16;
 
-fn normalize_fx_slug(name: &str) -> String {
-    name.trim()
-        .to_ascii_lowercase()
-        .replace(['-', '_'], " ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join("_")
+/// Normalizes an FX parameter name into an ASCII lowercase underscore-separated slug on the stack
+/// without heap allocation. Returns `None` if the normalized slug exceeds `buf`.
+fn normalize_fx_slug<'a>(name: &str, buf: &'a mut [u8; 32]) -> Option<&'a str> {
+    let mut len = 0usize;
+    let mut need_sep = false;
+    for b in name.bytes() {
+        if b.is_ascii_whitespace() || b == b'-' || b == b'_' {
+            if len > 0 {
+                need_sep = true;
+            }
+            continue;
+        }
+        if !b.is_ascii() {
+            return None;
+        }
+        if need_sep {
+            let dst = buf.get_mut(len)?;
+            *dst = b'_';
+            len += 1;
+            need_sep = false;
+        }
+        let dst = buf.get_mut(len)?;
+        *dst = b.to_ascii_lowercase();
+        len += 1;
+    }
+    std::str::from_utf8(buf.get(..len)?).ok()
 }
 
 /// Canonical FX parameter slugs supported by `edit_bridge.rs::parse_fx_mod_param`.
 fn canonical_fx_slug(raw: &str) -> Option<&'static str> {
-    let norm = normalize_fx_slug(raw);
-    Some(match norm.as_str() {
+    let mut buf = [0u8; 32];
+    let norm = normalize_fx_slug(raw, &mut buf)?;
+    Some(match norm {
         "output" => "output",
         "mix" | "dry" => "mix",
         "drive" => "drive",
@@ -268,7 +297,20 @@ fn can_drive(source: &str) -> bool {
             | "Constant"
     ) || numbered("LFO ", 1..=u8::MAX)
         || numbered("Envelope ", 1..=u8::MAX)
+        || numbered("Env ", 1..=u8::MAX)
         || numbered("CC ", 0..=127)
+}
+
+/// Whether `source` can be chosen as a route source in the Modulation Matrix.
+#[must_use]
+pub(super) fn is_routable_source(source: &str) -> bool {
+    can_drive(source)
+}
+
+/// Whether `target` can be chosen as a route destination in the Modulation Matrix.
+#[must_use]
+pub(super) fn is_routable_target(target: &str) -> bool {
+    routable(target).is_some()
 }
 
 /// Whether `group` can take a new route from `source`: one that is not there yet.
@@ -314,32 +356,40 @@ pub(super) fn format_target_label(target: &str) -> String {
         && let Some((slot_str, param_raw)) = rest.split_once(':')
         && let Ok(slot) = slot_str.trim().parse::<u8>()
     {
-        let pretty: Vec<String> = param_raw
-            .split(['_', '-', ' '])
-            .filter(|w| !w.is_empty())
-            .map(|w| match w.to_ascii_lowercase().as_str() {
-                "lp" => "LP".to_owned(),
-                "hp" => "HP".to_owned(),
-                "fm" => "FM".to_owned(),
-                "hz" => "Hz".to_owned(),
-                "db" => "dB".to_owned(),
-                "q" => "Q".to_owned(),
-                "lomid" => "LoMid".to_owned(),
-                "himid" => "HiMid".to_owned(),
-                other => {
-                    let mut chars = other.chars();
-                    match chars.next() {
-                        Some(first) => {
-                            let mut s = first.to_uppercase().to_string();
-                            s.push_str(chars.as_str());
-                            s
-                        }
-                        None => String::new(),
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(param_raw.len() + 8);
+        let _ = write!(out, "FX {}", usize::from(slot) + 1);
+        for w in param_raw.split(['_', '-', ' ']).filter(|w| !w.is_empty()) {
+            out.push(' ');
+            if w.eq_ignore_ascii_case("lp") {
+                out.push_str("LP");
+            } else if w.eq_ignore_ascii_case("hp") {
+                out.push_str("HP");
+            } else if w.eq_ignore_ascii_case("fm") {
+                out.push_str("FM");
+            } else if w.eq_ignore_ascii_case("hz") {
+                out.push_str("Hz");
+            } else if w.eq_ignore_ascii_case("db") {
+                out.push_str("dB");
+            } else if w.eq_ignore_ascii_case("q") {
+                out.push('Q');
+            } else if w.eq_ignore_ascii_case("lomid") {
+                out.push_str("LoMid");
+            } else if w.eq_ignore_ascii_case("himid") {
+                out.push_str("HiMid");
+            } else {
+                let mut chars = w.chars();
+                if let Some(first) = chars.next() {
+                    for c in first.to_uppercase() {
+                        out.push(c);
+                    }
+                    for c in chars {
+                        out.push(c.to_ascii_lowercase());
                     }
                 }
-            })
-            .collect();
-        return format!("FX {} {}", usize::from(slot) + 1, pretty.join(" "));
+            }
+        }
+        return out;
     }
     target.to_owned()
 }
@@ -377,6 +427,7 @@ fn nearest(p: Vec2, places: impl IntoIterator<Item = (Id, Rect)>) -> Option<Id> 
 
 /// Reads the pull of this frame. Call it once a frame, before any [`source`] or [`target`].
 pub(super) fn begin(ui: &Ui, part: usize, snap: &EditorSnapshot, link: &mut ModLinkState) {
+    link.pane = Id::of(&format!("ed-{part}-main-scroll"));
     link.seen = std::mem::take(&mut link.drawn);
     link.landed = None;
     let now = carried::<Held>(ui)
@@ -390,17 +441,27 @@ pub(super) fn begin(ui: &Ui, part: usize, snap: &EditorSnapshot, link: &mut ModL
 
     let aim = link.held.as_ref().or(dropped.as_ref());
     link.snapped = aim.zip(ui.last_pointer()).and_then(|(held, p)| {
-        let pane = ui.rect(format!("ed-{part}-main-scroll"));
         let open = link.seen.iter().filter(|s| accepts(snap, part, s, held));
         nearest(
             p,
-            open.filter_map(|s| Some((s.id, visible(ui.rect(s.id)?, pane)?))),
+            open.filter_map(|s| Some((s.id, visible(ui.rect(s.id)?, ui.rect(s.pane))?))),
         )
     });
     link.landed = dropped.zip(link.snapped);
 }
 
 // --- The two ends ---
+
+/// Number buttons select on click. A drag from the same button can patch
+/// directly without arming click-to-connect on a selection.
+pub(super) fn drag_source(ui: &mut Ui, part: usize, id: &str, name: &str) {
+    let held = Held {
+        part,
+        name: name.to_owned(),
+        handle: Id::from(id),
+    };
+    morf_kit::behavior::lift(ui, id, held);
+}
 
 /// The handle of the modulator `name`: pull it onto a destination, or click it and then the
 /// destination. `Escape` lets go.
@@ -413,14 +474,20 @@ pub(super) fn source(
 ) -> El {
     let from_here = |r: &&EditorModRoute| r.group == cx.group && r.source == name;
     let routes = cx.snap.mod_routes.iter().filter(from_here).count();
-    let tip = format!("Pull {name} onto a control, or click it and then the control");
+    let tip = format!("Drag {name} onto a control, or click each in turn · {routes} routes");
     let label = match face {
-        SourceFace::Plus => "+",
-        SourceFace::Named => name,
+        SourceFace::Plus | SourceFace::Numbered => "+",
+        SourceFace::Compact(short, _) => short,
     };
     let spec = ModSourcePill::new(id, label)
         .tone_slot(source_slot(name))
-        .route_count(routes)
+        .route_count(
+            if matches!(face, SourceFace::Numbered | SourceFace::Compact(..)) {
+                0
+            } else {
+                routes
+            },
+        )
         .tooltip(Some(&tip));
     let held = Held {
         part: cx.part,
@@ -428,8 +495,27 @@ pub(super) fn source(
         handle: Id::from(id),
     };
     let (el, _) = mod_source_pill(ui, t, &spec, held);
+    let el = match face {
+        SourceFace::Compact(_, selected) => {
+            let active = active_mod_source::<Held>(ui).is_some_and(|h| h.handle == Id::from(id));
+            let el = el.pad(0).min_w(0).justify(Justify::Center);
+            if active {
+                el
+            } else {
+                ui::reface(
+                    t,
+                    if selected {
+                        Plane::Control
+                    } else {
+                        Plane::Well
+                    },
+                    el,
+                )
+            }
+        }
+        SourceFace::Plus | SourceFace::Numbered => el.shrink(0),
+    };
     el.radius(0)
-        .shrink(0)
         .control(A11y::new(format!("Modulation source {name}"), "button"))
 }
 
@@ -446,15 +532,69 @@ pub(super) fn target(
     el: El,
     out: &mut Vec<Action>,
 ) -> El {
+    target_with(ui, t, cx, link, (id, target), el, true, out)
+}
+
+/// Like [`target`], sized to its intrinsic content width for wrapping chip strips.
+pub(super) fn target_chip(
+    ui: &mut Ui,
+    t: &Tokens,
+    cx: LinkCx<'_>,
+    link: &mut ModLinkState,
+    (id, target): (&str, &str),
+    el: El,
+    out: &mut Vec<Action>,
+) -> El {
+    target_with(ui, t, cx, link, (id, target), el, false, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn target_with(
+    ui: &mut Ui,
+    t: &Tokens,
+    cx: LinkCx<'_>,
+    link: &mut ModLinkState,
+    (id, target): (&str, &str),
+    el: El,
+    fill: bool,
+    out: &mut Vec<Action>,
+) -> El {
     let badge = depth_badge(ui, t, cx, link, (id, target), out);
-    let body = row([el.grow(1.0).min_w(0)].into_iter().chain(badge))
-        .align(Align::Center)
-        .w(Len::Fill);
+    let body = match badge {
+        Some(pie) => {
+            let top_pie = col([pie])
+                .align(Align::Center)
+                .justify(Justify::Start)
+                .h(CONTROL)
+                .pad((NOTCH, 0.0, 0.0, NOTCH))
+                .shrink(0);
+            if fill {
+                ui::region(
+                    t,
+                    Plane::Well,
+                    row([el.grow(1.0).min_w(0), top_pie])
+                        .align(Align::Center)
+                        .w(Len::Fill),
+                )
+            } else {
+                ui::region(
+                    t,
+                    Plane::Well,
+                    row([el.shrink(0), top_pie]).align(Align::Center),
+                )
+            }
+        }
+        None if fill => row([el.grow(1.0).min_w(0)])
+            .align(Align::Center)
+            .w(Len::Fill),
+        None => row([el.shrink(0)]).align(Align::Center),
+    };
     let Some(key) = routable(target) else {
         return body.min_w(0);
     };
     let socket = Socket {
         id: Id::from(id),
+        pane: link.pane,
         key: key.clone(),
         groups: cx.groups.to_vec(),
     };
@@ -498,20 +638,40 @@ fn depth_badge(
     out: &mut Vec<Action>,
 ) -> Option<El> {
     let group = cx.group;
-    let badge_id = |r: &EditorModRoute| format!("{id}-mod-{}", r.index);
-    let routes: Vec<&EditorModRoute> = routes_into(cx.snap, group, target).collect();
+    let mut route_count = 0usize;
+    let mut active_route: Option<(&EditorModRoute, String)> = None;
+    let mut best: Option<&EditorModRoute> = None;
+    for r in routes_into(cx.snap, group, target) {
+        route_count += 1;
+        if active_route.is_none() {
+            let candidate_id = format!("{id}-mod-{}", r.index);
+            if ui.active(&candidate_id) {
+                active_route = Some((r, candidate_id));
+            }
+        }
+        best = match best {
+            Some(prev) => {
+                let heard = prev.bypassed.cmp(&r.bypassed);
+                if heard.then(r.depth.abs().total_cmp(&prev.depth.abs()))
+                    == std::cmp::Ordering::Greater
+                {
+                    Some(r)
+                } else {
+                    Some(prev)
+                }
+            }
+            None => Some(r),
+        };
+    }
     // A badge in the hand stays, also when its depth falls under another route's.
-    let r = routes
-        .iter()
-        .find(|r| ui.active(badge_id(r)))
-        .or_else(|| {
-            routes.iter().max_by(|a, b| {
-                let heard = b.bypassed.cmp(&a.bypassed);
-                heard.then(a.depth.abs().total_cmp(&b.depth.abs()))
-            })
-        })
-        .copied()?;
-    let more = match routes.len() {
+    let (r, chosen_id) = match active_route {
+        Some(pair) => pair,
+        None => {
+            let r = best?;
+            (r, format!("{id}-mod-{}", r.index))
+        }
+    };
+    let more = match route_count {
         1 => String::new(),
         n => format!(", {} more", n - 1),
     };
@@ -521,7 +681,7 @@ fn depth_badge(
         r.target,
         format_depth_percent(r.depth, ModPolarity::Bipolar)
     );
-    let spec = ModDepthBadge::new(badge_id(r), r.depth)
+    let spec = ModDepthBadge::new(chosen_id.as_str(), r.depth)
         .polarity(ModPolarity::Bipolar)
         .tone_slot(source_slot(&r.source))
         .tooltip(Some(&tip))
@@ -529,7 +689,7 @@ fn depth_badge(
         .audible(!r.bypassed);
     let (badge, action) = mod_depth_badge(ui, t, &spec);
     let route = r.index;
-    let key_remove = ui.focus_visible(badge_id(r))
+    let key_remove = ui.focus_visible(&chosen_id)
         && ui.keys().iter().any(|k| {
             matches!(k.key, Key::Delete | Key::Backspace)
                 && !k.mods.ctrl
@@ -554,7 +714,7 @@ fn depth_badge(
         }
         ModBadgeAction::None => {}
     }
-    Some(badge.shrink(0))
+    Some(badge.size(BADGE_SIDE, BADGE_SIDE).shrink(0))
 }
 
 /// The cable in the hand, from the pulled handle to the pointer or the destination it snaps to. It lies

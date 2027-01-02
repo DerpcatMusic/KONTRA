@@ -94,6 +94,7 @@ enum SourceRepr {
     Random { bipolar: bool },
     ZoneEnvelope(u8),
     EnvelopeFollower(u8),
+    VoiceStep { steps: u8, legato: bool },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -334,6 +335,7 @@ impl From<ir::Source> for SourceRepr {
             ir::Source::Random { bipolar } => Self::Random { bipolar },
             ir::Source::ZoneEnvelope(n) => Self::ZoneEnvelope(n),
             ir::Source::EnvelopeFollower(n) => Self::EnvelopeFollower(n),
+            ir::Source::VoiceStep { steps, legato } => Self::VoiceStep { steps, legato },
         }
     }
 }
@@ -364,6 +366,7 @@ impl From<SourceRepr> for ir::Source {
             SourceRepr::Random { bipolar } => Self::Random { bipolar },
             SourceRepr::ZoneEnvelope(n) => Self::ZoneEnvelope(n),
             SourceRepr::EnvelopeFollower(n) => Self::EnvelopeFollower(n),
+            SourceRepr::VoiceStep { steps, legato } => Self::VoiceStep { steps, legato },
         }
     }
 }

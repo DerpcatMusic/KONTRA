@@ -9,6 +9,7 @@
 //! its saves report failure.
 
 use std::borrow::Cow;
+#[cfg(any(feature = "compat", test))]
 use std::fmt;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
@@ -65,6 +66,7 @@ fn export_file_name(raw: &str) -> String {
 /// called during `Engine::new` (`on init`) and off-RT in [`Rack::files`],
 /// never on the audio thread.
 #[derive(Default)]
+#[cfg(any(feature = "compat", test))]
 pub(crate) struct DiskFiles {
     pub(crate) saves: Option<PathBuf>,
     pub(crate) rc: Option<Text>,
@@ -74,6 +76,7 @@ pub(crate) struct DiskFiles {
     pub(crate) missing: Arc<Mutex<Vec<String>>>,
 }
 
+#[cfg(any(feature = "compat", test))]
 impl fmt::Debug for DiskFiles {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = f.debug_struct("DiskFiles");
@@ -86,6 +89,7 @@ impl fmt::Debug for DiskFiles {
     }
 }
 
+#[cfg(any(feature = "compat", test))]
 impl DiskFiles {
     /// Snapshot of deduplicated missing `.nka`/`.mid` file paths recorded so far.
     #[must_use]
@@ -112,6 +116,7 @@ pub(crate) fn record_missing(log: &Mutex<Vec<String>>, path: &str) {
     }
 }
 
+#[cfg(any(feature = "compat", test))]
 impl files::Files for DiskFiles {
     fn read(&self, path: &str) -> Option<Vec<u8>> {
         #[cfg(feature = "compat")]

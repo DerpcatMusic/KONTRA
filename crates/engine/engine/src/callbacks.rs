@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use kontra_time::SampleTime;
 use kontra_vm::{HostValue, Step, Vm};
-use kontra_voice::FadeTarget;
 
 use crate::ledger::{NoteRef, Releases};
 use crate::queue::{Due, Exit, Work};
@@ -119,9 +118,7 @@ impl Engine {
 
     /// Runs slot `slot`'s callback at `entry` now.
     pub(crate) fn run_callback(&mut self, slot: u8, entry: u32, running: Running) -> Running {
-        self.run_with_opts_bridge(slot, running, false, None, |vm, context| {
-            vm.start(entry, context)
-        })
+        self.run_with_opts_bridge(slot, running, false, None, |vm, ctx| vm.start(entry, ctx))
     }
 
     /// Runs slot `slot`'s callback at `entry` now with an optional rack [`MultiBridge`].
@@ -132,36 +129,11 @@ impl Engine {
         running: Running,
         bridge: Option<&mut (dyn MultiBridge + 'b)>,
     ) -> Running {
-        self.run_with_opts_bridge(slot, running, false, bridge, |vm, context| {
-            vm.start(entry, context)
-        })
+        self.run_with_opts_bridge(slot, running, false, bridge, |vm, ctx| vm.start(entry, ctx))
     }
 
-    /// Runs slot `slot`'s callback at `entry`, deferring voice refresh flushing
-    /// to the caller's batch boundary.
     fn run_callback_deferred(&mut self, slot: u8, entry: u32, running: Running) -> Running {
-        self.run_with_opts_bridge(slot, running, true, None, |vm, context| {
-            vm.start(entry, context)
-        })
-    }
-
-    fn run_with(
-        &mut self,
-        slot: u8,
-        running: Running,
-        start: impl FnOnce(&mut Vm, u64) -> Option<kontra_vm::CoId>,
-    ) -> Running {
-        self.run_with_opts_bridge(slot, running, false, None, start)
-    }
-
-    fn run_with_opts(
-        &mut self,
-        slot: u8,
-        running: Running,
-        defer_flush: bool,
-        start: impl FnOnce(&mut Vm, u64) -> Option<kontra_vm::CoId>,
-    ) -> Running {
-        self.run_with_opts_bridge(slot, running, defer_flush, None, start)
+        self.run_with_opts_bridge(slot, running, true, None, |vm, ctx| vm.start(entry, ctx))
     }
 
     fn run_with_opts_bridge<'b>(
@@ -204,6 +176,9 @@ impl Engine {
                 #[cfg(feature = "trace")]
                 self.trace_callback(slot, running, false);
                 self.step_script_with_bridge(slot, &mut vm, co, Due::at(self.now), bridge);
+            } else {
+                self.stats.script_start_failures =
+                    self.stats.script_start_failures.saturating_add(1);
             }
             self.put_vm(slot, vm);
         }
@@ -322,8 +297,8 @@ impl Engine {
         }
         for &(slot, id, scale, add) in &moved {
             let running = Running::new(CallbackContext::UiControl { id });
-            self.run_with_opts(slot, running, true, |vm, context| {
-                vm.control_mod(id, scale, add, context)
+            self.run_with_opts_bridge(slot, running, true, None, |vm, ctx| {
+                vm.control_mod(id, scale, add, ctx)
             });
         }
         if !moved.is_empty() && self.running.context.is_none() {
@@ -348,13 +323,15 @@ impl Engine {
         let Some(script) = self.plan.scripts.get(usize::from(slot)) else {
             return;
         };
-        if script.foreign.is_some() {
+        if script.is_foreign() {
             let val = f64::from_bits(value as u64);
             if !val.is_finite() {
                 return;
             }
             let running = Running::new(CallbackContext::UiControl { id });
-            self.run_with(slot, running, |vm, context| vm.control(id, val, context));
+            self.run_with_opts_bridge(slot, running, false, None, |vm, ctx| {
+                vm.control(id, val, ctx)
+            });
             return;
         }
         let own = script
@@ -583,10 +560,9 @@ impl Engine {
         now: Due,
         bridge: Option<&mut (dyn MultiBridge + 'b)>,
     ) {
-        let plan = Arc::clone(&self.plan);
-        let Some(script) = plan.scripts.get(usize::from(slot)) else {
+        if usize::from(slot) >= self.plan.scripts.len() {
             return;
-        };
+        }
         vm.set_fuel(std::mem::take(&mut self.fuel));
         let prev_co = self.running_co.replace(co);
         let started = self.dispatch_ns.is_some().then(std::time::Instant::now);
@@ -595,7 +571,7 @@ impl Engine {
                 engine: self,
                 bridge,
             };
-            vm.run(&script.program, co, &mut host)
+            vm.run(co, &mut host)
         };
         if let Some(times) = &mut self.dispatch_ns {
             crate::filters::add_ns(&mut times[0], started);
@@ -819,7 +795,6 @@ impl Engine {
             let Some(n) = self.notes.get_mut(note) else {
                 continue;
             };
-            n.released |= n.fade.is_some_and(|(target, ..)| target == FadeTarget::End);
             if !scripted && n.releases == Releases::AtStart {
                 self.start_zones(note, false, |trigger| trigger == Trigger::Release);
             }

@@ -78,8 +78,8 @@ cross-crate LTO and with incremental compilation. Shipping (`release`), `ci`, `m
 and `corpus` are unchanged, and CPU numbers for the gate come from `release`.
 
 ```sh
-build-slot cargo build --profile fast --lib
-build-slot cargo --config .cargo/fast-linux.toml build --profile fast --lib
+cargo build --profile fast --lib
+cargo --config .cargo/fast-linux.toml build --profile fast --lib
 ```
 
 `.cargo/fast-linux.toml` links with clang and mold, which must be on `PATH`. Without it,
@@ -118,12 +118,15 @@ perf(reverb): dense string patches use less CPU
 
 Types: `feat` (something new), `fix`, `perf`, `refactor`, `docs`, `test`,
 `build`, `ci`, `chore`. Say what was missing or wrong and what is true now.
-Leave out how you found it: no memory addresses, decompiler names, task ids
-or lane names. Those belong in the description.
+Leave out internal task IDs, lane names, memory addresses and decompiler names.
 
 **The description** becomes the commit's body. Open with what changed and why
-in plain words, then how it was checked. Measurements, sources read and other
-detail a reviewer needs come after that.
+in plain words, then how it was checked. Measurements, public sources read and
+other detail a reviewer needs come after that. Never include memory addresses,
+decompiler names, disassembly, pseudocode or vtable/RTTI dumps in pull request
+titles, commit messages or descriptions: describe the observed behavior in your
+own words and math (maintainers may cite private reference notes only as
+`[ref]`).
 
 **The release note** is the line `Release note: ...` in the description: one
 sentence a musician understands, or `none` for work they will not notice. With
@@ -137,19 +140,12 @@ titled with the pull request's title and number and credited to its authors.
 
 Versions follow SemVer (`MAJOR.MINOR.PATCH`). The version lives in
 `plugin/Cargo.toml`, and `CHANGELOG.md`'s newest section names the same one
-(the About test fails otherwise). Nobody edits either by hand:
-
-- Every pull request changing KONTRA adds a changeset fragment from the
-  monorepo root:
-  `python3 tools/matari.py change new kontra --bump <patch|minor|major> --category <feat|fix|improvement|optimization> --public "<user-facing note>"`
-  (or `--bump none --reason "<why>"` for internal/test-only work).
-- Once a day, when releasable fragments exist in `.changes/kontra/`, the
-  monorepo's `kontra release` job runs `matari release cut kontra`, which
-  computes the next version, consumes `.changes/kontra/*.toml`, updates
-  `plugin/Cargo.toml`, `Cargo.lock`, and `CHANGELOG.md` (keeping technical
-  internals in `CHANGELOG.internal.md`), and opens one release pull request.
-- Every release raises PATCH (`1.2.1`, `1.2.2`, ...); MINOR rises for major
-  features; MAJOR marks breaking or milestone releases.
+(the About test fails otherwise). Contributors do not edit either by hand:
+include the `Release note:` and `Area:` lines described above in your pull
+request description, and maintainers cut versioned releases that update
+`plugin/Cargo.toml`, `Cargo.lock`, and `CHANGELOG.md` together. Every release
+raises PATCH (`1.2.1`, `1.2.2`, ...); MINOR rises for major features; MAJOR
+marks breaking or milestone releases.
 
 When a new version reaches `main` here, the Release workflow builds and tests
 every platform, signs and notarizes the macOS installer, tags the commit
@@ -157,6 +153,19 @@ every platform, signs and notarizes the macOS installer, tags the commit
 that version's `CHANGELOG.md` section (`tools/version.py notes`). Write
 public changelog notes for a musician. Never move a published tag or replace
 its downloads.
+
+The personal release workflow uses an independent Ed25519 key pair. Configure
+the repository variable `KONTRA_UPDATE_PUBLIC_KEY` with the raw 32-byte public
+key in lowercase hex and the Actions secret `KONTRA_UPDATE_SIGNING_KEY` with
+its PEM private key. Keep the signing key out of source control and builds.
+For rotation, list both public keys separated by a comma before switching the signer.
+The active signer must match a listed key. With neither configured the release only offers a download.
+The first build with a trusted key must be installed manually.
+
+The Website job checks the signed archive digests against the published tag
+and hosts the files beside `updates/latest.json`. The universal macOS package
+is wrapped in a reproducible ZIP for the installer. Run
+`python3 website/test_update_feed.py` to exercise this handoff with throwaway keys.
 
 Mac publication needs the `APPLE_*` signing secrets listed in
 `.github/workflows/release.yml`; without them the release fails and the

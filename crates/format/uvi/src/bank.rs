@@ -597,6 +597,14 @@ impl Library for Bank {
             .collect()
     }
 
+    fn processor_file(&self, program_dir: &str, path: &str) -> Option<Vec<u8>> {
+        use crate::program::files::FILE_LIMIT;
+        let (rooted, path) = split_ref(path)?;
+        let dir = (!rooted).then_some(program_dir);
+        self.resource_prefix_from(dir, &path, FILE_LIMIT + 1)
+            .filter(|data| data.len() <= FILE_LIMIT)
+    }
+
     fn text_resource(&self, program_dir: &str, reference: &str) -> Option<String> {
         let bytes =
             self.resource_from((!program_dir.is_empty()).then_some(program_dir), reference)?;
@@ -818,6 +826,23 @@ impl Library for DiskLibrary {
             }
         });
         out
+    }
+
+    fn processor_file(&self, _program_dir: &str, path: &str) -> Option<Vec<u8>> {
+        use crate::program::files::FILE_LIMIT;
+        use std::io::Read;
+        let file = self.resolve_file(path)?;
+        match file.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+            "mid" | "midi" | "scl" | "arp" => (),
+            _ => return None,
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(file)
+            .ok()?
+            .take(FILE_LIMIT as u64 + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        (bytes.len() <= FILE_LIMIT).then_some(bytes)
     }
 
     fn text_resource(&self, program_dir: &str, reference: &str) -> Option<String> {

@@ -167,6 +167,30 @@ pub fn read(text: &str) -> Vec<Option<Macro>> {
     out
 }
 
+/// Host label for macro `slot` directly from the serialized table, without
+/// allocating the full 512-slot `Vec<Option<Macro>>`.
+#[must_use]
+pub fn label_of(text: &str, slot: usize) -> Option<String> {
+    let mut found: Option<&str> = None;
+    for line in text.lines() {
+        let mut f = line.split('\t');
+        let mut num = || f.next().and_then(|s| s.parse::<f64>().ok());
+        let (Some(n), Some(_part), Some(_min), Some(_max)) = (num(), num(), num(), num()) else {
+            continue;
+        };
+        let _steps = f.next().unwrap_or_default();
+        if f.next().is_none_or(str::is_empty) {
+            continue;
+        }
+        let _path = f.next().unwrap_or_default();
+        let label = f.next().unwrap_or_default();
+        if n >= 0.0 && n as usize == slot {
+            found = Some(label);
+        }
+    }
+    found.filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
 /// `macros` as saved.
 #[must_use]
 pub fn write(macros: &[Option<Macro>]) -> String {
@@ -321,19 +345,51 @@ pub fn index(id: u32) -> Option<usize> {
 /// block applies at its frame: a KSP control or a Lua widget. A native_ui
 /// tap area or a menu past [`STEPS`] items stays on the tick.
 pub fn send_targets(p: &KontraParams, rack: &mut Rack) {
-    let macros = read(
-        &p.macros
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-    );
+    let text = p
+        .macros
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let sig = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        text.as_str().hash(&mut h);
+        for part in rack.parts() {
+            match part {
+                Some(part) => {
+                    1u8.hash(&mut h);
+                    part.script.generation().hash(&mut h);
+                    part.view
+                        .as_ref()
+                        .map(|v| (v.slot, v.revision))
+                        .hash(&mut h);
+                }
+                None => 0u8.hash(&mut h),
+            }
+        }
+        h.finish().max(1)
+    };
+    if p.shared.macro_targets_sig.load(Ordering::Acquire) == sig {
+        return;
+    }
+    let parsed = (!text.is_empty()).then(|| read(&text));
+    drop(text);
     let mut sent = crate::lock(&p.shared.macro_targets);
-    for (n, (m, sent)) in macros.iter().zip(sent.iter_mut()).enumerate() {
-        let target = m.as_ref().and_then(|m| target(rack, m));
-        if target != *sent {
-            *sent = target;
-            rack.set_macro(n, target);
+    if let Some(macros) = parsed {
+        for (n, (m, sent)) in macros.iter().zip(sent.iter_mut()).enumerate() {
+            let target = m.as_ref().and_then(|m| target(rack, m));
+            if target != *sent {
+                *sent = target;
+                rack.set_macro(n, target);
+            }
+        }
+    } else {
+        for (n, sent) in sent.iter_mut().enumerate() {
+            if sent.take().is_some() {
+                rack.set_macro(n, None);
+            }
         }
     }
+    p.shared.macro_targets_sig.store(sig, Ordering::Release);
 }
 
 fn target(rack: &Rack, m: &Macro) -> Option<MacroTarget> {
@@ -538,11 +594,33 @@ pub fn instrument(path: Option<&Path>) -> String {
 /// name, optional cell index, control value): each macro whose host value is
 /// not the one last applied.
 pub fn moved(p: &KontraParams) -> Vec<(usize, String, Option<usize>, f64)> {
-    let macros = read(
-        &p.macros
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-    );
+    let text = p
+        .macros
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let any_moved = text.lines().any(|line| {
+        let Some(n) = line
+            .split('\t')
+            .next()
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|&n| n >= 0.0)
+            .map(|n| n as usize)
+        else {
+            return false;
+        };
+        let (Some(param), Some(last)) = (param(p, n), p.shared.macro_values.get(n)) else {
+            return false;
+        };
+        (f64::from(param.value()) - f64::from_bits(last.load(Ordering::Relaxed))).abs() > 1e-6
+    });
+    if !any_moved {
+        return Vec::new();
+    }
+    let macros = read(&text);
+    drop(text);
     let mut out = Vec::new();
     for (n, (m, last)) in macros.iter().zip(p.shared.macro_values.iter()).enumerate() {
         let (Some(m), Some(param)) = (m, param(p, n)) else {

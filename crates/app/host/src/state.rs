@@ -846,8 +846,19 @@ impl Rack {
                 );
             }
         }
-        for op in &p.editor_ops {
-            let _ = self.apply_editor_op(p.part, 0, op.clone());
+        // The serialized rows belong to the final compilation of each slot.
+        // Earlier programs can have a different dialect or widget layout.
+        use kontra_protocol::edit::EditOp;
+        let mut last = std::collections::HashMap::new();
+        for (i, op) in p.editor_ops.iter().enumerate() {
+            if let EditOp::RecompileScript { slot } = op {
+                last.insert(*slot, i);
+            }
+        }
+        for (i, op) in p.editor_ops.iter().enumerate() {
+            let saved = matches!(op, EditOp::RecompileScript {slot} if last.get(slot) == Some(&i))
+                .then_some(p.scripts.as_slice());
+            let _ = self.apply_editor_op_with_saved(p.part, 0, op.clone(), saved);
         }
         for edit in &p.sound_edits {
             self.set_sound(p.part, edit.group, edit.param, edit.value);

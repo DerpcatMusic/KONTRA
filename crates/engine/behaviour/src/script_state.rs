@@ -110,9 +110,19 @@ pub struct ScriptExtras {
 impl ScriptExtras {
     #[must_use]
     pub fn new(groups: usize, plan_groups: &[plan::Group]) -> Self {
-        let group_start_criteria = (0..groups)
-            .map(|gi| {
+        let mut group_speed_unit = vec![0; groups].into_boxed_slice();
+        let group_start_criteria = group_speed_unit
+            .iter_mut()
+            .enumerate()
+            .map(|(gi, speed_unit)| {
                 let held = plan_groups.get(gi).map_or(&[][..], |g| g.held.as_slice());
+                let key = ir::held_key("$ENGINE_PAR_SPEED_UNIT");
+                if let Some(unit) = crate::mod_pars::group_held(held, key, -1)
+                    .and_then(|h| u8::try_from(h.2).ok())
+                    .filter(|&u| crate::source_mode::speed_unit_beats(u).is_some())
+                {
+                    *speed_unit = unit;
+                }
                 (
                     std::array::from_fn(|slot| StartCriterion::from_held(held, slot as i8)),
                     false,
@@ -121,7 +131,7 @@ impl ScriptExtras {
             .collect();
         Self {
             group_start_criteria,
-            group_speed_unit: vec![0; groups].into_boxed_slice(),
+            group_speed_unit,
             group_speed_unit_dirty: vec![false; groups].into_boxed_slice(),
             group_dynamics: vec![None; groups].into_boxed_slice(),
             aux_levels: [1.0; AUX_CHANNELS],

@@ -46,16 +46,24 @@ const BUS_DIRECT_TAGS: [&str; 5] = [
     "FeedbackMachine",
 ];
 
+/// These oscillators add their zones directly to the base sample group.
+pub(super) fn plain_player(node: Node) -> bool {
+    matches!(
+        node.tag_name().name(),
+        "SamplePlayer"
+            | "SampleMappingOscillator"
+            | "TimeAndPitchOscillator"
+            | "PhaseVocoderOscillator"
+            | "LoopLabOscillator"
+    )
+}
+
 /// Whether `kg` has an oscillator whose zones consume its placement
 /// [`GainMatrix`](super::placement) via [`Translator::player`].
 fn uses_placement(kg: Node) -> bool {
     children(kg, "Oscillators", "").any(|o| match o.tag_name().name() {
-        "SamplePlayer"
-        | "SampleMappingOscillator"
-        | "TimeAndPitchOscillator"
-        | "PhaseVocoderOscillator"
-        | "LoopLabOscillator"
-        | "GranularOscillator"
+        _ if plain_player(o) => true,
+        "GranularOscillator"
         | "MultiGrainOscillator"
         | "NewGranularOscillator"
         | "OmegaOscillator"
@@ -124,7 +132,7 @@ pub(super) fn impact(program: Node, node: Node) -> ir::Impact {
     }
 }
 
-fn children<'a, 'input>(
+pub(super) fn children<'a, 'input>(
     owner: Node<'a, 'input>,
     container: &'static str,
     tag: &'static str,
@@ -137,6 +145,23 @@ fn children<'a, 'input>(
 }
 
 impl<L: Library> Translator<'_, '_, L> {
+    fn collect_send_buses<'a>(
+        &mut self,
+        owner: Node<'a, '_>,
+        aux_names: &HashSet<&str>,
+        send_buses: &mut std::collections::HashMap<roxmltree::NodeId, usize>,
+    ) {
+        for send in children(owner, "BusRouters", "BusRouter") {
+            let target = send
+                .attribute("Destination")
+                .and_then(|d| d.rsplit('/').next())
+                .unwrap_or_default();
+            if aux_names.contains(target) {
+                send_buses.insert(send.id(), self.push(send));
+            }
+        }
+    }
+
     /// Every bus, the program's inserts, and each layer's and aux's strips.
     pub(super) fn buses(&mut self) -> Result<(), String> {
         let program = self.program;
@@ -165,15 +190,7 @@ impl<L: Library> Translator<'_, '_, L> {
         let mut send_buses = std::collections::HashMap::new();
         if scripted {
             for &layer in &layers {
-                for send in children(layer, "BusRouters", "BusRouter") {
-                    let target = send
-                        .attribute("Destination")
-                        .and_then(|d| d.rsplit('/').next())
-                        .unwrap_or_default();
-                    if aux_names.contains(target) {
-                        send_buses.insert(send.id(), self.push(send));
-                    }
-                }
+                self.collect_send_buses(layer, &aux_names, &mut send_buses);
             }
         }
         let prog_inserts: Vec<Node> = children(program, "Inserts", "").collect();
@@ -195,15 +212,7 @@ impl<L: Library> Translator<'_, '_, L> {
                 let end = self.lay(aux, entry)?;
                 self.strip(aux, end)?;
                 if scripted {
-                    for send in children(aux, "BusRouters", "BusRouter") {
-                        let target = send
-                            .attribute("Destination")
-                            .and_then(|d| d.rsplit('/').next())
-                            .unwrap_or_default();
-                        if aux_names.contains(target) {
-                            send_buses.insert(send.id(), self.push(send));
-                        }
-                    }
+                    self.collect_send_buses(aux, &aux_names, &mut send_buses);
                 }
                 pre_ends.push(end);
             }
@@ -228,15 +237,7 @@ impl<L: Library> Translator<'_, '_, L> {
                 let end = self.lay(aux, entry)?;
                 self.strip(aux, end)?;
                 if scripted {
-                    for send in children(aux, "BusRouters", "BusRouter") {
-                        let target = send
-                            .attribute("Destination")
-                            .and_then(|d| d.rsplit('/').next())
-                            .unwrap_or_default();
-                        if aux_names.contains(target) {
-                            send_buses.insert(send.id(), self.push(send));
-                        }
-                    }
+                    self.collect_send_buses(aux, &aux_names, &mut send_buses);
                 }
             }
             self.out.inserts = Vec::new();
@@ -247,15 +248,7 @@ impl<L: Library> Translator<'_, '_, L> {
                 let end = self.lay(aux, entry)?;
                 self.strip(aux, end)?;
                 if scripted {
-                    for send in children(aux, "BusRouters", "BusRouter") {
-                        let target = send
-                            .attribute("Destination")
-                            .and_then(|d| d.rsplit('/').next())
-                            .unwrap_or_default();
-                        if aux_names.contains(target) {
-                            send_buses.insert(send.id(), self.push(send));
-                        }
-                    }
+                    self.collect_send_buses(aux, &aux_names, &mut send_buses);
                 }
             }
             self.out.inserts = Vec::new();
@@ -289,7 +282,7 @@ impl<L: Library> Translator<'_, '_, L> {
                 if node.has_tag_name("GateReverb") {
                     self.out.inserts.push(Some(models::gate_reverb_gate_effect(
                         num(node, "GateTime", 0.3)? as f32,
-                        f32::from(u8::from(flag(node, "SyncToHost"))),
+                        kontra_format::math::bool_to_f32(flag(node, "SyncToHost")),
                         flag(node, "Bypass"),
                     )));
                 }
@@ -325,18 +318,21 @@ impl<L: Library> Translator<'_, '_, L> {
             let place = group
                 .zip(u8::try_from(n).ok())
                 .map(|(g, s)| (ir::RackAt::Group(g), s));
-            let slot = if per_voice {
+            let mut slot = if per_voice {
                 self.slot(node, place)?
             } else {
                 None
             };
+            if slot.is_none() && super::filters::carried(node) {
+                slot = Some(super::filters::effect(node, n));
+                if let Some(set) = self.knobs(node, 0, place) {
+                    self.knobs_of.insert(node.id(), set);
+                }
+            }
             if slot.is_some() {
                 self.fx_of.insert(node.id(), Fx::Voice(kg.id(), n));
             }
             slots.push(slot);
-        }
-        if slots.iter().all(Option::is_none) {
-            slots.clear();
         }
         Ok(slots)
     }
@@ -496,7 +492,7 @@ impl<L: Library> Translator<'_, '_, L> {
                 .then(|| {
                     Ok::<_, String>(models::gate_reverb_gate_effect(
                         num(node, "GateTime", 0.3)? as f32,
-                        f32::from(u8::from(flag(node, "SyncToHost"))),
+                        kontra_format::math::bool_to_f32(flag(node, "SyncToHost")),
                         bypass,
                     ))
                 })
@@ -722,7 +718,7 @@ impl<L: Library> Translator<'_, '_, L> {
     fn routed_gate_reverb(&mut self, node: Node, at: usize, force_bypass: bool) -> Result<usize, String> {
         let bypass = force_bypass || flag(node, "Bypass");
         let mix = (num(node, "Mix", 0.4)? as f32).clamp(0.0, 1.0);
-        let (gate_time, sync) = (num(node, "GateTime", 0.3)? as f32, f32::from(u8::from(flag(node, "SyncToHost"))));
+        let (gate_time, sync) = (num(node, "GateTime", 0.3)? as f32, kontra_format::math::bool_to_f32(flag(node, "SyncToHost")));
         let Some(mut rev) = models::UviModule::load(node, &mut self.notes)? else { return Ok(at) };
         rev.bypass = bypass;
         let (target, next) = if mix < 1.0 - 1e-6 { rev.output = mix; rev.dry = 0.0; self.split_wet_dry_bus(node, at, 1.0 - mix) } else { (at, at) };

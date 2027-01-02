@@ -15,7 +15,7 @@ fn flush_f32(x: f32) -> f32 {
 
 /// Flushes subnormals below `1e-20` to `0.0`.
 #[inline(always)]
-fn flush_f64(x: f64) -> f64 {
+pub(super) fn flush_f64(x: f64) -> f64 {
     if x.abs() < 1e-20 { 0.0 } else { x }
 }
 
@@ -203,31 +203,61 @@ fn biquad_cascade_nvoice_vec<const V: usize, const L: usize, const B: usize>(
         type Output = ();
         #[inline(always)]
         fn run(self) {
-            let c: [[[f64; L]; 5]; B] = std::array::from_fn(|b| {
-                std::array::from_fn(|k| std::array::from_fn(|lane| self.coeffs[b][lane / 2][k]))
-            });
-            let mut s0: [[f64; L]; B] = std::array::from_fn(|b| {
-                std::array::from_fn(|lane| self.states[b][lane / 2][lane & 1][0])
-            });
-            let mut s1: [[f64; L]; B] = std::array::from_fn(|b| {
-                std::array::from_fn(|lane| self.states[b][lane / 2][lane & 1][1])
-            });
-            for i in 0..self.n {
-                let mut x: [f64; L] =
-                    std::array::from_fn(|lane| f64::from(self.io[lane / 2][i][lane & 1]));
+            let mut n = self.n;
+            for b in &self.io {
+                if b.len() < n {
+                    n = b.len();
+                }
+            }
+            if n == 0 || self.coeffs.len() < B || self.states.len() < B {
+                return;
+            }
+            let ptrs: [*mut [f32; 2]; V] = std::array::from_fn(|v| self.io[v].as_mut_ptr());
+            let mut b0 = [[0.0f64; L]; B];
+            let mut b1 = [[0.0f64; L]; B];
+            let mut b2 = [[0.0f64; L]; B];
+            let mut na1 = [[0.0f64; L]; B];
+            let mut na2 = [[0.0f64; L]; B];
+            let mut s0 = [[0.0f64; L]; B];
+            let mut s1 = [[0.0f64; L]; B];
+            for b in 0..B {
+                for v in 0..V {
+                    let c = self.coeffs[b][v];
+                    let st = self.states[b][v];
+                    for ch in 0..2 {
+                        let lane = v * 2 + ch;
+                        b0[b][lane] = c[0];
+                        b1[b][lane] = c[1];
+                        b2[b][lane] = c[2];
+                        na1[b][lane] = -c[3];
+                        na2[b][lane] = -c[4];
+                        s0[b][lane] = st[ch][0];
+                        s1[b][lane] = st[ch][1];
+                    }
+                }
+            }
+            for i in 0..n {
+                let mut x = [0.0f64; L];
+                for v in 0..V {
+                    // SAFETY: `i < n <= self.io[v].len()` for every `v in 0..V`.
+                    let [l, r] = unsafe { *ptrs[v].add(i) };
+                    x[v * 2] = f64::from(l);
+                    x[v * 2 + 1] = f64::from(r);
+                }
                 for b in 0..B {
                     let mut y = [0.0f64; L];
                     for lane in 0..L {
-                        let yv = c[b][0][lane].mul_add(x[lane], s0[b][lane]);
-                        s0[b][lane] = c[b][1][lane]
-                            .mul_add(x[lane], (-c[b][3][lane]).mul_add(yv, s1[b][lane]));
-                        s1[b][lane] = (-c[b][4][lane]).mul_add(yv, c[b][2][lane] * x[lane]);
+                        let yv = b0[b][lane].mul_add(x[lane], s0[b][lane]);
+                        s0[b][lane] =
+                            b1[b][lane].mul_add(x[lane], na1[b][lane].mul_add(yv, s1[b][lane]));
+                        s1[b][lane] = na2[b][lane].mul_add(yv, b2[b][lane] * x[lane]);
                         y[lane] = yv;
                     }
                     x = y;
                 }
                 for v in 0..V {
-                    self.io[v][i] = [x[v * 2] as f32, x[v * 2 + 1] as f32];
+                    // SAFETY: `i < n <= self.io[v].len()` for every `v in 0..V`.
+                    unsafe { *ptrs[v].add(i) = [x[v * 2] as f32, x[v * 2 + 1] as f32] };
                 }
             }
             for b in 0..B {
@@ -293,13 +323,62 @@ pub fn biquad_cascade_8voice_block(
     if n == 0 || nb == 0 {
         return;
     }
-    if nb <= 4 {
+    if nb <= 2 {
         match nb {
             1 => biquad_cascade_nvoice_vec::<8, 16, 1>(coeffs, states, io, n),
             2 => biquad_cascade_nvoice_vec::<8, 16, 2>(coeffs, states, io, n),
-            3 => biquad_cascade_nvoice_vec::<8, 16, 3>(coeffs, states, io, n),
-            4 => biquad_cascade_nvoice_vec::<8, 16, 4>(coeffs, states, io, n),
             _ => {}
+        }
+        return;
+    }
+    // 3-4 bands × 16 f64 lanes needs 42-56 ZMM registers (heavy stack spills);
+    // splitting into two 4-voice (8 f64 lanes = 1 full ZMM) passes fits in <= 28 ZMMs.
+    if nb <= 4 {
+        let [b0, b1, b2, b3, b4, b5, b6, b7] = io;
+        let mut c_lo = [[[0.0f64; 5]; 4]; 4];
+        let mut c_hi = [[[0.0f64; 5]; 4]; 4];
+        let mut s_lo = [[[[0.0f64; 2]; 2]; 4]; 4];
+        let mut s_hi = [[[[0.0f64; 2]; 2]; 4]; 4];
+        for b in 0..nb {
+            c_lo[b].copy_from_slice(&coeffs[b][..4]);
+            c_hi[b].copy_from_slice(&coeffs[b][4..]);
+            s_lo[b].copy_from_slice(&states[b][..4]);
+            s_hi[b].copy_from_slice(&states[b][4..]);
+        }
+        match nb {
+            3 => {
+                biquad_cascade_nvoice_vec::<4, 8, 3>(
+                    &c_lo[..3],
+                    &mut s_lo[..3],
+                    [b0, b1, b2, b3],
+                    n,
+                );
+                biquad_cascade_nvoice_vec::<4, 8, 3>(
+                    &c_hi[..3],
+                    &mut s_hi[..3],
+                    [b4, b5, b6, b7],
+                    n,
+                );
+            }
+            4 => {
+                biquad_cascade_nvoice_vec::<4, 8, 4>(
+                    &c_lo[..4],
+                    &mut s_lo[..4],
+                    [b0, b1, b2, b3],
+                    n,
+                );
+                biquad_cascade_nvoice_vec::<4, 8, 4>(
+                    &c_hi[..4],
+                    &mut s_hi[..4],
+                    [b4, b5, b6, b7],
+                    n,
+                );
+            }
+            _ => {}
+        }
+        for b in 0..nb {
+            states[b][..4].copy_from_slice(&s_lo[b]);
+            states[b][4..].copy_from_slice(&s_hi[b]);
         }
         return;
     }

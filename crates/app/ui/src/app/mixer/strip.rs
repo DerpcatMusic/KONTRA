@@ -411,7 +411,7 @@ pub(in crate::app) fn render_channel_strip(
         overlays.push(live_db_badge(t, &spec.vol_id, &db(vol_val)));
     }
     let fader_slot = if spec.show_db_scale {
-        htight([db_scale_rail(t, spec.fader_h), fader_el])
+        htight([db_scale_rail(t, spec.fader_h, &spec.strip_id), fader_el])
             .align(Align::Stretch)
             .justify(Justify::Center)
             .h(spec.fader_h)
@@ -599,7 +599,7 @@ fn run_strip_ctx(
         return None;
     }
     let pos = *ui.local::<Point>(ctx_id);
-    let (el, pick) = context_menu(ui, &ui::menu(t), ctx_id, pos, &mut open, items());
+    let (el, pick) = context_menu(ui, t, ctx_id, pos, &mut open, items());
     if !open {
         *menu = None;
     } else {
@@ -799,7 +799,7 @@ pub(super) fn part_channel(
             .tone(if lit { Tone::Ink } else { Tone::Dim })
             .el()
             .lines(1);
-        let inner = hhair([arrow, count]).pad((TIGHT, 0.0)).h(CONTROL);
+        let inner = hhair([arrow, count]).pad((NOTCH, 0.0)).h(CONTROL);
         let btn = if lit {
             ui::region(t, Plane::Control, inner)
         } else {

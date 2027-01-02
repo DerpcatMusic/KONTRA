@@ -23,9 +23,7 @@ use moose::core::editor::{Editor, PluginContext, RawWindowHandle};
 use moose::prelude::*;
 use morf_kit_shell::{Chord, Pages, ShellHost, ShellModal, ShellPage, ShellWindows, Shortcuts};
 
-use crate::diagnostics_report::{
-    format_diagnostics_report, populate_part_health, save_diagnostics_report,
-};
+use crate::diagnostics_report::{format_diagnostics_report, save_diagnostics_report};
 use crate::lock;
 use crate::readout::Readout;
 use crate::{KontraParams, P, Request};
@@ -90,8 +88,6 @@ pub(crate) struct PartView {
     solo: bool,
     mute: bool,
     note_length: bool,
-    /// Its output's peaks, then each instrument bus's.
-    level: Vec<[f32; 2]>,
     /// Diagnostic count when `needs`/`diag_visible`/`diag_latent` were built.
     diag_count: usize,
     /// Actionable Broken/Audible items for the part's header warning popup.
@@ -100,6 +96,8 @@ pub(crate) struct PartView {
     diag_visible: Arc<Vec<String>>,
     /// Developer-only (`Impact::Latent`) diagnostics hidden behind Developer toggle.
     diag_latent: Arc<Vec<String>>,
+    /// Allocation-free rack health fingerprint gating `extract_part_health`.
+    health_fp: u64,
     /// Per-slot script compilation and runtime fault snapshot.
     script_issues: Arc<Vec<app::ScriptIssue>>,
     /// Structured per-part load & runtime health snapshot.
@@ -125,10 +123,60 @@ pub(crate) struct PartView {
     articulation: usize,
     /// Default playable articulation index after persisted order resolution.
     default_articulation: usize,
+    bank_rev: u64,
     bank_program: Option<u8>,
     bank_programs: Arc<Vec<(u8, String)>>,
     cc_learn_armed: Option<(String, Option<usize>)>,
+    cc_bindings_rev: u64,
     cc_bindings: Arc<Vec<(String, Option<usize>, u8)>>,
+}
+
+#[cfg(test)]
+impl Default for PartView {
+    fn default() -> Self {
+        Self {
+            slot: 0,
+            generation: 0,
+            path: None,
+            source: None,
+            preferred_container: None,
+            tree: None,
+            tree_revision: 0,
+            patches: Vec::new(),
+            revision: 0,
+            applied_seq: 0,
+            sounds: Default::default(),
+            mixer: Default::default(),
+            keys: Default::default(),
+            name: String::new(),
+            library: String::new(),
+            preset: None,
+            modified: false,
+            mix: Mix::DEFAULT,
+            tune: 0.0,
+            solo: false,
+            mute: false,
+            note_length: false,
+            diag_count: 0,
+            needs: Arc::default(),
+            diag_visible: Arc::default(),
+            diag_latent: Arc::default(),
+            health_fp: 0,
+            script_issues: Arc::default(),
+            health_summary: None,
+            editor: Default::default(),
+            perform: Default::default(),
+            velocity: 0,
+            articulation: 0,
+            default_articulation: 0,
+            bank_rev: 0,
+            bank_program: None,
+            bank_programs: Arc::default(),
+            cc_learn_armed: None,
+            cc_bindings_rev: 0,
+            cc_bindings: Arc::default(),
+        }
+    }
 }
 
 impl PartView {
@@ -142,7 +190,7 @@ impl PartView {
             }
         }
         #[cfg(test)]
-        RESOLVES.fetch_add(1, Ordering::Relaxed);
+        bump_resolves();
         let all = 0..tree.widgets.len();
         layout::resolve(&mut tree, all);
         Some(tree)
@@ -175,8 +223,14 @@ impl PartView {
 
     /// Applies incremental patches from `prev_rev` to `self.revision` directly
     /// onto `tree`, resolving layout only on changed widgets (0 full-tree
-    /// clones and 0 full-tree resolves on single-slider drags).
-    fn update_tree(&self, tree: &mut Interface, prev_rev: u64) -> TreeUpdate {
+    /// clones and 0 full-tree resolves on single-slider drags). `touched` names
+    /// the widgets changed by an update that is not structural.
+    fn update_tree(
+        &self,
+        tree: &mut Interface,
+        prev_rev: u64,
+        touched: &mut Vec<usize>,
+    ) -> TreeUpdate {
         if prev_rev == self.revision {
             return TreeUpdate {
                 changed: false,
@@ -234,7 +288,8 @@ impl PartView {
             if !full && expected == self.revision {
                 changed.sort_unstable();
                 changed.dedup();
-                layout::resolve(tree, changed);
+                layout::resolve(tree, changed.iter().copied());
+                *touched = changed;
                 if !structural {
                     structural = before.iter().any(|(idx, prev_w)| {
                         tree.widgets
@@ -307,7 +362,12 @@ impl PartView {
 }
 
 fn widgets_structurally_same(a: &kontra_ui_model::Widget, b: &kontra_ui_model::Widget) -> bool {
+    // A picture-only label paints behind its neighbours (`draw_order`).
+    let wordless = |w: &kontra_ui_model::Widget| {
+        !w.hide.background && w.text.is_empty() && w.value_text.is_none()
+    };
     a.hidden == b.hidden
+        && (!matches!(a.kind, kontra_ui_model::Kind::Label) || wordless(a) == wordless(b))
         && a.enabled == b.enabled
         && a.intercepts_mouse == b.intercepts_mouse
         && a.parent == b.parent
@@ -445,7 +505,7 @@ impl Mine {
     /// Returns `(slot, widget_index)` pairs that were just released.
     pub(crate) fn prune(
         &mut self,
-        parts: &[PartView],
+        parts: &[Arc<PartView>],
         tick_applied: u64,
         current_audio_epoch: u64,
         now: Instant,
@@ -497,7 +557,10 @@ impl Mine {
 /// The rack as the editor last saw it.
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
-    pub(crate) parts: Vec<PartView>,
+    pub(crate) parts: Vec<Arc<PartView>>,
+    /// Per-part output + bus peak meters, stored parallel to `parts` so meter
+    /// motion during audio playback never invalidates immutable `Arc<PartView>`s.
+    part_levels: Vec<[[f32; 2]; 1 + kontra_protocol::BUSES]>,
     /// The opening that needs a new copy and the one this copy is ready for.
     pub(crate) open_epoch: u64,
     pub(crate) ready_epoch: u64,
@@ -511,6 +574,7 @@ pub struct Snapshot {
     scan_summary: Option<app::ScanSummary>,
     /// What the last scan could not read, for the report.
     scan_issues: Vec<String>,
+    scan_issues_omitted: usize,
     snapshot_folder: (String, Option<bool>),
     /// [`kontra_library::Prefs::next_channel`] and `own_output`.
     new_parts: (bool, bool),
@@ -518,9 +582,13 @@ pub struct Snapshot {
     master_level: [f32; 2],
     channel_levels: [[f32; 2]; kontra_protocol::MIXER_CHANNELS],
     console: (u64, Arc<kontra_protocol::mixer::ConsoleMixer>),
-    stats: Stats,
-    readout: Readout,
+    pub(crate) stats: Stats,
+    pub(crate) readout: Readout,
     report: Arc<Vec<String>>,
+    report_repeats: Arc<std::collections::BTreeMap<String, u32>>,
+    report_omitted: u64,
+    report_notice: Option<String>,
+    playback: app::PlaybackHealth,
     /// A file a part's script asks the player to pick, by the part's row.
     pick: Option<app::FilePick>,
     /// How many of the editor's edits ([`crate::Shared::request_ui`]) the
@@ -530,22 +598,26 @@ pub struct Snapshot {
     perf_profiling: bool,
     /// Monotonic sequence incremented whenever snapshot content changes.
     snapshot_seq: u64,
+    /// Cached `shown_hash()` computed once in `apply_extract` for O(1) `fill_with`.
+    cached_shown_hash: Option<u64>,
 }
 
 /// Raw per-part data pulled while holding the rack lock, before computing
 /// hashes, browser metadata, or publishing an immutable [`Snapshot`].
 pub(crate) struct RackExtract {
-    parts: Vec<(PartView, bool)>,
+    parts: Vec<(Arc<PartView>, bool)>,
+    part_levels: Vec<[[f32; 2]; 1 + kontra_protocol::BUSES]>,
+    parts_changed: bool,
     pick: Option<(usize, bool, Vec<String>)>,
     level: f32,
     master_level: [f32; 2],
     channel_levels: [[f32; 2]; kontra_protocol::MIXER_CHANNELS],
     console: Option<(u64, Arc<kontra_protocol::mixer::ConsoleMixer>)>,
-    stats: Option<Stats>,
-    rate: u32,
+    pub(crate) stats: Option<Stats>,
+    pub(crate) rate: u32,
     perf_profiling: bool,
-    stream_stats: kontra_host::rack::StreamStats,
-    pinned_bytes: u64,
+    pub(crate) stream_stats: kontra_host::rack::StreamStats,
+    pub(crate) pinned_bytes: u64,
     editor_changed: bool,
     completed_recent: Vec<PathBuf>,
 }
@@ -558,6 +630,7 @@ pub(crate) struct BrowserExtract {
     folders: Vec<app::LibraryFolder>,
     scan_summary: Option<app::ScanSummary>,
     scan_issues: Vec<String>,
+    scan_issues_omitted: usize,
     new_parts: (bool, bool),
     snapshot_folder: (String, Option<bool>),
     scan: Option<app::ScanProgress>,
@@ -640,6 +713,7 @@ impl BrowserExtract {
             folders,
             scan_summary,
             scan_issues,
+            scan_issues_omitted: browser.catalog.issues.len().saturating_sub(SCAN_ISSUES),
             new_parts,
             snapshot_folder,
             scan,
@@ -671,214 +745,288 @@ impl Snapshot {
         part_articulations: &HashMap<usize, crate::PartArticulationState>,
     ) -> RackExtract {
         let rescanned = prev.libraries.0 != browser_generation;
-        let level = |slot: usize| {
-            let out = meters.parts.get(slot).copied().unwrap_or_default();
-            let buses = meters.buses.get(slot).into_iter().flatten().copied();
-            std::iter::once(out).chain(buses).collect()
+        let part_level = |slot: usize| {
+            let mut out = [[0.0f32; 2]; 1 + kontra_protocol::BUSES];
+            out[0] = meters.parts.get(slot).copied().unwrap_or_default();
+            if let Some(buses) = meters.buses.get(slot) {
+                for (dst, &src) in out.iter_mut().skip(1).zip(buses) {
+                    *dst = src;
+                }
+            }
+            out
         };
-        let old: HashMap<(usize, u64), &PartView> = prev
-            .parts
-            .iter()
-            .map(|v| ((v.slot, v.generation), v))
-            .collect();
+        let cc_bindings_rev = rack.cc_bindings_revision();
+        let cc_learn_armed = rack.cc_learn_armed();
         let mut editor_changed = false;
-        let parts = (rack.parts().iter().enumerate())
-            .filter_map(|(slot, p)| {
-                let p = p.as_ref()?;
-                let generation = p.script.generation();
-                let same = old.get(&(slot, generation)).copied();
-                let revision = p.view.as_ref().map_or(0, |v| v.revision);
-                let applied_seq = p.view.as_ref().map_or(0, |v| v.applied_seq);
-                let (tree, tree_revision, patches) = match same {
-                    Some(v) if v.revision == revision => {
-                        (v.tree.clone(), v.tree_revision, v.patches.clone())
-                    }
-                    Some(v) if v.tree.is_some() => {
-                        match p
-                            .view
-                            .as_ref()
-                            .and_then(|view| view.patches_since(v.revision))
-                        {
-                            Some(new_patches)
-                                if !new_patches.iter().any(|patch| {
-                                    matches!(
-                                        patch.widgets,
-                                        kontra_host::view::WidgetPatch::ReplaceAll(_)
-                                    )
-                                }) =>
-                            {
-                                // Keep `v.tree` uncloned under the rack lock;
-                                // `apply_extract` compacts outside the lock once
-                                // `patches` exceeds `MAX_SNAPSHOT_PATCHES`.
-                                let mut patches = v.patches.clone();
-                                patches.extend(new_patches);
-                                (v.tree.clone(), v.tree_revision, patches)
-                            }
-                            _ => (
-                                p.view.as_ref().map(|v| Arc::new(v.tree().clone())),
-                                revision,
-                                Vec::new(),
-                            ),
-                        }
-                    }
-                    _ => (
-                        p.view.as_ref().map(|v| Arc::new(v.tree().clone())),
-                        revision,
-                        Vec::new(),
-                    ),
-                };
-                let sounds = match same {
-                    Some(v) if v.sounds.0 == p.sounds.revision => v.sounds.clone(),
-                    _ => (p.sounds.revision, Arc::new(sounds(&p.sounds))),
-                };
-                let mixer = match same {
-                    Some(v) if v.mixer.0 == p.mixer.revision => v.mixer.clone(),
-                    _ => (p.mixer.revision, Arc::new(p.mixer.model().clone())),
-                };
-                let keys = match same {
-                    Some(v) if same_plan(v.keys.0.as_ref(), p.plan.as_ref()) => v.keys.clone(),
-                    _ => (
-                        p.plan.as_ref().map(Arc::downgrade),
-                        Arc::new(p.played_keys()),
-                    ),
-                };
-                let (library, preset, need_lookup) = match same {
-                    Some(v) if !rescanned && v.path == p.path => {
-                        (v.library.clone(), v.preset, false)
-                    }
-                    _ => (String::new(), None, true),
-                };
-                let diag_count = p.diagnostics.len();
-                let (needs, diag_visible, diag_latent) = match same {
-                    Some(v) if v.diag_count == diag_count => (
-                        Arc::clone(&v.needs),
-                        Arc::clone(&v.diag_visible),
-                        Arc::clone(&v.diag_latent),
-                    ),
-                    _ => (
-                        Arc::new(p.needs()),
-                        Arc::new(p.visible_diagnostics(slot)),
-                        Arc::new(p.latent_diagnostics(slot)),
-                    ),
-                };
-                let mut health_probe = Part::default();
-                populate_part_health(rack, slot, &mut health_probe);
-                let script_issues = match same {
-                    Some(v) if *v.script_issues == health_probe.script_issues => {
-                        Arc::clone(&v.script_issues)
-                    }
-                    _ => Arc::new(health_probe.script_issues),
-                };
-                let health_summary = match same {
-                    Some(v)
-                        if v.health_summary.as_deref() == health_probe.health_summary.as_ref() =>
+        let mut parts_changed = false;
+        let mut parts = Vec::with_capacity(prev.parts.len());
+        let mut part_levels = Vec::with_capacity(prev.parts.len());
+        for (slot, p) in rack.parts().iter().enumerate() {
+            let Some(p) = p.as_ref() else {
+                continue;
+            };
+            part_levels.push(part_level(slot));
+            let generation = p.script.generation();
+            let same = prev
+                .parts
+                .iter()
+                .find(|v| v.slot == slot && v.generation == generation);
+            let revision = p.view.as_ref().map_or(0, |v| v.revision);
+            let applied_seq = p.view.as_ref().map_or(0, |v| v.applied_seq);
+            let diag_count = p.diagnostics.len();
+            let health_fp = rack.part_health_fingerprint(slot);
+            let editor_key = rack.editor_revision(slot);
+            let bank_rev = rack.bank_revision(slot);
+            let bank_program = rack.bank(slot).map(|b| b.active);
+            let velocity = part_velocity
+                .get(&slot)
+                .copied()
+                .filter(|&(g, _)| g == generation)
+                .map_or(0, |(_, v)| v);
+            let art_state_ref = part_articulations
+                .get(&slot)
+                .filter(|s| s.generation == generation);
+            let cc_armed_for_slot = cc_learn_armed
+                .filter(|(part, _, _)| *part == slot)
+                .map(|(_, w, c)| (w, c));
+            let need_lookup = !same.is_some_and(|v| !rescanned && v.path == p.path);
+
+            // Fast path: reuse unchanged `Arc<PartView>` with zero allocations
+            // (including during active audio playback when only meters move).
+            if let Some(v) = same
+                && !need_lookup
+                && v.revision == revision
+                && v.applied_seq == applied_seq
+                && v.sounds.0 == p.sounds.revision
+                && v.mixer.0 == p.mixer.revision
+                && same_plan(v.keys.0.as_ref(), p.plan.as_ref())
+                && v.diag_count == diag_count
+                && v.health_fp == health_fp
+                && v.editor.0 == editor_key
+                && v.perform.0 == editor_key
+                && v.perform.1.as_ref() == art_state_ref
+                && v.name == p.name
+                && v.modified == p.modified
+                && v.mix.channel == p.mix.channel
+                && v.mix.output == p.mix.output
+                && v.mix.gain.to_bits() == p.mix.gain.to_bits()
+                && v.mix.pan.to_bits() == p.mix.pan.to_bits()
+                && v.mix.silent == p.mix.silent
+                && v.tune.to_bits() == p.editor_state.instrument_mix.2.to_bits()
+                && v.solo == p.solo
+                && v.mute == p.mute
+                && v.note_length == p.note_length
+                && v.velocity == velocity
+                && v.bank_rev == bank_rev
+                && v.bank_program == bank_program
+                && v.cc_bindings_rev == cc_bindings_rev
+                && v.cc_learn_armed.as_ref().map(|(w, c)| (w.as_str(), *c)) == cc_armed_for_slot
+                && v.patches.len() <= MAX_SNAPSHOT_PATCHES
+            {
+                parts.push((Arc::clone(v), false));
+                continue;
+            }
+
+            parts_changed = true;
+            let same_ref = same.map(Arc::as_ref);
+            let (tree, tree_revision, patches) = match same_ref {
+                Some(v) if v.revision == revision => {
+                    (v.tree.clone(), v.tree_revision, v.patches.clone())
+                }
+                Some(v) if v.tree.is_some() => {
+                    match p
+                        .view
+                        .as_ref()
+                        .and_then(|view| view.patches_since(v.revision))
                     {
-                        v.health_summary.clone()
-                    }
-                    _ => health_probe.health_summary.map(Arc::new),
-                };
-                let editor_key = rack.editor_revision(slot);
-                let (editor, ed_changed) = match same {
-                    Some(v) if v.editor.0 == editor_key && v.name == p.name => {
-                        (v.editor.clone(), false)
-                    }
-                    _ => ((editor_key, rack.editor_snapshot(slot).map(Arc::new)), true),
-                };
-                let velocity = part_velocity
-                    .get(&slot)
-                    .copied()
-                    .filter(|&(g, _)| g == generation)
-                    .map_or(0, |(_, v)| v);
-                let art_state = part_articulations
-                    .get(&slot)
-                    .filter(|s| s.generation == generation)
-                    .cloned();
-                let (perform, articulation, default_articulation, perf_changed) = match same {
-                    Some(v) if v.perform.0 == editor_key && v.perform.1 == art_state => (
-                        v.perform.clone(),
-                        v.articulation,
-                        v.default_articulation,
-                        false,
-                    ),
-                    _ => {
-                        let mut proj = rack.perform_projection(slot).unwrap_or_default();
-                        let (ordered, active_idx, default_idx) =
-                            crate::resolve_articulations(&proj, art_state.as_ref());
-                        proj.articulations = ordered;
-                        proj.default_articulation = default_idx;
-                        (
-                            (editor_key, art_state, Arc::new(proj)),
-                            active_idx,
-                            default_idx,
-                            true,
-                        )
-                    }
-                };
-                editor_changed |= ed_changed || perf_changed;
-                Some((
-                    PartView {
-                        slot,
-                        generation,
-                        path: p.path.clone(),
-                        source: p.source.clone().or_else(|| p.path.clone()),
-                        preferred_container: p.preferred_container.clone(),
-                        tree,
-                        tree_revision,
-                        patches,
-                        revision,
-                        applied_seq,
-                        sounds,
-                        mixer,
-                        keys,
-                        name: p.name.clone(),
-                        library,
-                        preset,
-                        modified: p.modified,
-                        mix: p.mix,
-                        tune: p.editor_state.instrument_mix.2,
-                        solo: p.solo,
-                        mute: p.mute,
-                        note_length: p.note_length,
-                        level: level(slot),
-                        diag_count,
-                        needs,
-                        diag_visible,
-                        diag_latent,
-                        script_issues,
-                        health_summary,
-                        editor,
-                        perform,
-                        velocity,
-                        articulation,
-                        default_articulation,
-                        bank_program: rack.bank(slot).map(|b| b.active),
-                        bank_programs: Arc::new(
-                            rack.bank(slot)
-                                .map(kontra_host::rack::Bank::entries)
-                                .unwrap_or_default(),
+                        Some(new_patches)
+                            if !new_patches.iter().any(|patch| {
+                                matches!(
+                                    patch.widgets,
+                                    kontra_host::view::WidgetPatch::ReplaceAll(_)
+                                )
+                            }) =>
+                        {
+                            // Keep `v.tree` uncloned under the rack lock;
+                            // `apply_extract` compacts outside the lock once
+                            // `patches` exceeds `MAX_SNAPSHOT_PATCHES`.
+                            let mut patches = v.patches.clone();
+                            patches.extend(new_patches);
+                            (v.tree.clone(), v.tree_revision, patches)
+                        }
+                        _ => (
+                            p.view.as_ref().map(|v| Arc::new(v.tree().clone())),
+                            revision,
+                            Vec::new(),
                         ),
-                        cc_learn_armed: rack
-                            .cc_learn_armed()
-                            .filter(|(p, _, _)| *p == slot)
-                            .map(|(_, w, c)| (w.to_owned(), c)),
-                        cc_bindings: Arc::new(
-                            rack.cc_bindings()
-                                .iter()
-                                .filter(|b| b.part == slot)
-                                .map(|b| (b.widget.clone(), b.cell, b.cc))
-                                .collect(),
-                        ),
-                    },
-                    need_lookup,
-                ))
-            })
-            .collect();
+                    }
+                }
+                _ => (
+                    p.view.as_ref().map(|v| Arc::new(v.tree().clone())),
+                    revision,
+                    Vec::new(),
+                ),
+            };
+            let sounds = match same_ref {
+                Some(v) if v.sounds.0 == p.sounds.revision => v.sounds.clone(),
+                _ => (p.sounds.revision, Arc::new(sounds(&p.sounds))),
+            };
+            let mixer = match same_ref {
+                Some(v) if v.mixer.0 == p.mixer.revision => v.mixer.clone(),
+                _ => (p.mixer.revision, Arc::new(p.mixer.model().clone())),
+            };
+            let keys = match same_ref {
+                Some(v) if same_plan(v.keys.0.as_ref(), p.plan.as_ref()) => v.keys.clone(),
+                _ => (
+                    p.plan.as_ref().map(Arc::downgrade),
+                    Arc::new(p.played_keys()),
+                ),
+            };
+            let (library, preset) = match same_ref {
+                Some(v) if !need_lookup => (v.library.clone(), v.preset),
+                _ => (String::new(), None),
+            };
+            let (needs, diag_visible, diag_latent) = match same_ref {
+                Some(v) if v.diag_count == diag_count => (
+                    Arc::clone(&v.needs),
+                    Arc::clone(&v.diag_visible),
+                    Arc::clone(&v.diag_latent),
+                ),
+                _ => (
+                    Arc::new(p.needs()),
+                    Arc::new(p.visible_diagnostics(slot)),
+                    Arc::new(p.latent_diagnostics(slot)),
+                ),
+            };
+            let (script_issues, health_summary) = match same_ref {
+                Some(v) if v.health_fp == health_fp => {
+                    (Arc::clone(&v.script_issues), v.health_summary.clone())
+                }
+                _ => {
+                    let (issues, summary) =
+                        crate::diagnostics_report::extract_part_health(rack, slot);
+                    let script_issues = match same_ref {
+                        Some(v) if *v.script_issues == issues => Arc::clone(&v.script_issues),
+                        _ => Arc::new(issues),
+                    };
+                    let health_summary = match same_ref {
+                        Some(v) if v.health_summary.as_deref() == summary.as_ref() => {
+                            v.health_summary.clone()
+                        }
+                        _ => summary.map(Arc::new),
+                    };
+                    (script_issues, health_summary)
+                }
+            };
+            let (editor, ed_changed) = match same_ref {
+                Some(v) if v.editor.0 == editor_key && v.name == p.name => {
+                    (v.editor.clone(), false)
+                }
+                _ => ((editor_key, rack.editor_snapshot(slot).map(Arc::new)), true),
+            };
+            let art_state = art_state_ref.cloned();
+            let (perform, articulation, default_articulation, perf_changed) = match same_ref {
+                Some(v) if v.perform.0 == editor_key && v.perform.1 == art_state => (
+                    v.perform.clone(),
+                    v.articulation,
+                    v.default_articulation,
+                    false,
+                ),
+                _ => {
+                    let mut proj = rack.perform_projection(slot).unwrap_or_default();
+                    let (ordered, active_idx, default_idx) =
+                        crate::resolve_articulations(&proj, art_state.as_ref());
+                    proj.articulations = ordered;
+                    proj.default_articulation = default_idx;
+                    (
+                        (editor_key, art_state, Arc::new(proj)),
+                        active_idx,
+                        default_idx,
+                        true,
+                    )
+                }
+            };
+            editor_changed |= ed_changed || perf_changed;
+            let bank_programs = match same_ref {
+                Some(v) if v.bank_rev == bank_rev => Arc::clone(&v.bank_programs),
+                _ => Arc::new(
+                    rack.bank(slot)
+                        .map(kontra_host::rack::Bank::entries)
+                        .unwrap_or_default(),
+                ),
+            };
+            let cc_bindings = match same_ref {
+                Some(v) if v.cc_bindings_rev == cc_bindings_rev => Arc::clone(&v.cc_bindings),
+                _ => Arc::new(
+                    rack.cc_bindings()
+                        .iter()
+                        .filter(|b| b.part == slot)
+                        .map(|b| (b.widget.clone(), b.cell, b.cc))
+                        .collect(),
+                ),
+            };
+            parts.push((
+                Arc::new(PartView {
+                    slot,
+                    generation,
+                    path: p.path.clone(),
+                    source: p.source.clone().or_else(|| p.path.clone()),
+                    preferred_container: p.preferred_container.clone(),
+                    tree,
+                    tree_revision,
+                    patches,
+                    revision,
+                    applied_seq,
+                    sounds,
+                    mixer,
+                    keys,
+                    name: p.name.clone(),
+                    library,
+                    preset,
+                    modified: p.modified,
+                    mix: p.mix,
+                    tune: p.editor_state.instrument_mix.2,
+                    solo: p.solo,
+                    mute: p.mute,
+                    note_length: p.note_length,
+                    diag_count,
+                    needs,
+                    diag_visible,
+                    diag_latent,
+                    health_fp,
+                    script_issues,
+                    health_summary,
+                    editor,
+                    perform,
+                    velocity,
+                    articulation,
+                    default_articulation,
+                    bank_rev,
+                    bank_program,
+                    bank_programs,
+                    cc_learn_armed: cc_armed_for_slot.map(|(w, c)| (w.to_owned(), c)),
+                    cc_bindings_rev,
+                    cc_bindings,
+                }),
+                need_lookup,
+            ));
+        }
+        if parts.len() != prev.parts.len()
+            || parts
+                .iter()
+                .zip(&prev.parts)
+                .any(|((a, _), b)| a.slot != b.slot || a.generation != b.generation)
+        {
+            parts_changed = true;
+        }
         let pick = rack.pick().map(|pick| (pick.part, pick.save, pick.names));
         let console_rev = rack.console_revision();
         let console =
             (prev.console.0 != console_rev).then(|| (console_rev, Arc::new(rack.console_mixer())));
         RackExtract {
             parts,
+            part_levels,
+            parts_changed,
             pick,
             level: meters.master[0].max(meters.master[1]),
             master_level: meters.master,
@@ -897,10 +1045,16 @@ impl Snapshot {
     fn resolve_part_libraries_readonly(extract: &mut RackExtract, browser: &Browser) {
         for (part, need_lookup) in &mut extract.parts {
             if *need_lookup {
-                let found = part.path.as_deref().and_then(|path| browser.find(path));
+                let found = part.path.as_deref().and_then(|path| {
+                    browser.find(path).or_else(|| {
+                        crate::diagnostics_report::multi_parent(path)
+                            .and_then(|parent| browser.find(parent))
+                    })
+                });
                 let library = found.and_then(|(l, _)| browser.catalog.libraries.get(l));
-                part.library = library.map(|l| l.name.clone()).unwrap_or_default();
-                part.preset = found.map(|(_, n)| n);
+                let pv = Arc::make_mut(part);
+                pv.library = library.map(|l| l.name.clone()).unwrap_or_default();
+                pv.preset = found.map(|(_, n)| n);
                 *need_lookup = false;
             }
         }
@@ -916,21 +1070,90 @@ impl Snapshot {
         Self::resolve_part_libraries_readonly(extract, browser);
     }
 
+    /// Allocation-free check whether applying `(extract, browser, readout)` would
+    /// produce any editor-visible difference from `self`, allowing idle `Tick`
+    /// runs to skip cloning and republishing `Arc<Snapshot>`.
+    pub(crate) fn has_extract_changes(
+        &self,
+        extract: &RackExtract,
+        browser: &BrowserExtract,
+        readout: &Readout,
+    ) -> bool {
+        if self.snapshot_seq == 0
+            || extract.parts_changed
+            || extract.editor_changed
+            || extract.console.is_some()
+            || browser.libraries.is_some()
+            || browser.scan != self.scan
+            || extract.perf_profiling != self.perf_profiling
+            || readout.shown() != self.readout.shown()
+            || readout.cache_mb != self.readout.cache_mb
+        {
+            return true;
+        }
+        let stats = extract.stats.as_ref().unwrap_or(&self.stats);
+        let playback = app::PlaybackHealth {
+            rate: extract.rate,
+            voices_stolen: stats.voices_stolen,
+            voices_cut: stats.voices_cut,
+            notes_refused: stats.notes_refused,
+            events_refused: stats.events_refused,
+            missing_frames: stats.missing_frames,
+            dropped: stats.dropped,
+        };
+        if playback != self.playback
+            || stats.voices != self.stats.voices
+            || (extract.perf_profiling && stats.perf.blocks != self.stats.perf.blocks)
+        {
+            return true;
+        }
+        if extract.part_levels.len() != self.part_levels.len()
+            || extract
+                .part_levels
+                .iter()
+                .zip(&self.part_levels)
+                .any(|(a, b)| !level_bins_same(a, b))
+            || meter_bin(extract.level) != meter_bin(self.level)
+            || meter_bin(extract.master_level[0]) != meter_bin(self.master_level[0])
+            || meter_bin(extract.master_level[1]) != meter_bin(self.master_level[1])
+            || extract
+                .channel_levels
+                .iter()
+                .zip(&self.channel_levels)
+                .any(|(a, b)| {
+                    meter_bin(a[0]) != meter_bin(b[0]) || meter_bin(a[1]) != meter_bin(b[1])
+                })
+        {
+            return true;
+        }
+        match (&extract.pick, &self.pick) {
+            (None, None) => false,
+            (Some((slot, save, names)), Some(prev)) => {
+                let part = extract.parts.iter().position(|(v, _)| v.slot == *slot);
+                part != Some(prev.part) || *save != prev.save || names != &prev.names
+            }
+            _ => true,
+        }
+    }
+
     /// Applies extracted rack and browser data onto `self` without holding any
-    /// rack or browser lock.
+    /// rack or browser lock. Pass `Some(readout)` when the caller already
+    /// sampled [`Readout`], or `None` to sample it directly on `self.readout`.
     pub(crate) fn apply_extract(
         &mut self,
         extract: RackExtract,
         browser: BrowserExtract,
         report: Vec<String>,
+        readout: Option<Readout>,
     ) -> bool {
-        let before = self.shown_hash();
+        let before = self.cached_shown_hash.unwrap_or_else(|| self.shown_hash());
         if let Some(libraries) = browser.libraries {
             self.libraries = (browser.generation, libraries);
             self.recent = browser.recent;
             self.folders = browser.folders;
             self.scan_summary = browser.scan_summary;
             self.scan_issues = browser.scan_issues;
+            self.scan_issues_omitted = browser.scan_issues_omitted;
             self.new_parts = browser.new_parts;
             self.snapshot_folder = browser.snapshot_folder;
         }
@@ -939,10 +1162,13 @@ impl Snapshot {
             .parts
             .into_iter()
             .map(|(mut p, _)| {
-                p.compact_tree();
+                if p.patches.len() > MAX_SNAPSHOT_PATCHES {
+                    Arc::make_mut(&mut p).compact_tree();
+                }
                 p
             })
             .collect();
+        self.part_levels = extract.part_levels;
         self.pick = extract.pick.and_then(|(slot, save, names)| {
             let part = self.parts.iter().position(|v| v.slot == slot)?;
             Some(app::FilePick { part, save, names })
@@ -954,13 +1180,32 @@ impl Snapshot {
             self.console = console;
         }
         if let Some(s) = extract.stats {
-            self.readout.peak(&s, extract.rate);
+            if readout.is_none() {
+                self.readout.peak(&s, extract.rate);
+            }
             self.stats = s;
         }
+        self.playback = app::PlaybackHealth {
+            rate: extract.rate,
+            voices_stolen: self.stats.voices_stolen,
+            voices_cut: self.stats.voices_cut,
+            notes_refused: self.stats.notes_refused,
+            events_refused: self.stats.events_refused,
+            missing_frames: self.stats.missing_frames,
+            dropped: self.stats.dropped,
+        };
         self.perf_profiling = extract.perf_profiling;
-        self.readout
-            .sample_stats(&self.stats, extract.stream_stats, extract.pinned_bytes);
-        let changed = self.report(report) | extract.editor_changed | (self.shown_hash() != before);
+        match readout {
+            Some(r) => self.readout = r,
+            None => {
+                self.readout
+                    .sample_stats(&self.stats, extract.stream_stats, extract.pinned_bytes)
+            }
+        }
+        let reported = self.report(report);
+        let after = self.shown_hash();
+        self.cached_shown_hash = Some(after);
+        let changed = reported | extract.editor_changed | (after != before);
         if changed || self.snapshot_seq == 0 {
             self.snapshot_seq = self.snapshot_seq.wrapping_add(1).max(1);
         }
@@ -989,7 +1234,7 @@ impl Snapshot {
         );
         Self::resolve_part_libraries_readonly(&mut extract, browser);
         let browser_extract = BrowserExtract::from_browser(self, browser);
-        self.apply_extract(extract, browser_extract, report)
+        self.apply_extract(extract, browser_extract, report, None)
     }
 
     /// Adds this tick's `report`; whether it held anything.
@@ -997,10 +1242,32 @@ impl Snapshot {
         let reported = !report.is_empty();
         if reported {
             let list = Arc::make_mut(&mut self.report);
-            list.extend(report);
+            for message in report {
+                if message.starts_with("Exported diagnostics report to ")
+                    || message.starts_with("Saved diagnostics report to ")
+                {
+                    self.report_notice = Some(message);
+                } else {
+                    // A notice that keeps coming must not push out the others.
+                    if let Some(at) = list.iter().position(|old| *old == message) {
+                        list.remove(at);
+                        let again = Arc::make_mut(&mut self.report_repeats)
+                            .entry(message.clone())
+                            .or_default();
+                        *again = again.saturating_add(1);
+                    }
+                    list.push(message);
+                }
+            }
             let over = list.len().saturating_sub(REPORT);
-            list.drain(..over);
+            self.report_omitted += over as u64;
+            for old in list.drain(..over) {
+                if self.report_repeats.contains_key(&old) {
+                    Arc::make_mut(&mut self.report_repeats).remove(&old);
+                }
+            }
             self.snapshot_seq = self.snapshot_seq.wrapping_add(1).max(1);
+            self.cached_shown_hash = None;
         }
         reported
     }
@@ -1017,8 +1284,8 @@ impl Snapshot {
         use std::hash::{Hash, Hasher};
 
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (self.libraries.0, self.parts.len()).hash(&mut h);
-        for p in &self.parts {
+        (self.libraries.0, self.parts.len(), self.playback).hash(&mut h);
+        for (idx, p) in self.parts.iter().enumerate() {
             (
                 p.slot,
                 p.generation,
@@ -1065,8 +1332,9 @@ impl Snapshot {
             )
                 .hash(&mut h);
             p.tune.to_bits().hash(&mut h);
-            (p.note_length, p.level.len()).hash(&mut h);
-            for l in &p.level {
+            let levels = self.part_levels.get(idx).unwrap_or(&ZERO_PART_LEVEL);
+            (p.note_length, levels.len()).hash(&mut h);
+            for l in levels {
                 (meter_bin(l[0]), meter_bin(l[1])).hash(&mut h);
             }
         }
@@ -1113,7 +1381,7 @@ impl Snapshot {
         released: &[(usize, usize)],
         wake: Option<&Arc<dyn Fn() + Send + Sync>>,
     ) -> bool {
-        let snap_hash = self.shown_hash();
+        let snap_hash = self.cached_shown_hash.unwrap_or_else(|| self.shown_hash());
         let ws_needs_editor = matches!(
             app.view.selection.workspace,
             app::Workspace::Edit | app::Workspace::Mix | app::Workspace::Health
@@ -1151,290 +1419,339 @@ impl Snapshot {
             return false;
         }
         let sent = &mine.sent;
-        if shown.browser != self.libraries.0 || covers_missing {
-            let fresh = self.libraries.1.as_ref();
-            // A load or a star changes the list, not its art: the covers
-            // decoded so far stay (they are keyed by library and art).
-            let same = (app.libraries.iter().map(|l| &l.art)).eq(fresh.iter().map(|l| &l.art));
-            if app.covers.is_none() || !same {
-                app.covers = Some(match wake {
-                    Some(w) => {
-                        Pictures::with_look_and_wake(Box::new(cover), cover_thumb, Arc::clone(w))
-                    }
-                    None => Pictures::with_look(Box::new(cover), cover_thumb),
-                });
-                app.banners = Some(match wake {
-                    Some(w) => Pictures::with_look_and_wake(
-                        Box::new(cover),
-                        kontra_ui::artwork::banner,
-                        Arc::clone(w),
-                    ),
-                    None => Pictures::with_look(Box::new(cover), kontra_ui::artwork::banner),
-                });
+        let same_parts_in_place = shown.last_seq.is_some()
+            && app.parts.len() == self.parts.len()
+            && shown.part_views.len() == self.parts.len()
+            && shown.parked_faces.is_empty()
+            && released.is_empty()
+            && !needs_editor_hydrate
+            && shown.browser == self.libraries.0
+            && !covers_missing
+            && self.parts.iter().zip(&shown.part_views).all(|(p, prev)| {
+                let held_now = sent.get(&p.slot).is_some_and(|&s| s > self.applied);
+                prev.0 == p.slot && Arc::ptr_eq(&prev.1, p) && prev.2 == held_now
+            });
+        if same_parts_in_place {
+            // Hot-path audio playback update: zero `HashMap`/`Vec`/`Part`
+            // allocations when only meters, stats, console, or report moved.
+            for (idx, part) in app.parts.iter_mut().enumerate() {
+                copy_part_levels(
+                    &mut part.level,
+                    self.part_levels.get(idx).unwrap_or(&ZERO_PART_LEVEL),
+                );
             }
-            app.libraries = fresh.clone();
-            app.recent.clone_from(&self.recent);
-            app.folders.clone_from(&self.folders);
-            app.scan_summary.clone_from(&self.scan_summary);
-            app.scan_issues.clone_from(&self.scan_issues);
-            app.snapshot_folder.clone_from(&self.snapshot_folder);
-            (app.next_channel, app.own_output) = self.new_parts;
-            shown.browser = self.libraries.0;
-        }
-        for pictures in [&mut app.covers, &mut app.banners].into_iter().flatten() {
-            pictures.poll();
-        }
-        let prev_slots = std::mem::take(&mut shown.slots);
-        let mut old_by_slot: HashMap<usize, Part> = prev_slots
-            .into_iter()
-            .zip(std::mem::take(&mut app.parts))
-            .collect();
-        let prev_parts = std::mem::take(&mut shown.parts);
-        let prev_sounds = std::mem::take(&mut shown.sounds);
-        let prev_mixers = std::mem::take(&mut shown.mixers);
-        let prev_editors = std::mem::take(&mut shown.editors);
-        let mut parked_faces = std::mem::take(&mut shown.parked_faces);
-        let parts = self.parts.iter().map(|p| {
-            let mut old = old_by_slot.remove(&p.slot);
-            let prev = prev_parts.get(&p.slot);
-            if let (Some(old_part), Some(pf)) = (old.as_mut(), parked_faces.remove(&p.slot))
-                && old_part.face.is_none()
-                && prev
-                    .is_some_and(|s| s.0 == p.generation || (p.source.is_some() && s.2 == p.source))
-            {
-                old_part.face = Some(Face {
-                    tree: pf.tree,
-                    pictures: part_pictures(
-                        p.source.clone().or(pf.source),
-                        p.preferred_container.clone(),
-                        wake,
-                    ),
-                    gesture: Default::default(),
-                    meters: pf.meters,
-                });
+            for pictures in [&mut app.covers, &mut app.banners].into_iter().flatten() {
+                pictures.poll();
             }
-            let held = sent.get(&p.slot).is_some_and(|&s| s > self.applied)
-                && prev.is_some_and(|s| s.0 == p.generation)
-                && old.is_some();
-            let (open, tab, look, mixer_expanded) = old
-                .as_ref()
-                .map_or((true, Default::default(), None, false), |old| {
-                    (old.open, old.tab, old.look, old.mixer_expanded)
-                });
-            let at = (p.generation, p.revision);
-            let sound_now = (p.generation, p.sounds.0);
-            // The editor's own edit shows at once; the rack's copy once it moved.
-            let sounds = match old.as_mut() {
-                Some(old) if prev_sounds.get(&p.slot) == Some(&sound_now) => {
-                    std::mem::take(&mut old.sounds)
+            for face in app.parts.iter_mut().filter_map(|p| p.face.as_mut()) {
+                face.pictures.poll();
+            }
+        } else {
+            if shown.browser != self.libraries.0 || covers_missing {
+                let fresh = self.libraries.1.as_ref();
+                // A load or a star changes the list, not its art: the covers
+                // decoded so far stay (they are keyed by library and art).
+                let same = (app.libraries.iter().map(|l| &l.art)).eq(fresh.iter().map(|l| &l.art));
+                if app.covers.is_none() || !same {
+                    app.covers = Some(match wake {
+                        Some(w) => Pictures::with_look_and_wake(
+                            Box::new(cover),
+                            cover_thumb,
+                            Arc::clone(w),
+                        ),
+                        None => Pictures::with_look(Box::new(cover), cover_thumb),
+                    });
+                    app.banners = Some(match wake {
+                        Some(w) => Pictures::with_look_and_wake(
+                            Box::new(cover),
+                            kontra_ui::artwork::banner,
+                            Arc::clone(w),
+                        ),
+                        None => Pictures::with_look(Box::new(cover), kontra_ui::artwork::banner),
+                    });
                 }
-                _ => p.sounds.1.as_ref().clone(),
-            };
-            let mixer_now = (p.generation, p.mixer.0);
-            let mixer = match old.as_mut() {
-                Some(old) if held || prev_mixers.get(&p.slot) == Some(&mixer_now) => {
-                    std::mem::take(&mut old.mixer)
+                app.libraries = fresh.clone();
+                app.recent.clone_from(&self.recent);
+                app.folders.clone_from(&self.folders);
+                app.scan_summary.clone_from(&self.scan_summary);
+                app.scan_issues.clone_from(&self.scan_issues);
+                app.scan_issues_omitted = self.scan_issues_omitted;
+                app.snapshot_folder.clone_from(&self.snapshot_folder);
+                (app.next_channel, app.own_output) = self.new_parts;
+                shown.browser = self.libraries.0;
+            }
+            for pictures in [&mut app.covers, &mut app.banners].into_iter().flatten() {
+                pictures.poll();
+            }
+            let prev_slots = std::mem::take(&mut shown.slots);
+            let mut old_by_slot: HashMap<usize, Part> = prev_slots
+                .into_iter()
+                .zip(std::mem::take(&mut app.parts))
+                .collect();
+            let prev_parts = std::mem::take(&mut shown.parts);
+            let prev_part_views = std::mem::take(&mut shown.part_views);
+            let mut parked_faces = std::mem::take(&mut shown.parked_faces);
+            let parts = self.parts.iter().enumerate().map(|(idx, p)| {
+                let levels = self.part_levels.get(idx).unwrap_or(&ZERO_PART_LEVEL);
+                let mut old = old_by_slot.remove(&p.slot);
+                let prev = prev_parts.get(&p.slot);
+                let prev_entry = prev_part_views.iter().find(|e| e.0 == p.slot);
+                let mut rehydrated_parked = false;
+                if let (Some(old_part), Some(pf)) = (old.as_mut(), parked_faces.remove(&p.slot))
+                    && old_part.face.is_none()
+                    && prev.is_some_and(|s| {
+                        s.0 == p.generation || (p.source.is_some() && s.2 == p.source)
+                    })
+                {
+                    old_part.face = Some(Face {
+                        tree: pf.tree,
+                        pictures: part_pictures(
+                            p.source.clone().or(pf.source),
+                            p.preferred_container.clone(),
+                            wake,
+                        ),
+                        gesture: Default::default(),
+                        meters: pf.meters,
+                    });
+                    rehydrated_parked = true;
                 }
-                _ => p.mixer.1.as_ref().clone(),
-            };
-            let editor_now = (p.generation, p.editor.0);
-            let editor = if tab == app::PartTab::Editor || ws_needs_editor {
-                match old.as_mut() {
+                let held = sent.get(&p.slot).is_some_and(|&s| s > self.applied)
+                    && prev.is_some_and(|s| s.0 == p.generation)
+                    && old.is_some();
+                if let Some(mut old_part) = old.take_if(|old_part| {
+                    !rehydrated_parked
+                        && prev_entry.is_some_and(|e| Arc::ptr_eq(&e.1, p) && e.2 == held)
+                        && !released.iter().any(|&(s, _)| s == p.slot)
+                        && !((old_part.tab == app::PartTab::Editor || ws_needs_editor)
+                            && old_part.editor.is_none()
+                            && p.editor.1.is_some())
+                }) {
+                    copy_part_levels(&mut old_part.level, levels);
+                    return old_part;
+                }
+                let prev_view = prev_entry.map(|e| &e.1);
+                let (open, tab, look, mixer_expanded) = old
+                    .as_ref()
+                    .map_or((true, Default::default(), None, false), |old| {
+                        (old.open, old.tab, old.look, old.mixer_expanded)
+                    });
+                let at = (p.generation, p.revision);
+                // The editor's own edit shows at once; the rack's copy once it moved.
+                let sounds = match old.as_mut() {
                     Some(old)
-                        if prev_editors.get(&p.slot) == Some(&editor_now)
-                            && old.editor.is_some() =>
+                        if prev_view.is_some_and(|v| {
+                            v.generation == p.generation && v.sounds.0 == p.sounds.0
+                        }) =>
                     {
-                        std::mem::take(&mut old.editor)
+                        std::mem::take(&mut old.sounds)
                     }
-                    _ => p.editor.1.as_deref().cloned(),
-                }
-            } else {
-                match old.as_mut() {
-                    Some(old) if prev_editors.get(&p.slot) == Some(&editor_now) => {
-                        std::mem::take(&mut old.editor)
+                    _ => p.sounds.1.as_ref().clone(),
+                };
+                let mixer = match old.as_mut() {
+                    Some(old)
+                        if held
+                            || prev_view.is_some_and(|v| {
+                                v.generation == p.generation && v.mixer.0 == p.mixer.0
+                            }) =>
+                    {
+                        std::mem::take(&mut old.mixer)
                     }
-                    _ => None,
-                }
-            };
-            let face = match old.as_mut() {
-                Some(old) if prev.is_some_and(|s| (s.0, s.1) == at) => {
-                    let mut f = old.face.take();
-                    if let Some(f) = f.as_mut() {
-                        // Revert any optimistic hold that just released without
-                        // a revision bump (e.g. script clamped/rejected edit).
-                        let mut reverted = Vec::new();
-                        for &(slot, idx) in released {
-                            if slot == p.slot
-                                && let Some(clean) = p.widget_at(idx)
-                                && let Some(dst) = f.tree.widgets.get_mut(idx)
-                            {
-                                *dst = clean;
-                                reverted.push(idx);
+                    _ => p.mixer.1.as_ref().clone(),
+                };
+                let editor_same = prev_view
+                    .is_some_and(|v| v.generation == p.generation && v.editor.0 == p.editor.0);
+                let editor = if tab == app::PartTab::Editor || ws_needs_editor {
+                    match old.as_mut() {
+                        Some(old) if editor_same && old.editor.is_some() => {
+                            std::mem::take(&mut old.editor)
+                        }
+                        _ => p.editor.1.as_deref().cloned(),
+                    }
+                } else {
+                    match old.as_mut() {
+                        Some(old) if editor_same => std::mem::take(&mut old.editor),
+                        _ => None,
+                    }
+                };
+                let face = match old.as_mut() {
+                    Some(old) if prev.is_some_and(|s| (s.0, s.1) == at) => {
+                        let mut f = old.face.take();
+                        if let Some(f) = f.as_mut() {
+                            // Revert any optimistic hold that just released without
+                            // a revision bump (e.g. script clamped/rejected edit).
+                            let mut reverted = Vec::new();
+                            for &(slot, idx) in released {
+                                if slot == p.slot
+                                    && let Some(clean) = p.widget_at(idx)
+                                    && let Some(dst) = f.tree.widgets.get_mut(idx)
+                                {
+                                    *dst = clean;
+                                    reverted.push(idx);
+                                }
+                            }
+                            if !reverted.is_empty() {
+                                layout::resolve(&mut f.tree, reverted);
+                                f.note_tree_change(true);
                             }
                         }
-                        if !reverted.is_empty() {
-                            layout::resolve(&mut f.tree, reverted);
-                            f.note_tree_change(true);
-                        }
+                        f
                     }
-                    f
+                    // Same load: patch only changed widgets incrementally without
+                    // cloning or re-resolving the whole tree.
+                    Some(old) if prev.is_some_and(|s| s.0 == p.generation) => {
+                        let prev_rev = prev.map_or(0, |s| s.1);
+                        old.face.take().map(|mut f| {
+                            let mut touched = Vec::new();
+                            let update = p.update_tree(&mut f.tree, prev_rev, &mut touched);
+                            if update.structural {
+                                f.note_tree_change(true);
+                            } else if update.changed {
+                                f.gesture.note_widgets_changed(touched);
+                            }
+                            f
+                        })
+                    }
+                    // Different load of the same instrument asset root (e.g.
+                    // snapshot swap): keep decoded Pictures cached to avoid flashes.
+                    Some(old) if prev.is_some_and(|s| p.source.is_some() && s.2 == p.source) => {
+                        old.face.take().zip(p.full_resolved()).map(|(mut f, tree)| {
+                            f.tree = tree;
+                            f.gesture = Default::default();
+                            f
+                        })
+                    }
+                    _ => p.full_resolved().map(|tree| {
+                        face_resolved(tree, p.source.clone(), p.preferred_container.clone(), wake)
+                    }),
+                };
+                // The controls the player is moving show where the player put
+                // them until the script has had them.
+                let mut face = face;
+                if let Some(f) = face.as_mut() {
+                    let held_edits = mine.held(p.slot, p.generation);
+                    if !held_edits.is_empty() {
+                        input::apply(&mut f.tree, &held_edits);
+                        f.gesture.note_edits(&held_edits);
+                    }
                 }
-                // Same load: patch only changed widgets incrementally without
-                // cloning or re-resolving the whole tree.
-                Some(old) if prev.is_some_and(|s| s.0 == p.generation) => {
-                    let prev_rev = prev.map_or(0, |s| s.1);
-                    old.face.take().map(|mut f| {
-                        let update = p.update_tree(&mut f.tree, prev_rev);
-                        if update.changed {
-                            f.note_tree_change(update.structural);
-                        }
-                        f
-                    })
+                let (volume, pan, tune) = match &old {
+                    Some(old) if held => (old.volume, old.pan, old.tune),
+                    _ => (
+                        f64::from(linear_to_db(p.mix.gain)),
+                        f64::from(p.mix.pan),
+                        f64::from(p.tune),
+                    ),
+                };
+                let (mix_held, old_mix) = match &old {
+                    Some(old) if held => (
+                        true,
+                        (old.channel, old.output, old.solo, old.mute, old.note_length),
+                    ),
+                    _ => (false, Default::default()),
+                };
+                let (channel, output, solo, mute, note_length) = if mix_held {
+                    old_mix
+                } else {
+                    (
+                        p.mix.channel,
+                        p.mix.output + 1,
+                        p.solo,
+                        p.mute,
+                        p.note_length,
+                    )
+                };
+                let proj = &p.perform.2;
+                let velocity = match &old {
+                    Some(old) if held => old.velocity,
+                    _ => p.velocity,
+                };
+                let art_len = proj.articulations.len();
+                let articulation = match &old {
+                    Some(old) if held => old.articulation.min(art_len.saturating_sub(1)),
+                    _ => p.articulation.min(art_len.saturating_sub(1)),
+                };
+                let default_articulation = match &old {
+                    Some(old) if held => old.default_articulation.min(art_len.saturating_sub(1)),
+                    _ => p.default_articulation.min(art_len.saturating_sub(1)),
+                };
+                let mut level = old
+                    .as_mut()
+                    .map_or_else(Vec::new, |o| std::mem::take(&mut o.level));
+                copy_part_levels(&mut level, levels);
+                Part {
+                    slot: p.slot,
+                    generation: p.generation,
+                    face,
+                    name: p.name.clone(),
+                    library: p.library.clone(),
+                    file_path: p
+                        .path
+                        .as_ref()
+                        .or(p.source.as_ref())
+                        .map(|path| path.display().to_string()),
+                    preset: p.preset,
+                    modified: p.modified,
+                    channel,
+                    output,
+                    velocity,
+                    volume,
+                    pan,
+                    tune,
+                    level,
+                    solo,
+                    mute,
+                    note_length,
+                    keys: p.keys.1.as_ref().clone(),
+                    groups: proj.group_names.clone(),
+                    articulations: proj.articulations.clone(),
+                    articulations_playable: proj.articulations_playable,
+                    articulation,
+                    default_articulation,
+                    macros: proj.macros.clone(),
+                    key_range: proj.key_range,
+                    zone_count: proj.zone_count,
+                    needs: p.needs.as_ref().clone(),
+                    open,
+                    tab,
+                    look,
+                    sounds,
+                    mixer,
+                    mixer_expanded,
+                    editor,
+                    bank_program: p.bank_program,
+                    bank_programs: p.bank_programs.as_ref().clone(),
+                    cc_learn_armed: p.cc_learn_armed.clone(),
+                    cc_bindings: p.cc_bindings.as_ref().clone(),
+                    script_issues: (*p.script_issues).clone(),
+                    health_summary: p.health_summary.as_deref().cloned(),
+                    ..Part::default()
                 }
-                // Different load of the same instrument asset root (e.g.
-                // snapshot swap): keep decoded Pictures cached to avoid flashes.
-                Some(old) if prev.is_some_and(|s| p.source.is_some() && s.2 == p.source) => {
-                    old.face.take().zip(p.full_resolved()).map(|(mut f, tree)| {
-                        f.tree = tree;
-                        f.gesture = Default::default();
-                        f
-                    })
-                }
-                _ => p.full_resolved().map(|tree| {
-                    face_resolved(tree, p.source.clone(), p.preferred_container.clone(), wake)
-                }),
-            };
-            // The controls the player is moving show where the player put
-            // them until the script has had them.
-            let mut face = face;
-            if let Some(f) = face.as_mut() {
-                let held_edits = mine.held(p.slot, p.generation);
-                if !held_edits.is_empty() {
-                    input::apply(&mut f.tree, &held_edits);
-                    f.note_tree_change(false);
-                }
+            });
+            app.parts = parts.collect();
+            app.midi_thru_supported = crate::MIDI_OUTPUT_SUPPORTED;
+            if !crate::MIDI_OUTPUT_SUPPORTED {
+                app.midi_thru = false;
             }
-            let own = |f: fn(&Part) -> f64, theirs: f64| match &old {
-                Some(old) if held => f(old),
-                _ => theirs,
-            };
-            let (mix_held, old_mix) = match &old {
-                Some(old) if held => (
-                    true,
-                    (old.channel, old.output, old.solo, old.mute, old.note_length),
-                ),
-                _ => (false, Default::default()),
-            };
-            let (channel, output, solo, mute, note_length) = if mix_held {
-                old_mix
-            } else {
-                (
-                    p.mix.channel,
-                    p.mix.output + 1,
-                    p.solo,
-                    p.mute,
-                    p.note_length,
-                )
-            };
-            let proj = &p.perform.2;
-            let velocity = match &old {
-                Some(old) if held => old.velocity,
-                _ => p.velocity,
-            };
-            let art_len = proj.articulations.len();
-            let articulation = match &old {
-                Some(old) if held => old.articulation.min(art_len.saturating_sub(1)),
-                _ => p.articulation.min(art_len.saturating_sub(1)),
-            };
-            let default_articulation = match &old {
-                Some(old) if held => old.default_articulation.min(art_len.saturating_sub(1)),
-                _ => p.default_articulation.min(art_len.saturating_sub(1)),
-            };
-            Part {
-                slot: p.slot,
-                generation: p.generation,
-                face,
-                name: p.name.clone(),
-                library: p.library.clone(),
-                file_path: p
-                    .path
-                    .as_ref()
-                    .or(p.source.as_ref())
-                    .map(|path| path.display().to_string()),
-                preset: p.preset,
-                modified: p.modified,
-                channel,
-                output,
-                velocity,
-                volume: own(|o| o.volume, f64::from(linear_to_db(p.mix.gain))),
-                pan: own(|o| o.pan, f64::from(p.mix.pan)),
-                tune: own(|o| o.tune, f64::from(p.tune)),
-                level: p.level.iter().map(|l| l.map(f64::from)).collect(),
-                solo,
-                mute,
-                note_length,
-                keys: p.keys.1.as_ref().clone(),
-                groups: proj.group_names.clone(),
-                articulations: proj.articulations.clone(),
-                articulations_playable: proj.articulations_playable,
-                articulation,
-                default_articulation,
-                macros: proj.macros.clone(),
-                key_range: proj.key_range,
-                zone_count: proj.zone_count,
-                needs: p.needs.as_ref().clone(),
-                open,
-                tab,
-                look,
-                sounds,
-                mixer,
-                mixer_expanded,
-                editor,
-                bank_program: p.bank_program,
-                bank_programs: p.bank_programs.as_ref().clone(),
-                cc_learn_armed: p.cc_learn_armed.clone(),
-                cc_bindings: p.cc_bindings.as_ref().clone(),
-                script_issues: (*p.script_issues).clone(),
-                health_summary: p.health_summary.as_deref().cloned(),
-                ..Part::default()
+            app.view.selection.reconcile(&app.parts);
+            // What the picture workers decoded since the last frame.
+            for face in app.parts.iter_mut().filter_map(|p| p.face.as_mut()) {
+                face.pictures.poll();
             }
-        });
-        app.parts = parts.collect();
-        app.midi_thru_supported = crate::MIDI_OUTPUT_SUPPORTED;
-        if !crate::MIDI_OUTPUT_SUPPORTED {
-            app.midi_thru = false;
+            shown.slots = self.parts.iter().map(|p| p.slot).collect();
+            shown.parts = self
+                .parts
+                .iter()
+                .map(|p| (p.slot, (p.generation, p.revision, p.source.clone())))
+                .collect();
+            shown.part_views = self
+                .parts
+                .iter()
+                .map(|p| {
+                    let held = sent.get(&p.slot).is_some_and(|&s| s > self.applied);
+                    (p.slot, Arc::clone(p), held)
+                })
+                .collect();
         }
-        app.view.selection.reconcile(&app.parts);
-        // What the picture workers decoded since the last frame.
-        for face in app.parts.iter_mut().filter_map(|p| p.face.as_mut()) {
-            face.pictures.poll();
-        }
-        shown.slots = self.parts.iter().map(|p| p.slot).collect();
-        shown.parts = self
-            .parts
-            .iter()
-            .map(|p| (p.slot, (p.generation, p.revision, p.source.clone())))
-            .collect();
-        shown.sounds = self
-            .parts
-            .iter()
-            .map(|p| (p.slot, (p.generation, p.sounds.0)))
-            .collect();
-        shown.mixers = self
-            .parts
-            .iter()
-            .map(|p| (p.slot, (p.generation, p.mixer.0)))
-            .collect();
-        shown.editors = self
-            .parts
-            .iter()
-            .zip(&app.parts)
-            .filter_map(|(p, part)| {
-                part.editor
-                    .is_some()
-                    .then_some((p.slot, (p.generation, p.editor.0)))
-            })
-            .collect();
         app.level = f64::from(self.level);
         app.master_level = [
             f64::from(self.master_level[0]),
@@ -1458,26 +1775,66 @@ impl Snapshot {
             cache_mb: r.cache_mb,
         };
         app.perf = self.stats.perf;
-        app.report.clear();
-        app.report.extend(self.report.iter().cloned());
-        app.report.extend(
-            self.parts
-                .iter()
-                .flat_map(|p| p.diag_visible.iter().cloned()),
-        );
-        app.report_latent.clear();
-        app.report_latent.extend(
-            self.parts
-                .iter()
-                .flat_map(|p| p.diag_latent.iter().cloned()),
-        );
-        app.pick.clone_from(&self.pick);
-        app.scan.clone_from(&self.scan);
+        app.playback = self.playback;
+        let report_changed = !same_parts_in_place
+            || !shown
+                .last_report
+                .as_ref()
+                .is_some_and(|r| Arc::ptr_eq(r, &self.report))
+            || !shown
+                .last_report_repeats
+                .as_ref()
+                .is_some_and(|r| Arc::ptr_eq(r, &self.report_repeats))
+            || app.report_omitted != self.report_omitted
+            || app.report_notice != self.report_notice;
+        if report_changed {
+            app.report_notice.clone_from(&self.report_notice);
+            app.rack_notice_count = self.report.len();
+            app.report_repeats.clone_from(&self.report_repeats);
+            app.report_omitted = self.report_omitted;
+            app.report.clear();
+            app.report.extend(self.report.iter().cloned());
+            app.report.extend(
+                self.parts
+                    .iter()
+                    .flat_map(|p| p.diag_visible.iter().cloned()),
+            );
+            app.report_latent.clear();
+            app.report_latent.extend(
+                self.parts
+                    .iter()
+                    .flat_map(|p| p.diag_latent.iter().cloned()),
+            );
+            shown.last_report = Some(Arc::clone(&self.report));
+            shown.last_report_repeats = Some(Arc::clone(&self.report_repeats));
+        }
+        if app.pick != self.pick {
+            app.pick.clone_from(&self.pick);
+        }
+        if app.scan != self.scan {
+            app.scan.clone_from(&self.scan);
+        }
         shown.last_seq = Some(self.snapshot_seq);
         shown.last_hash = snap_hash;
         shown.last_applied = self.applied;
         shown.last_report_len = self.report.len();
         true
+    }
+}
+
+const ZERO_PART_LEVEL: [[f32; 2]; 1 + kontra_protocol::BUSES] =
+    [[0.0; 2]; 1 + kontra_protocol::BUSES];
+
+fn level_bins_same(a: &[[f32; 2]], b: &[[f32; 2]]) -> bool {
+    a.iter()
+        .zip(b)
+        .all(|(x, y)| meter_bin(x[0]) == meter_bin(y[0]) && meter_bin(x[1]) == meter_bin(y[1]))
+}
+
+fn copy_part_levels(dst: &mut Vec<[f64; 2]>, src: &[[f32; 2]]) {
+    dst.resize(src.len(), [0.0; 2]);
+    for (d, s) in dst.iter_mut().zip(src) {
+        *d = [f64::from(s[0]), f64::from(s[1])];
     }
 }
 
@@ -1498,14 +1855,13 @@ struct Shown {
     slots: Vec<usize>,
     /// By rack slot: its load generation, interface revision, and instrument source path.
     parts: HashMap<usize, (u64, u64, Option<PathBuf>)>,
+    /// Last applied `(slot, view, held)` per row in `app.parts` order; enables
+    /// zero-allocation in-place meter updates and per-part pointer reuse.
+    part_views: Vec<(usize, Arc<PartView>, bool)>,
     /// Faces parked on editor close, rehydrated lazily in `Snapshot::fill_with` only for live parts.
     parked_faces: HashMap<usize, ParkedFace>,
-    /// By rack slot: its load generation and sound revision.
-    sounds: HashMap<usize, (u64, u64)>,
-    /// By rack slot: its load generation and mixer revision.
-    mixers: HashMap<usize, (u64, u64)>,
-    /// By rack slot: its load generation and editor snapshot revision (when populated).
-    editors: HashMap<usize, (u64, Option<(u64, usize)>)>,
+    last_report: Option<Arc<Vec<String>>>,
+    last_report_repeats: Option<Arc<std::collections::BTreeMap<String, u32>>>,
     browser: u64,
     console_rev: u64,
     /// Snapshot sequence & content hash last copied into `app`.
@@ -1899,6 +2255,8 @@ fn part_pictures(
     preferred_container: Option<String>,
     wake: Option<&Arc<dyn Fn() + Send + Sync>>,
 ) -> Pictures {
+    #[cfg(test)]
+    bump_picture_pools();
     let library = Mutex::new(None);
     let read = Box::new(move |p: &str| {
         let path = path.as_deref()?;
@@ -1920,7 +2278,7 @@ fn face_resolved(
     wake: Option<&Arc<dyn Fn() + Send + Sync>>,
 ) -> Face {
     #[cfg(test)]
-    FACES.fetch_add(1, Ordering::Relaxed);
+    bump_faces();
     Face {
         tree,
         pictures: part_pictures(path, preferred_container, wake),
@@ -1929,16 +2287,49 @@ fn face_resolved(
     }
 }
 
-/// Library faces built and trees laid out in this process, for probes.
+// Library faces built and trees laid out on this thread, for probes and tests.
+// Thread-local so parallel `cargo test` runs never race across tests.
 #[cfg(test)]
-static FACES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    static FACES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RESOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PICTURE_POOLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[cfg(test)]
-static RESOLVES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+fn bump_faces() {
+    FACES.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
+fn bump_resolves() {
+    RESOLVES.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
+fn bump_picture_pools() {
+    PICTURE_POOLS.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
+fn faces_count() -> usize {
+    FACES.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn resolves_count() -> usize {
+    RESOLVES.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn picture_pools_count() -> usize {
+    PICTURE_POOLS.with(std::cell::Cell::get)
+}
 
 /// `tree` laid out.
 #[cfg(test)]
 fn resolved(tree: &Interface) -> Interface {
-    RESOLVES.fetch_add(1, Ordering::Relaxed);
+    bump_resolves();
     let mut tree = tree.clone();
     let all = 0..tree.widgets.len();
     layout::resolve(&mut tree, all);
@@ -2533,6 +2924,7 @@ impl Pages for Dialog {
 pub(crate) struct KontraView {
     p: Arc<KontraParams>,
     ctx: PluginContext,
+    updates: Option<Arc<moose::core::updates::UpdateChecker>>,
     // Faces, pictures and view state the last window left.
     kept: Kept,
     look: SavedView,
@@ -2627,6 +3019,11 @@ impl KontraView {
         Self {
             p: Arc::clone(params),
             ctx,
+            updates: moose::diagnostics::current_session().and_then(|session| {
+                let (id, version) = session.plugin_identity();
+                let checker = moose::core::updates::checker(&id, &version);
+                checker.is_enabled().then_some(checker)
+            }),
             kept,
             look: SavedView::default(),
             waiting: Vec::new(),
@@ -2744,9 +3141,39 @@ impl KontraView {
             app.shell.close();
         }
         let open = self.surfaces.active().is_open();
+        if self.surfaces.active() == ShellModal::Settings
+            && let Some(checker) = &self.updates
+        {
+            self.surfaces
+                .set_content_revision(ShellModal::Settings, u64::from(checker.revision()));
+        }
         {
             let mut dialog = self.surfaces.pages();
             app::mirror(&mut dialog.app, app);
+            if open {
+                dialog.app.updates = self.updates.as_ref().map(|checker| {
+                    use moose::core::updates::UpdateStatus;
+                    let state = checker.status();
+                    let checking = matches!(state, UpdateStatus::Checking);
+                    let available = matches!(state, UpdateStatus::Available(_));
+                    let status = match state {
+                        UpdateStatus::Idle => format!("{} {}", crate::NAME, crate::BUILD.version),
+                        UpdateStatus::Checking => "Checking for releases".into(),
+                        UpdateStatus::Current => "Up to date".into(),
+                        UpdateStatus::Available(r) => format!("Version {} available", r.version),
+                        UpdateStatus::Installed(r) => {
+                            format!("Version {} installed. Restart your host.", r.version)
+                        }
+                        UpdateStatus::Failed => "Update check failed".into(),
+                    };
+                    app::UpdateInfo {
+                        status,
+                        checking,
+                        available,
+                        automatic: checker.has_installer().then(|| checker.is_automatic()),
+                    }
+                });
+            }
             dialog.parts = app.parts.len();
             dialog.open = open;
             if !open {
@@ -2915,7 +3342,7 @@ impl morf::host::View for KontraView {
             .try_lock()
             .ok()
             .and_then(|mut slot| slot.take());
-        let (slots, slot_gens, snapshot_changed) = {
+        let (slots_buf, slot_gens_buf, slot_count, snapshot_changed) = {
             let view = &self.snapshot;
             // A control pressed on a face keeps its move for as long as the
             // press lasts, keyed by each part's own rack slot (never Vec index).
@@ -2930,19 +3357,26 @@ impl morf::host::View for KontraView {
             let audio_epoch = p.shared.audio_epoch.load(Ordering::Acquire);
             let released = mine.prune(&view.parts, view.applied, audio_epoch, now);
             let changed = view.fill_with(app, shown, mine, &released, Some(&self.picture_wake));
-            (
-                view.parts.iter().map(|v| v.slot).collect::<Vec<_>>(),
-                view.parts
-                    .iter()
-                    .map(|v| (v.slot, v.generation))
-                    .collect::<Vec<_>>(),
-                changed,
-            )
+            let mut slots_buf = [0usize; kontra_protocol::MAX_PARTS];
+            let mut slot_gens_buf = [(0usize, 0u64); kontra_protocol::MAX_PARTS];
+            let mut count = 0usize;
+            for ((sd, gd), v) in slots_buf
+                .iter_mut()
+                .zip(&mut slot_gens_buf)
+                .zip(&view.parts)
+            {
+                *sd = v.slot;
+                *gd = (v.slot, v.generation);
+                count += 1;
+            }
+            (slots_buf, slot_gens_buf, count, changed)
         };
+        let slots = slots_buf.get(..slot_count).unwrap_or(&[]);
+        let slot_gens = slot_gens_buf.get(..slot_count).unwrap_or(&[]);
         if let Some(midi_path) = exported_midi {
             ui.drag_files([midi_path]);
         }
-        let restored_parts = crate::look::parts(app, &slots, &mut self.waiting);
+        let restored_parts = crate::look::parts(app, slots, &mut self.waiting);
         let restored_any = !restored_parts.is_empty();
         for w in restored_parts {
             let Some(&(_, generation)) = slot_gens.iter().find(|&&(s, _)| s == w.part) else {
@@ -3125,12 +3559,51 @@ impl morf::host::View for KontraView {
                 }
                 Action::Locate(n) => ask_folder(crate::folder::Wanted::Locate(n), None),
                 Action::ChooseSnapshotFolder => ask_folder(crate::folder::Wanted::Snapshots, None),
-                Action::CopyDiagnostics => ui.set_clipboard(format_diagnostics_report(app)),
+                Action::CheckUpdates => {
+                    if let Some(checker) = &self.updates {
+                        let weak = Arc::downgrade(&p);
+                        checker.check_now(move || {
+                            if let Some(p) = weak.upgrade() {
+                                p.shared.wake_editor();
+                            }
+                        });
+                    }
+                }
+                Action::DownloadUpdate => {
+                    if let Some(checker) = &self.updates
+                        && let moose::core::updates::UpdateStatus::Available(release) =
+                            checker.status()
+                    {
+                        moose_morf::kit::open_url(&release.url);
+                    }
+                }
+                Action::AutomaticUpdates(on) => {
+                    if let Some(checker) = &self.updates {
+                        checker.set_automatic(on);
+                    }
+                }
+                Action::CopyDiagnostics => ui.set_clipboard(format_diagnostics_report(
+                    app,
+                    p.shared.diagnostic_host.get(),
+                    Some(ui.viewport()),
+                )),
                 Action::SaveDiagnostics => {
-                    save_diagnostics_report(&p, log_dir(), format_diagnostics_report(app));
+                    save_diagnostics_report(
+                        &p,
+                        log_dir(),
+                        format_diagnostics_report(
+                            app,
+                            p.shared.diagnostic_host.get(),
+                            Some(ui.viewport()),
+                        ),
+                    );
                 }
                 Action::ExportReport => {
-                    let contents = format_diagnostics_report(app);
+                    let contents = format_diagnostics_report(
+                        app,
+                        p.shared.diagnostic_host.get(),
+                        Some(ui.viewport()),
+                    );
                     let dir = log_dir();
                     if let Some(d) = &dir {
                         let _ = std::fs::create_dir_all(d);
@@ -3177,73 +3650,42 @@ impl morf::host::View for KontraView {
                 | Action::Theme(_)
                 | Action::Picked(_)) => p.shared.request(Request::Browse(a)),
                 Action::Edit { part, tx_id, op } => {
-                    if let Some((part, generation)) = row_target(part) {
+                    if let Some((part, g)) = row_target(part) {
                         p.shared
-                            .request_targeted(Request::Edit { part, tx_id, op }, Some(generation));
+                            .request_targeted(Request::Edit { part, tx_id, op }, Some(g));
                     }
                 }
-                Action::Undo(part) => {
-                    if let Some((part, generation)) = row_target(part) {
-                        p.shared
-                            .request_targeted(Request::UndoEdit(part), Some(generation));
-                    }
-                }
-                Action::Redo(part) => {
-                    if let Some((part, generation)) = row_target(part) {
-                        p.shared
-                            .request_targeted(Request::RedoEdit(part), Some(generation));
-                    }
-                }
-                Action::ToggleAB(part) => {
-                    if let Some((part, generation)) = row_target(part) {
-                        p.shared
-                            .request_targeted(Request::ToggleAb(part), Some(generation));
-                    }
-                }
-                Action::SaveDelta(part) => {
-                    if let Some((part, generation)) = row_target(part) {
-                        p.shared
-                            .request_targeted(Request::SaveDelta(part), Some(generation));
-                    }
-                }
-                Action::Switch { part, preset } => {
-                    if let Some((part, generation)) = row_target(part) {
-                        p.shared.request_targeted(
-                            Request::Browse(Action::Switch { part, preset }),
-                            Some(generation),
-                        );
-                    }
-                }
-                Action::Step { part, by } => {
-                    if let Some((part, generation)) = row_target(part) {
-                        p.shared.request_targeted(
-                            Request::Browse(Action::Step { part, by }),
-                            Some(generation),
-                        );
-                    }
-                }
-                Action::Preset { part, edit } => {
-                    if let Some((part, generation)) = row_target(part) {
-                        p.shared.request_targeted(
-                            Request::Browse(Action::Preset { part, edit }),
-                            Some(generation),
-                        );
-                    }
-                }
-                Action::Replace {
-                    part,
-                    library,
-                    preset,
-                } => {
-                    if let Some((part, generation)) = row_target(part) {
-                        p.shared.request_targeted(
-                            Request::Browse(Action::Replace {
+                Action::Undo(part)
+                | Action::Redo(part)
+                | Action::ToggleAB(part)
+                | Action::SaveDelta(part)
+                | Action::Switch { part, .. }
+                | Action::Step { part, .. }
+                | Action::Preset { part, .. }
+                | Action::Replace { part, .. } => {
+                    if let Some((part, g)) = row_target(part) {
+                        let req = match action {
+                            Action::Undo(_) => Request::UndoEdit(part),
+                            Action::Redo(_) => Request::RedoEdit(part),
+                            Action::ToggleAB(_) => Request::ToggleAb(part),
+                            Action::SaveDelta(_) => Request::SaveDelta(part),
+                            Action::Switch { preset, .. } => {
+                                Request::Browse(Action::Switch { part, preset })
+                            }
+                            Action::Step { by, .. } => Request::Browse(Action::Step { part, by }),
+                            Action::Preset { edit, .. } => {
+                                Request::Browse(Action::Preset { part, edit })
+                            }
+                            Action::Replace {
+                                library, preset, ..
+                            } => Request::Browse(Action::Replace {
                                 part,
                                 library,
                                 preset,
                             }),
-                            Some(generation),
-                        );
+                            _ => continue,
+                        };
+                        p.shared.request_targeted(req, Some(g));
                     }
                 }
                 action => {
@@ -3351,7 +3793,7 @@ impl morf::host::View for KontraView {
             || !self.waiting.is_empty();
         if need_look {
             self.look_dirty = false;
-            let mut now = crate::look::saved(app, &slots);
+            let mut now = crate::look::saved(app, slots);
             now.parts.extend_from_slice(&self.waiting);
             if now != self.look {
                 *p.look.write().unwrap_or_else(PoisonError::into_inner) = now.write();
@@ -3393,9 +3835,10 @@ impl morf::host::View for KontraView {
             self.last_progress = None;
             self.last_pump = None;
         }
-        shared.dirty.swap(false, Ordering::AcqRel)
-            | kontra_ui::pictures::arrived()
-            | self.surfaces.changed()
+        let pictures_arrived = (!self.kept.app.parts.is_empty()
+            || !self.kept.app.libraries.is_empty())
+            && kontra_ui::pictures::arrived();
+        shared.dirty.swap(false, Ordering::AcqRel) | pictures_arrived | self.surfaces.changed()
     }
 
     fn wants_frame(&self) -> bool {
@@ -3606,6 +4049,7 @@ impl<E: Editor> Editor for KontraEditor<E> {
     }
     forward_editor_mut! {
         fn set_size(&mut self, w: u32, h: u32) -> bool;
+        fn set_view_size(&mut self, logical: (u32, u32), pixels: (u32, u32)) -> bool;
         fn set_scale_factor(&mut self, scale: f64);
         fn set_uses_system_scale(&mut self, yes: bool);
         fn set_floating_title(&mut self, title: &str);
@@ -3683,6 +4127,17 @@ impl<E: Editor> Drop for KontraEditor<E> {
 }
 
 pub(crate) fn build_plugin_editor(params: Arc<KontraParams>) -> moose_morf::PluginEditor {
+    // Cargo invoked with --manifest-path from another workspace can miss our
+    // local config. Never let one edition offer the other edition's binaries.
+    let personal_feed = option_env!("MOOSE_DEFAULT_UPDATE_ENDPOINT")
+        == Some("https://derpcatmusic.github.io/KONTRA/updates/latest.json");
+    let personal_identity = option_env!("MOOSE_UPDATE_NAMESPACE") == Some("DerpcatMusic/KONTRA");
+    if personal_feed != cfg!(feature = "compat")
+        || personal_identity != cfg!(feature = "compat")
+        || crate::single::active().is_some()
+    {
+        moose::core::updates::disable_for_store_build();
+    }
     // The interface scale: text and controls at this percent of their size,
     // laid out into whatever window the host gives (not zoomed to fit it).
     let pct = saved_scale_percent(&params);
@@ -3721,7 +4176,7 @@ pub(crate) fn build_plugin_editor(params: Arc<KontraParams>) -> moose_morf::Plug
         shared.folder.set_owner(None);
     });
     if crate::single::active().is_none() {
-        inner.with_persisted_size("Matari Audio", crate::NAME)
+        inner.with_persisted_size(crate::VENDOR, crate::NAME)
     } else {
         inner
     }
@@ -3737,7 +4192,7 @@ pub fn editor(params: Arc<KontraParams>) -> Box<dyn Editor> {
 }
 
 /// Directory where KONTRA writes and exports diagnostic logs.
-fn log_dir() -> Option<PathBuf> {
+pub(crate) fn log_dir() -> Option<PathBuf> {
     dirs::data_local_dir()
         .or_else(dirs::cache_dir)
         .map(|base| base.join("kontra-v3").join("logs"))
@@ -3983,7 +4438,7 @@ mod tests {
     fn the_editor_reopens_on_the_faces_it_closed_with() {
         let params = Arc::new(KontraParams::new());
         let tree = Interface::default();
-        let faces = FACES.load(Ordering::Relaxed);
+        let faces = faces_count();
         {
             let mut kept = Kept::take(&params);
             kept.app.parts.push(Part {
@@ -4012,49 +4467,17 @@ mod tests {
         assert_eq!(kept.shown.slots, [0]);
         assert_eq!(kept.shown.parts.get(&0), Some(&(7, 3, None)));
         let mut snap = Snapshot::default();
-        snap.parts.push(PartView {
+        snap.parts.push(Arc::new(PartView {
             slot: 0,
             generation: 7,
             revision: 3,
-            path: None,
-            source: None,
-            preferred_container: None,
             tree: Some(Arc::new(tree)),
             tree_revision: 3,
-            patches: Vec::new(),
-            applied_seq: 0,
-            sounds: Default::default(),
-            mixer: Default::default(),
-            keys: Default::default(),
-            name: String::new(),
-            library: String::new(),
-            preset: None,
-            modified: false,
-            mix: kontra_host::rack::Mix::DEFAULT,
-            tune: 0.0,
-            solo: false,
-            mute: false,
-            note_length: false,
-            level: Vec::new(),
-            diag_count: 0,
-            needs: Default::default(),
-            diag_visible: Default::default(),
-            diag_latent: Default::default(),
-            script_issues: Default::default(),
-            health_summary: None,
-            editor: Default::default(),
-            bank_program: None,
-            bank_programs: Default::default(),
-            cc_learn_armed: None,
-            cc_bindings: Arc::new(Vec::new()),
-            perform: Default::default(),
-            velocity: 0,
-            articulation: 0,
-            default_articulation: 0,
-        });
+            ..PartView::default()
+        }));
         snap.fill(&mut kept.app, &mut kept.shown, &kept.mine);
         assert!(kept.app.parts.first().is_some_and(|p| p.face.is_some()));
-        assert_eq!(FACES.load(Ordering::Relaxed), faces + 1, "made once");
+        assert_eq!(faces_count(), faces + 1, "made once");
         assert_eq!(kept.app.build.version, crate::BUILD.version);
     }
 
@@ -4062,7 +4485,8 @@ mod tests {
     fn closing_editor_leaves_zero_picture_pools_and_drops_unused_parked_slots_without_spawning() {
         let params = Arc::new(KontraParams::new());
         let tree = Interface::default();
-        let base_pools = kontra_ui::Pictures::live_pool_count();
+        let faces_before = faces_count();
+        let pools_before = picture_pools_count();
         {
             let mut kept = Kept::take(&params);
             kept.app.parts.push(Part {
@@ -4076,75 +4500,73 @@ mod tests {
             kept.shown.slots.extend([0, 1]);
             kept.shown.parts.insert(0, (1, 1, None));
             kept.shown.parts.insert(1, (2, 1, None));
+            assert_eq!(faces_count(), faces_before + 2, "two faces created");
+            assert_eq!(
+                picture_pools_count(),
+                pools_before + 2,
+                "two active faces created two Pictures pools"
+            );
             assert!(
-                kontra_ui::Pictures::live_pool_count() >= base_pools + 2,
-                "two active faces own two live Pictures pools"
+                kontra_ui::Pictures::live_pool_count() >= 2,
+                "two active faces own at least two live Pictures pools"
             );
         }
-        assert_eq!(
-            kontra_ui::Pictures::live_pool_count(),
-            base_pools,
-            "closing editor must drop all live Pictures pools to zero delta"
-        );
+        {
+            let guard = lock(&params.shared.editor);
+            let parked = guard.as_ref().expect("closing keeps parked editor state");
+            assert!(
+                parked.app.covers.is_none()
+                    && parked.app.banners.is_none()
+                    && parked.app.parts.iter().all(|p| p.face.is_none()),
+                "closing editor must release all owned Pictures pools"
+            );
+            assert_eq!(parked.shown.parked_faces.len(), 2);
+        }
 
+        let faces_after_close = faces_count();
+        let pools_after_close = picture_pools_count();
         let mut kept = Kept::take(&params);
         assert_eq!(
-            kontra_ui::Pictures::live_pool_count(),
-            base_pools,
+            picture_pools_count(),
+            pools_after_close,
             "Kept::take must not eagerly spawn Pictures pools before Snapshot::fill_with"
+        );
+        assert!(
+            kept.app.covers.is_none()
+                && kept.app.banners.is_none()
+                && kept.app.parts.iter().all(|p| p.face.is_none()),
+            "Kept::take must keep all Pictures pools unallocated until fill_with"
         );
         // Reopen when slot 1 was removed while the editor was closed: only slot 0 exists.
         let mut snap = Snapshot::default();
-        snap.parts.push(PartView {
+        snap.parts.push(Arc::new(PartView {
             slot: 0,
             generation: 1,
             revision: 1,
-            path: None,
-            source: None,
-            preferred_container: None,
             tree: Some(Arc::new(tree)),
             tree_revision: 1,
-            patches: Vec::new(),
-            applied_seq: 0,
-            sounds: Default::default(),
-            mixer: Default::default(),
-            keys: Default::default(),
-            name: String::new(),
-            library: String::new(),
-            preset: None,
-            modified: false,
-            mix: kontra_host::rack::Mix::DEFAULT,
-            tune: 0.0,
-            solo: false,
-            mute: false,
-            note_length: false,
-            level: Vec::new(),
-            diag_count: 0,
-            needs: Default::default(),
-            diag_visible: Default::default(),
-            diag_latent: Default::default(),
-            script_issues: Default::default(),
-            health_summary: None,
-            editor: Default::default(),
-            bank_program: None,
-            bank_programs: Default::default(),
-            cc_learn_armed: None,
-            cc_bindings: Arc::new(Vec::new()),
-            perform: Default::default(),
-            velocity: 0,
-            articulation: 0,
-            default_articulation: 0,
-        });
+            ..PartView::default()
+        }));
         snap.fill(&mut kept.app, &mut kept.shown, &kept.mine);
         assert!(
             kept.shown.parked_faces.is_empty(),
             "stale ParkedFace for removed slot 1 must be pruned on first fill"
         );
         assert_eq!(
-            kontra_ui::Pictures::live_pool_count(),
-            base_pools + 1,
-            "only surviving slot 0 rehydrates a Pictures pool; removed slot 1 spawns zero threads"
+            faces_count(),
+            faces_after_close,
+            "rehydrating parked slot 0 reuses its laid-out tree without rebuilding a Face"
         );
+        assert_eq!(
+            picture_pools_count(),
+            pools_after_close + 1,
+            "only surviving slot 0 rehydrates a Pictures pool; removed slot 1 spawns zero"
+        );
+        assert!(
+            kept.app.parts.len() == 1 && kept.app.parts[0].face.is_some(),
+            "surviving slot 0 owns its rehydrated face"
+        );
+        assert!(kontra_ui::Pictures::live_pool_count() >= 1);
     }
 
     #[test]
@@ -4204,51 +4626,16 @@ mod tests {
     /// rack's shows once the copy has carried that edit out.
     #[test]
     fn a_drag_never_springs_back_to_an_older_copy() {
-        let part = |gain: f32| PartView {
-            editor: Default::default(),
-            slot: 0,
-            generation: 1,
-            path: None,
-            source: None,
-            preferred_container: None,
-            tree: None,
-            tree_revision: 0,
-            patches: Vec::new(),
-            revision: 0,
-            applied_seq: 0,
-            sounds: Default::default(),
-            mixer: Default::default(),
-            keys: Default::default(),
-            name: String::new(),
-            library: String::new(),
-            preset: None,
-            modified: false,
-            mix: kontra_host::rack::Mix {
-                channel: 0,
-                output: 0,
-                gain,
-                pan: 0.,
-                silent: false,
-            },
-            tune: 0.0,
-            solo: false,
-            mute: false,
-            note_length: false,
-            level: Vec::new(),
-            diag_count: 0,
-            needs: Arc::default(),
-            diag_visible: Arc::default(),
-            diag_latent: Arc::default(),
-            script_issues: Arc::default(),
-            health_summary: None,
-            bank_program: None,
-            bank_programs: Arc::default(),
-            cc_learn_armed: None,
-            cc_bindings: Arc::default(),
-            perform: Default::default(),
-            velocity: 0,
-            articulation: 0,
-            default_articulation: 0,
+        let part = |gain: f32| {
+            Arc::new(PartView {
+                slot: 0,
+                generation: 1,
+                mix: kontra_host::rack::Mix {
+                    gain,
+                    ..Mix::DEFAULT
+                },
+                ..PartView::default()
+            })
         };
         let mut view = Snapshot {
             parts: vec![part(1.)],
@@ -4278,53 +4665,14 @@ mod tests {
     }
 
     /// Rack slot 2 at load 7, its interface at `revision` and audio-acknowledged `applied_seq`.
-    fn slot_two(revision: u64, applied_seq: u64) -> Vec<PartView> {
-        vec![PartView {
-            editor: Default::default(),
+    fn slot_two(revision: u64, applied_seq: u64) -> Vec<Arc<PartView>> {
+        vec![Arc::new(PartView {
             slot: 2,
             generation: 7,
-            path: None,
-            source: None,
-            preferred_container: None,
-            tree: None,
-            tree_revision: 0,
-            patches: Vec::new(),
             revision,
             applied_seq,
-            sounds: Default::default(),
-            mixer: Default::default(),
-            keys: Default::default(),
-            name: String::new(),
-            library: String::new(),
-            preset: None,
-            modified: false,
-            mix: Mix {
-                channel: 0,
-                output: 0,
-                gain: 1.,
-                pan: 0.,
-                silent: false,
-            },
-            tune: 0.0,
-            solo: false,
-            mute: false,
-            note_length: false,
-            level: Vec::new(),
-            diag_count: 0,
-            needs: Arc::default(),
-            diag_visible: Arc::default(),
-            diag_latent: Arc::default(),
-            script_issues: Arc::default(),
-            health_summary: None,
-            bank_program: None,
-            bank_programs: Arc::default(),
-            cc_learn_armed: None,
-            cc_bindings: Arc::default(),
-            perform: Default::default(),
-            velocity: 0,
-            articulation: 0,
-            default_articulation: 0,
-        }]
+            ..PartView::default()
+        })]
     }
 
     /// A library control the player drags keeps its last move over every
@@ -4435,6 +4783,176 @@ mod tests {
         assert!(!is_instrument(std::path::Path::new("/a/b.wav")));
     }
 
+    #[cfg(feature = "compat")]
+    #[test]
+    fn report_preserves_source_slots_and_failure_context_once() {
+        use kontra_host::rack::{Rack, Store, StoreConfig, ir};
+        let script = |slot, name: &str, source: &str| ir::Script {
+            name: name.into(),
+            slot,
+            dialect: ir::Dialect::Ksp,
+            source: source.into(),
+            saved: Vec::new(),
+            data: Vec::new(),
+            links: Vec::new(),
+            container: None,
+            player: false,
+            midi_channel: None,
+        };
+        let mut rack = Rack::new(48_000, Store::new(StoreConfig::DEFAULT).unwrap(), 256);
+        let inst = ir::Instrument {
+            name: "Choir".into(),
+            scripts: vec![
+                script(
+                    1,
+                    "Tenors",
+                    "{private library source}\r\n  85 {hidden context}",
+                ),
+                script(
+                    3,
+                    "Controls",
+                    "on init\nmake_perfview\ndeclare ui_knob $a (0,100,1)\ndeclare $zero := 0\ndeclare $x\n$x := 1 / $zero\nend on",
+                ),
+                script(4, "Missing", "on init\ncall not_declared\nend on"),
+                script(
+                    5,
+                    "Mixer",
+                    "on init\nmake_perfview\ndeclare ui_knob $b (0,100,1)\nend on",
+                ),
+            ],
+            ..ir::Instrument::DEFAULT
+        };
+        rack.0.load_ir(2, inst, None).unwrap();
+        let mut snap = Snapshot::default();
+        snap.refresh(
+            &rack.0,
+            &Browser::open(None, None),
+            vec![
+                "Exported diagnostics report to /mnt/private volume/older.txt".into(),
+                "Saved diagnostics report to /home/name/success.txt".into(),
+                "Could not load /run/media/name/Private Drive/Broken.nki: invalid chunk".into(),
+            ],
+        );
+        let mut app = App::default();
+        snap.fill(&mut app, &mut Shown::default(), &Mine::default());
+        let txt = format_diagnostics_report(&app, None, None);
+        assert!(txt.contains("[3] Choir"), "{txt}");
+        assert!(txt.contains("PerfView 4 active of [4, 6]"), "{txt}");
+        assert_eq!(
+            app.parts[0].health_summary.as_ref().unwrap().perf_slots,
+            [(0, "Controls".to_owned()), (1, "Mixer".to_owned())]
+        );
+        assert!(txt.contains("Slot 2 (Tenors, KSP): compile error"), "{txt}");
+        assert!(
+            txt.contains("parse failed at line 2, byte column 3"),
+            "{txt}"
+        );
+        assert_eq!(
+            txt.matches("expected a callback or function").count(),
+            1,
+            "{txt}"
+        );
+        assert!(
+            txt.contains("Slot 4 (Controls, KSP): recovered [divide_by_zero=1]"),
+            "{txt}"
+        );
+        assert!(
+            txt.contains("zero divisor at PC") && txt.contains("first event in init"),
+            "{txt}"
+        );
+        assert!(txt.contains("compile failed at line 2"), "{txt}");
+        assert!(txt.contains("Broken.nki: invalid chunk"), "{txt}");
+        assert!(app.report_notice.is_some());
+        for private in [
+            "private library source",
+            "hidden context",
+            "older.txt",
+            "success.txt",
+            "Private Drive",
+        ] {
+            assert!(!txt.contains(private), "{txt}");
+        }
+    }
+
+    /// Feed host MIDI and exercise the same rack → snapshot → editor report path as a user.
+    #[cfg(feature = "compat")]
+    #[test]
+    #[ignore = "requires KONTRA_REPORT_INSTRUMENTS with installed library paths"]
+    fn export_real_instrument_reports() {
+        use kontra_host::rack::{Rack, Store, StoreConfig};
+        let paths = std::env::var_os("KONTRA_REPORT_INSTRUMENTS").expect("instrument paths");
+        for path in std::env::split_paths(&paths) {
+            let (mut rack, mut audio) =
+                Rack::new(48_000, Store::new(StoreConfig::DEFAULT).unwrap(), 256);
+            rack.show_interfaces(kontra_host::view::Interfaces::Shown);
+            rack.load(0, &path).unwrap();
+            let mut peak = 0.0_f32;
+            for i in 0..96 {
+                rack.tick();
+                // The editor's private port bypasses normal MIDI routing only
+                // on the command ring. RackAudio's input listens on port A.
+                let event = match i {
+                    1 => Some((
+                        0,
+                        Event::NoteOn {
+                            note: HostNote {
+                                port: 0,
+                                channel: 0,
+                                key: 60,
+                                id: 1,
+                                clap: false,
+                            },
+                            velocity: 100.0 / 127.0,
+                            tune: 0.0,
+                        },
+                    )),
+                    24 => Some((0, Event::midi1(0xb0, 1, 95))),
+                    72 => Some((
+                        0,
+                        Event::NoteOff(HostPattern {
+                            port: 0,
+                            channel: 0,
+                            key: 60,
+                            id: 1,
+                            clap: false,
+                        }),
+                    )),
+                    _ => None,
+                };
+                audio.process(256, event.as_slice());
+                for value in audio.output(0, 256).iter().flatten() {
+                    assert!(value.is_finite());
+                    peak = peak.max(value.abs());
+                }
+            }
+            println!("MIDI probe key=60 peak={peak}");
+            rack.tick();
+            let mut snap = Snapshot::default();
+            snap.refresh(&rack, &Browser::open(None, None), Vec::new());
+            let mut app = App {
+                build: crate::BUILD,
+                ..App::default()
+            };
+            snap.fill(&mut app, &mut Shown::default(), &Mine::default());
+            let report = format_diagnostics_report(&app, None, None);
+            assert!(
+                !app.parts.is_empty() && report.contains("translated"),
+                "{report}"
+            );
+            assert!(!report.contains(path.to_string_lossy().as_ref()));
+            for part in &app.parts {
+                let h = part.health_summary.as_ref().unwrap();
+                assert_eq!(
+                    h.zones_translated,
+                    h.zones_prepared
+                        + h.zones_dormant
+                        + h.unprepared_reasons.iter().map(|(_, n)| *n).sum::<usize>()
+                );
+            }
+            println!("{report}");
+        }
+    }
+
     #[test]
     fn snapshot_wires_part_needs_and_splits_latent_diagnostics() {
         use kontra_host::rack::{Mix, Rack, Store, StoreConfig};
@@ -4505,7 +5023,7 @@ mod tests {
         assert_eq!(app.report_latent.len(), 1);
         assert!(app.report_latent[0].contains("ignored group.midi_channel"));
 
-        let default_txt = format_diagnostics_report(&app);
+        let default_txt = format_diagnostics_report(&app, None, None);
         assert!(default_txt.contains("samples not found"));
         assert!(
             default_txt.contains("Skipped / Latent Diagnostics (1):"),
@@ -4514,8 +5032,29 @@ mod tests {
         assert!(default_txt.contains("ignored group.midi_channel"));
 
         app.view.report_developer = true;
-        let dev_txt = format_diagnostics_report(&app);
+        let dev_txt = format_diagnostics_report(&app, None, None);
         assert!(dev_txt.contains("ignored group.midi_channel"));
+    }
+
+    /// A notice that repeats every tick used to push load failures out of the log.
+    #[test]
+    fn a_repeating_notice_is_counted_and_evicts_nothing() {
+        let mut snap = Snapshot::default();
+        snap.report(vec!["Broken.nki: invalid chunk".into()]);
+        for _ in 0..500 {
+            snap.report(vec!["block silenced".into()]);
+        }
+        let mut app = App::default();
+        snap.fill(&mut app, &mut Shown::default(), &Mine::default());
+        let txt = format_diagnostics_report(&app, None, None);
+        assert!(txt.contains("Broken.nki: invalid chunk"), "{txt}");
+        assert!(txt.contains("block silenced (×500)"), "{txt}");
+        assert!(!txt.contains("older entries dropped"), "{txt}");
+
+        snap.report((0..205).map(|n| format!("notice {n}")).collect());
+        snap.fill(&mut app, &mut Shown::default(), &Mine::default());
+        let txt = format_diagnostics_report(&app, None, None);
+        assert!(txt.contains("7 older entries dropped"), "{txt}");
     }
 
     /// The exported report says how each library folder scanned, with its
@@ -4539,16 +5078,17 @@ mod tests {
                 },
             ],
             scan_issues: vec!["/mnt/hdd/Kontakt: Permission denied (os error 13)".into()],
+            scan_issues_omitted: 69,
             ..App::default()
         };
-        let txt = format_diagnostics_report(&app);
+        let txt = format_diagnostics_report(&app, None, None);
         assert!(txt.contains("Library scan (2 folders):"), "{txt}");
-        assert!(txt.contains("/mnt/hdd/Kontakt [auto]: can't read: permission denied"));
-        assert!(txt.contains("flatpak override --user --filesystem=/mnt/hdd/Kontakt x"));
-        assert!(txt.contains("~/Libs: 2 libraries found"), "{txt}");
+        assert!(txt.contains("Folder 1 [auto]: can't read: permission denied"));
+        assert!(txt.contains("flatpak override --user --filesystem=<path>/Kontakt x"));
+        assert!(txt.contains("Folder 2: 2 libraries found"), "{txt}");
         assert!(!txt.contains("/home/u/Libs"), "{txt}");
-        assert!(txt.contains("Could not read (1):"));
-        let none = format_diagnostics_report(&App::default());
+        assert!(txt.contains("Could not read (70):"));
+        let none = format_diagnostics_report(&App::default(), None, None);
         assert!(none.contains("No library folder: none added and none found."));
     }
 
@@ -4572,46 +5112,13 @@ mod tests {
                     orientation: kontra_ui_model::Orientation::Vertical,
                 },
             ));
-            PartView {
-                editor: Default::default(),
+            Arc::new(PartView {
                 slot,
                 generation,
-                path: None,
-                source: None,
-                preferred_container: None,
                 tree: Some(Arc::new(tree)),
-                tree_revision: 0,
-                patches: Vec::new(),
-                revision: 0,
-                applied_seq: 0,
-                sounds: Default::default(),
-                mixer: Default::default(),
-                keys: Default::default(),
                 name: name.to_owned(),
-                library: String::new(),
-                preset: None,
-                modified: false,
-                mix: Mix::DEFAULT,
-                tune: 0.0,
-                solo: false,
-                mute: false,
-                note_length: false,
-                level: Vec::new(),
-                diag_count: 0,
-                needs: Arc::default(),
-                diag_visible: Arc::default(),
-                diag_latent: Arc::default(),
-                script_issues: Arc::default(),
-                health_summary: None,
-                bank_program: None,
-                bank_programs: Arc::default(),
-                cc_learn_armed: None,
-                cc_bindings: Arc::default(),
-                perform: Default::default(),
-                velocity: 0,
-                articulation: 0,
-                default_articulation: 0,
-            }
+                ..PartView::default()
+            })
         };
         let mut snap = Snapshot {
             parts: vec![make_part(0, 10, "$a"), make_part(1, 20, "$b")],
@@ -4757,7 +5264,7 @@ mod tests {
         );
         snap.refresh(&rack, &browser, Vec::new());
         snap.fill(&mut app, &mut shown, &mine);
-        let resolves_before = RESOLVES.load(Ordering::Relaxed);
+        let resolves_before = resolves_count();
         let slider = app.parts[0]
             .face
             .as_ref()
@@ -4800,7 +5307,7 @@ mod tests {
             assert_eq!(tree.widgets[label].text, format!("{}", step * 15));
         }
         assert_eq!(
-            RESOLVES.load(Ordering::Relaxed),
+            resolves_count(),
             resolves_before,
             "single-slider drags must perform 0 full-tree layout::resolve passes"
         );
@@ -5002,52 +5509,14 @@ mod tests {
 
         // 1. Snapshot::fill_with() returns true on first/changed frame, false on identical frames.
         let mut snap = Snapshot {
-            parts: vec![PartView {
+            parts: vec![Arc::new(PartView {
                 slot: 0,
                 generation: 1,
-                path: None,
-                source: None,
-                preferred_container: None,
-                tree: None,
-                tree_revision: 0,
-                patches: Vec::new(),
                 revision: 1,
-                applied_seq: 0,
                 name: "Test".into(),
                 library: "Lib".into(),
-                preset: None,
-                modified: false,
-                keys: Default::default(),
-                sounds: (0, Arc::default()),
-                mixer: (0, Arc::default()),
-                mix: kontra_host::rack::Mix {
-                    channel: 0,
-                    output: 0,
-                    gain: 1.,
-                    pan: 0.,
-                    silent: false,
-                },
-                tune: 0.0,
-                solo: false,
-                mute: false,
-                note_length: false,
-                level: Vec::new(),
-                diag_count: 0,
-                needs: Arc::default(),
-                diag_visible: Arc::default(),
-                diag_latent: Arc::default(),
-                script_issues: Arc::default(),
-                health_summary: None,
-                editor: Default::default(),
-                bank_program: None,
-                bank_programs: Arc::default(),
-                cc_learn_armed: None,
-                cc_bindings: Arc::default(),
-                perform: Default::default(),
-                velocity: 0,
-                articulation: 0,
-                default_articulation: 0,
-            }],
+                ..PartView::default()
+            })],
             report: Arc::new(vec!["line 1".into()]),
             snapshot_seq: 1,
             ..Snapshot::default()
@@ -5067,7 +5536,7 @@ mod tests {
             "new report line must bump snapshot_seq and trigger fill_with"
         );
 
-        snap.parts[0].sounds.0 = 1;
+        Arc::make_mut(&mut snap.parts[0]).sounds.0 = 1;
         assert!(
             snap.fill_with(&mut app, &mut shown, &mine, &[], None),
             "sounds revision bump must invalidate shown_hash and trigger fill_with"
@@ -5533,42 +6002,10 @@ mod tests {
         let mut pv = PartView {
             slot: 0,
             generation: 1,
-            path: None,
-            source: None,
-            preferred_container: None,
             tree: Some(Arc::clone(&base_arc)),
             tree_revision: 1,
-            patches: Vec::new(),
             revision: 1,
-            applied_seq: 0,
-            sounds: Default::default(),
-            mixer: Default::default(),
-            keys: Default::default(),
-            name: String::new(),
-            library: String::new(),
-            preset: None,
-            modified: false,
-            mix: kontra_host::rack::Mix::DEFAULT,
-            tune: 0.0,
-            solo: false,
-            mute: false,
-            note_length: false,
-            level: Vec::new(),
-            diag_count: 0,
-            needs: Arc::default(),
-            diag_visible: Arc::default(),
-            diag_latent: Arc::default(),
-            script_issues: Arc::default(),
-            health_summary: None,
-            editor: Default::default(),
-            bank_program: None,
-            bank_programs: Arc::default(),
-            cc_learn_armed: None,
-            cc_bindings: Arc::default(),
-            perform: Default::default(),
-            velocity: 0,
-            articulation: 0,
-            default_articulation: 0,
+            ..PartView::default()
         };
 
         // Append 70 value-only incremental patches (exceeding MAX_SNAPSHOT_PATCHES = 64).
@@ -5594,7 +6031,7 @@ mod tests {
                     "incremental patches up to window limit must not clone base Interface"
                 );
             }
-            let upd = pv.update_tree(&mut live_tree, step);
+            let upd = pv.update_tree(&mut live_tree, step, &mut Vec::new());
             assert_eq!(
                 upd,
                 TreeUpdate {
@@ -5637,7 +6074,7 @@ mod tests {
             widgets: WidgetPatch::InPlace(vec![(0, shown_panel)]),
         }));
         pv.revision = 72;
-        let upd = pv.update_tree(&mut live_tree, 71);
+        let upd = pv.update_tree(&mut live_tree, 71, &mut Vec::new());
         assert_eq!(
             upd,
             TreeUpdate {
@@ -5691,13 +6128,27 @@ mod tests {
         }));
         pv_grid.revision = 2;
         assert_eq!(
-            pv_grid.update_tree(&mut grid_resolved, 1),
+            pv_grid.update_tree(&mut grid_resolved, 1, &mut Vec::new()),
             TreeUpdate {
                 changed: true,
                 structural: false
             },
             "post-resolve comparison must not flag grid/auto-sized value edits as structural"
         );
+
+        // A picture-only label paints behind its neighbours; words lift it.
+        let mut label = kontra_ui_model::Widget::new(
+            "label",
+            kontra_ui_model::PageRef(0),
+            kontra_ui_model::Rect::new(0, 0, 9, 9),
+            kontra_ui_model::Kind::Label,
+        );
+        let wordless = label.clone();
+        label.text = "a".into();
+        assert!(!widgets_structurally_same(&wordless, &label));
+        let named = label.clone();
+        label.text = "b".into();
+        assert!(widgets_structurally_same(&named, &label));
 
         // Flipping `enabled` or `intercepts_mouse` must classify as structural.
         let mut disabled = grid_widget.clone();
@@ -5714,7 +6165,7 @@ mod tests {
         }));
         pv_grid.revision = 3;
         assert_eq!(
-            pv_grid.update_tree(&mut grid_resolved, 2),
+            pv_grid.update_tree(&mut grid_resolved, 2, &mut Vec::new()),
             TreeUpdate {
                 changed: true,
                 structural: true
@@ -5735,7 +6186,7 @@ mod tests {
         }));
         pv_grid.revision = 4;
         assert_eq!(
-            pv_grid.update_tree(&mut grid_resolved, 3),
+            pv_grid.update_tree(&mut grid_resolved, 3, &mut Vec::new()),
             TreeUpdate {
                 changed: true,
                 structural: true
@@ -6295,12 +6746,16 @@ mod tests {
 
     #[test]
     fn active_edit_shortcut_target_never_falls_back_to_first_open_part() {
-        let mut ed_a = kontra_protocol::edit::EditorSnapshot::default();
-        ed_a.can_undo = true;
-        ed_a.can_redo = true;
-        let mut ed_b = kontra_protocol::edit::EditorSnapshot::default();
-        ed_b.can_undo = false;
-        ed_b.can_redo = true;
+        let ed_a = kontra_protocol::edit::EditorSnapshot {
+            can_undo: true,
+            can_redo: true,
+            ..kontra_protocol::edit::EditorSnapshot::default()
+        };
+        let ed_b = kontra_protocol::edit::EditorSnapshot {
+            can_undo: false,
+            can_redo: true,
+            ..kontra_protocol::edit::EditorSnapshot::default()
+        };
 
         let mut app = App {
             parts: vec![
@@ -6445,7 +6900,7 @@ mod tests {
         );
         Snapshot::resolve_part_libraries_readonly(&mut ext, &browser);
         let be = BrowserExtract::from_browser(&snap, &browser);
-        snap.apply_extract(ext, be, Vec::new());
+        snap.apply_extract(ext, be, Vec::new(), None);
 
         let (mut app, mut shown, mine) = (App::default(), Shown::default(), Mine::default());
         snap.fill(&mut app, &mut shown, &mine);
@@ -6478,7 +6933,7 @@ mod tests {
         );
         Snapshot::resolve_part_libraries_readonly(&mut ext, &browser);
         let be = BrowserExtract::from_browser(&snap, &browser);
-        snap.apply_extract(ext, be, Vec::new());
+        snap.apply_extract(ext, be, Vec::new(), None);
         snap.fill(&mut app, &mut shown, &mine);
         assert_eq!(app.parts[0].velocity, 127);
         let v127 = match played_for_app(&Action::Note(60, true), &app).expect("note on") {
@@ -6574,6 +7029,83 @@ mod tests {
         let (f_ord, f_act, f_def) = crate::resolve_articulations(&filter_only, Some(&state));
         assert_eq!(f_ord, filter_only.articulations);
         assert_eq!((f_act, f_def), (0, 0));
+    }
+
+    #[test]
+    fn snapshot_reuses_part_view_arc_on_idle_and_meter_only_ticks() {
+        let store =
+            kontra_host::rack::Store::new(kontra_host::rack::StoreConfig::DEFAULT).expect("store");
+        let (mut rack, mut audio) = Rack::new(48_000, store, 256);
+        rack.create_empty_instrument(0, "TestPart")
+            .expect("create instrument");
+        audio.process(64, &[]);
+        rack.tick();
+
+        let browser = Browser::open(None, None);
+        let empty_vel = HashMap::new();
+        let empty_art = HashMap::new();
+        let mut snap = Snapshot::default();
+        let mut ext = Snapshot::extract(
+            &snap,
+            &rack,
+            rack.meters(),
+            browser.generation,
+            &empty_vel,
+            &empty_art,
+        );
+        Snapshot::resolve_part_libraries_readonly(&mut ext, &browser);
+        let be = BrowserExtract::from_browser(&snap, &browser);
+        snap.apply_extract(ext, be, Vec::new(), None);
+        let first_pv = Arc::clone(&snap.parts[0]);
+
+        let (mut app, mut shown, mine) = (App::default(), Shown::default(), Mine::default());
+        assert!(snap.fill_with(&mut app, &mut shown, &mine, &[], None));
+        assert_eq!(app.parts.len(), 1);
+        assert_eq!(app.parts[0].level[0], [0.0, 0.0]);
+
+        // 1. Completely idle tick: `has_extract_changes` is false and `Arc<PartView>` is reused.
+        let ext_idle = Snapshot::extract(
+            &snap,
+            &rack,
+            rack.meters(),
+            browser.generation,
+            &empty_vel,
+            &empty_art,
+        );
+        let be_idle = BrowserExtract::from_browser(&snap, &browser);
+        assert!(Arc::ptr_eq(&first_pv, &ext_idle.parts[0].0));
+        assert!(
+            !snap.has_extract_changes(&ext_idle, &be_idle, &snap.readout),
+            "idle tick must not report spurious snapshot changes"
+        );
+        assert!(!snap.fill_with(&mut app, &mut shown, &mine, &[], None));
+
+        // 2. Active audio playback (meters move only): `Arc<PartView>` is still reused
+        //    with zero allocations, while `fill_with` updates `app.parts[0].level` in place.
+        let mut active_meters = rack.meters();
+        active_meters.parts[0] = [0.5, 0.25];
+        active_meters.master = [0.5, 0.25];
+        let ext_play = Snapshot::extract(
+            &snap,
+            &rack,
+            active_meters,
+            browser.generation,
+            &empty_vel,
+            &empty_art,
+        );
+        let be_play = BrowserExtract::from_browser(&snap, &browser);
+        assert!(
+            Arc::ptr_eq(&first_pv, &ext_play.parts[0].0),
+            "meter-only playback tick must reuse immutable Arc<PartView>"
+        );
+        assert!(snap.has_extract_changes(&ext_play, &be_play, &snap.readout));
+        assert!(snap.apply_extract(ext_play, be_play, Vec::new(), None));
+        assert!(Arc::ptr_eq(&first_pv, &snap.parts[0]));
+        let level_ptr_before = app.parts[0].level.as_ptr();
+        assert!(snap.fill_with(&mut app, &mut shown, &mine, &[], None));
+        assert_eq!(app.parts[0].level.as_ptr(), level_ptr_before);
+        assert!((app.parts[0].level[0][0] - 0.5).abs() < 1e-6);
+        assert!((app.parts[0].level[0][1] - 0.25).abs() < 1e-6);
     }
 
     moose_morf::ui_contract!(|| {

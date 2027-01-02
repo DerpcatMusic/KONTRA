@@ -8,7 +8,7 @@ pub use kontra_plan::edit::*;
 use kontra_vm::{ExternalSync, Vm};
 
 use crate::plan::Group;
-use crate::{Engine, Plan};
+use crate::{Engine, Plan, Work};
 
 impl Engine {
     #[must_use]
@@ -42,17 +42,37 @@ impl Engine {
 
     pub fn swap_script(&mut self, slot: u8, plan: &mut Arc<Plan>, vm: &mut Option<Vm>) -> bool {
         let idx = usize::from(slot);
-        let Some(dst) = self.vms.get_mut(idx) else {
+        if !plan.accepts_script_swap(&self.plan, idx, &self.vms, vm.as_ref()) {
+            return false;
+        }
+        let (Some(dst), Some(frames)) = (self.vms.get_mut(idx), self.co_frames.get_mut(idx)) else {
             return false;
         };
+        let channel = plan.scripts.get(idx).and_then(|s| s.midi_channel);
         std::mem::swap(&mut self.plan, plan);
         self.group_slots.invalidate();
         std::mem::swap(dst, vm);
-        if let Some(frames) = self.co_frames.get_mut(idx) {
-            frames.fill(None);
+        frames.fill(None);
+        // Fresh VMs can reuse the same coroutine IDs and wait epochs. No
+        // callbacks from the retired machine may wake the new one.
+        self.queue.retain(|work| {
+            !matches!(*work,
+                Work::Resume(s, ..) | Work::Listen { slot: s, .. } | Work::Async { slot: s, .. }
+                if s == slot
+            )
+        });
+        if let Some(timers) = self.timers.get_mut(idx) {
+            *timers = [None; 2];
         }
-        if let Some(b) = self.script_bypassed.get_mut(idx) {
-            *b = false;
+        self.set_script_channel(slot, channel);
+        self.transport.clear_listeners(idx);
+        self.picked.retain(|(s, ..)| *s != slot);
+        self.files.retain(|file| file.slot != slot);
+        self.tick_waits.retain(|wait| wait.slot != slot);
+        self.stop_waits.retain(|(s, ..)| *s != slot);
+        self.async_subs.retain(|(_, s, _)| *s != i32::from(slot));
+        if let Some(streak) = self.co_wait_streak.get_mut(idx) {
+            streak.fill(0);
         }
         true
     }
@@ -220,7 +240,11 @@ impl Engine {
         }
         frame.effects.clear();
         for (gi, g) in self.groups.iter().enumerate() {
-            kontra_racks::rack::push_group_edit_slots(frame, gi, &g.inserts, &self.chains);
+            let active = self.group_chain.get(gi).copied().flatten();
+            let index = active.or_else(|| self.group_private.get(gi).copied().flatten());
+            let chain = index.and_then(|i| self.chains.get(usize::from(i)));
+            let units = self.voice_units.get(gi).map_or(&[][..], AsRef::as_ref);
+            kontra_racks::rack::push_group_edit_slots(frame, gi, &g.inserts, chain, units);
         }
         self.rack.push_edit_slots(frame, ir::RackAt::Inserts);
         for (s, sr) in self.sends.iter().enumerate().take(8) {

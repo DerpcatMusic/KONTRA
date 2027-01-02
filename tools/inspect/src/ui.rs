@@ -115,10 +115,11 @@ fn cells(engine: &Engine, plan: &Plan) -> Vec<Cells> {
         .enumerate()
         .filter_map(|(s, script)| {
             let slot = u8::try_from(s).ok()?;
-            let numbers = (0..script.program.cells)
+            let program = script.executable.as_program()?;
+            let numbers = (0..program.cells)
                 .map(|i| engine.script_cell_in(slot, i))
                 .collect();
-            let texts = (0..script.program.text_cells)
+            let texts = (0..program.text_cells)
                 .map(|i| {
                     engine
                         .script_text_in(slot, i)

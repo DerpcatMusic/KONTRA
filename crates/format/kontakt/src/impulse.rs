@@ -27,6 +27,37 @@ pub(crate) fn file_tables(chunks: &KontaktChunks) -> Option<Result<Tables, ni_fi
 /// Sample names and other files, by id.
 pub(crate) type Tables = (HashMap<u32, String>, HashMap<u32, String>);
 
+/// Audibility state of a Convolution slot used to classify failure severity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConvolutionState {
+    Active,
+    Bypassed,
+    Silent,
+}
+
+impl ConvolutionState {
+    const fn impact(self) -> ir::Impact {
+        match self {
+            Self::Active => ir::Impact::Audible,
+            Self::Bypassed | Self::Silent => ir::Impact::Cosmetic,
+        }
+    }
+
+    const fn tag(self) -> &'static str {
+        match self {
+            Self::Active => "",
+            Self::Bypassed => " (bypassed)",
+            Self::Silent => " (silent)",
+        }
+    }
+}
+
+fn leaf_name(raw: &str) -> &str {
+    raw.rsplit(['/', '\\', '|'])
+        .find(|part| !part.is_empty())
+        .unwrap_or(raw)
+}
+
 pub(crate) struct Impulses<'a> {
     files: HashMap<u32, String>,
     resolver: &'a mut Resolver,
@@ -76,19 +107,64 @@ impl<'a> Impulses<'a> {
         version: u16,
         public: &[u8],
         at: &str,
+        state: ConvolutionState,
         notes: &mut Notes,
     ) -> Option<u16> {
-        let fields = EffectParameters::read(0x16, version, public).ok()??.fields;
+        let impact = state.impact();
+        let tag = state.tag();
+        let fields = match EffectParameters::read(0x16, version, public) {
+            Ok(Some(params)) => params.fields,
+            Ok(None) => {
+                notes.add(
+                    impact,
+                    "convolution parameters unsupported",
+                    format!("{at}{tag}: unsupported version 0x{version:x}"),
+                );
+                return None;
+            }
+            Err(e) => {
+                notes.add(
+                    impact,
+                    "convolution parameters unreadable",
+                    format!("{at}{tag}: v0x{version:x}: {e}"),
+                );
+                return None;
+            }
+        };
         let float = |n: usize| match fields.get(n).map(|f| &f.value) {
             Some(EffectValue::Float(v)) => Some(*v).filter(|v| v.is_finite()),
             _ => None,
         };
         let flag = |n: usize| matches!(fields.get(n).map(|f| &f.value), Some(EffectValue::Byte(b)) if *b != 0);
         let index = match fields.last().map(|f| &f.value) {
-            Some(EffectValue::Integer(i)) => u32::try_from(*i).ok()?,
-            _ => return None,
+            Some(EffectValue::Integer(i)) => match u32::try_from(*i) {
+                Ok(index) => index,
+                Err(_) => {
+                    notes.add(
+                        impact,
+                        "convolution without impulse response",
+                        format!("{at}{tag}: no impulse response assigned (file index {i})"),
+                    );
+                    return None;
+                }
+            },
+            _ => {
+                notes.add(
+                    impact,
+                    "convolution parameters unreadable",
+                    format!("{at}{tag}: missing impulse response file index"),
+                );
+                return None;
+            }
         };
-        let name = self.file(index)?;
+        let Some(name) = self.file(index) else {
+            notes.add(
+                impact,
+                "missing impulse response table entry",
+                format!("{at}{tag}: other-file index {index} not found"),
+            );
+            return None;
+        };
         // The size setter [ref] keeps only sizes in 0.5..=1.5.
         let size = |n: usize| float(n).filter(|s| (0.5..=1.5).contains(s)).unwrap_or(1.0);
         // S.Rate runs the wet path at rate/d between a resampler pair
@@ -100,10 +176,10 @@ impl<'a> Impulses<'a> {
         let auto_kept = float(0).is_some_and(|d| d < 0.0) && flag(12);
         let rate_divisor = float(0).filter(|&d| d > 1.0).unwrap_or(1.0);
         if let Some(d) = float(0).filter(|d| *d < 0.0 && !auto_kept) {
-            let what = format!("{at}: 1/{d}, preserve length {}", flag(12));
-            notes.add(ir::Impact::Audible, "impulse response S.Rate", what);
+            let what = format!("{at}{tag}: 1/{d}, preserve length {}", flag(12));
+            notes.add(impact, "impulse response S.Rate", what);
         }
-        let mut lost = |feature: &str| notes.add(ir::Impact::Audible, feature, at);
+        let mut lost = |feature: &str| notes.add(impact, feature, format!("{at}{tag}"));
         let cut = |low: usize, high: usize| {
             [
                 float(low).unwrap_or(0.0),
@@ -142,9 +218,9 @@ impl<'a> Impulses<'a> {
             Ok(sample) => sample,
             Err((name, e)) => {
                 notes.add(
-                    ir::Impact::Audible,
+                    impact,
                     "missing impulse response",
-                    format!("{at}: {name}: {e}"),
+                    format!("{at}{tag}: {}: {e}", leaf_name(&name)),
                 );
                 return None;
             }
@@ -165,7 +241,20 @@ impl<'a> Impulses<'a> {
             rate_divisor,
             er_lr_boundary: crossover,
         });
-        u16::try_from(self.out.len() - 1).ok()
+        match u16::try_from(self.out.len() - 1) {
+            Ok(idx) => Some(idx),
+            Err(_) => {
+                notes.add(
+                    impact,
+                    "convolution impulse limit exceeded",
+                    format!(
+                        "{at}{tag}: impulse index {} exceeds u16",
+                        self.out.len() - 1
+                    ),
+                );
+                None
+            }
+        }
     }
 
     /// The other-file `index` a Convolution record names. A snapshot's

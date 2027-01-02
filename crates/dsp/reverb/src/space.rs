@@ -3,12 +3,16 @@
 //! surface:
 //! - Pure stereo diffusion cloud ([`Diffuser`], zero feedback tank)
 //! - Algorithmic tanks ([`Fdn`], [`Combs`], [`Hadamard`], [`Network`], [`Plate`])
+//! - Dispersive spring tanks with combo tone controls and tremolo
 //! - Zero-latency partitioned-FFT convolution ([`Convolver`])
 //! - Hybrid convolution + FDN morph (`Space::Hybrid`), crossfading smoothly
 //!   from early impulse response (`blend = 0.0`) to algorithmic tail (`blend = 1.0`).
 
 use crate::fdn::{MAX_PREDELAY_MS, MAX_SIZE};
-use crate::{Combs, Convolver, Fdn, Hadamard, Network, Plate, RaumSettings, Settings};
+use crate::{
+    Combs, Convolver, Fdn, Hadamard, Network, Plate, RaumSettings, ReverbDelight,
+    ReverbDelightSettings, Settings,
+};
 use kontra_dsp_core::{DelayLine, flush_f32};
 
 /// Mutually prime stereo allpass delay times (ms) at `size = 1.0`.
@@ -115,6 +119,7 @@ pub enum Space {
     Hadamard(Box<Hadamard>),
     Network(Box<Network>),
     Plate(Box<Plate>),
+    Spring(Box<ReverbDelight>),
     Convolver(Box<Convolver>),
     Diffuser(Box<Diffuser>),
     /// Smoothly morphs between partitioned-FFT convolution (`blend = 0.0`)
@@ -154,6 +159,11 @@ impl Space {
         network => Network(law: &kontra_law::ReverbNetwork, s: Settings, rate: u32),
         plate => Plate(s: Settings, rate: u32),
         diffuser => Diffuser(s: Settings, rate: u32),
+    }
+
+    #[must_use]
+    pub fn spring(s: ReverbDelightSettings, rate: u32) -> Self {
+        Self::Spring(Box::new(ReverbDelight::new(s, rate)))
     }
 
     #[must_use]
@@ -197,23 +207,23 @@ impl Space {
         }
     }
 
-    /// Updates algorithmic/diffusion parameters in place (no-op for pure convolution).
+    /// Updates the tanks using shared algorithmic settings. Springs have their own controls.
     pub fn set(&mut self, s: Settings) {
         space_dispatch!(self, Fdn, Combs, Hadamard, Network, Plate, Diffuser => |u| u.set(s);
             Self::Hybrid { late, .. } => late.set(s),
-            Self::Convolver(_) => {},
+            Self::Convolver(_) | Self::Spring(_) => {},
         );
     }
 
     /// Resets internal delay/filter state without changing the current settings.
     pub fn reset(&mut self) {
-        space_dispatch!(self, Fdn, Combs, Hadamard, Network, Plate, Convolver, Diffuser => |u| u.reset();
+        space_dispatch!(self, Fdn, Combs, Hadamard, Network, Plate, Spring, Convolver, Diffuser => |u| u.reset();
             Self::Hybrid { early, late, .. } => { early.reset(); late.reset(); }
         );
     }
 
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
-        space_dispatch!(self, Fdn, Combs, Hadamard, Network, Plate, Convolver, Diffuser => |u| u.process(io);
+        space_dispatch!(self, Fdn, Combs, Hadamard, Network, Plate, Spring, Convolver, Diffuser => |u| u.process(io);
             Self::Hybrid { early, late, blend } => {
                 let (w_early, w_late) = (1.0 - *blend, *blend);
                 for chunk in io.chunks_mut(64) {

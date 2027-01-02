@@ -12,10 +12,105 @@ const VERSION: u32 = 1;
 const CHUNK: u64 = 64 * 1024;
 const FNV: u64 = 0xcbf2_9ce4_8422_2325;
 
+/// One scanned root and its modification timestamp at the time of the scan.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootStamp {
+    pub path: PathBuf,
+    pub stamp: Option<u128>,
+}
+
+/// Full contents of a saved library index: catalogued libraries plus optional
+/// root mtime stamps recorded by the last completed scan.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct IndexSnapshot {
+    pub libraries: Vec<Library>,
+    pub roots: Vec<RootStamp>,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct File {
     version: u32,
     libraries: Vec<Library>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    roots: Vec<RootStamp>,
+}
+
+#[derive(Clone, Debug)]
+struct RootMatcher {
+    single: bool,
+    lex: PathBuf,
+    canon: Option<PathBuf>,
+}
+
+impl RootMatcher {
+    fn new(root: &Root) -> Self {
+        let lex = crate::lexical_path(&root.path);
+        let canon = crate::path_identity(&root.path);
+        Self {
+            single: root.single,
+            canon: (canon != lex).then_some(canon),
+            lex,
+        }
+    }
+
+    fn matches_root(&self, p: &Path) -> bool {
+        p == self.lex || self.canon.as_deref().is_some_and(|c| p == c)
+    }
+
+    fn matches_descendant(&self, p: &Path) -> bool {
+        p.starts_with(&self.lex) || self.canon.as_deref().is_some_and(|c| p.starts_with(c))
+    }
+
+    fn matches_library(&self, p: &Path) -> bool {
+        if self.single {
+            self.matches_root(p)
+        } else {
+            self.matches_descendant(p)
+        }
+    }
+}
+
+pub(crate) fn root_contains_library(root: &Root, dir: &Path) -> bool {
+    let p = crate::lexical_path(dir);
+    RootMatcher::new(root).matches_library(&p)
+}
+
+/// Precomputed lexical and canonical root matchers for fast, zero-syscall
+/// per-entry containment checks.
+#[derive(Clone, Debug, Default)]
+pub struct Scope {
+    roots: Vec<RootMatcher>,
+}
+
+impl Scope {
+    #[must_use]
+    pub fn new(roots: &[Root]) -> Self {
+        Self {
+            roots: roots.iter().map(RootMatcher::new).collect(),
+        }
+    }
+
+    /// True when library directory `dir` belongs to any root in this scope.
+    #[must_use]
+    pub fn contains_library(&self, dir: &Path) -> bool {
+        let p = crate::lexical_path(dir);
+        self.roots.iter().any(|r| r.matches_library(&p))
+    }
+
+    /// True when file or folder `path` sits at or inside any root in this scope
+    /// (regardless of `single`, for bank/metadata cache entries).
+    #[must_use]
+    pub fn contains_descendant(&self, path: &Path) -> bool {
+        let p = crate::lexical_path(path);
+        self.roots.iter().any(|r| r.matches_descendant(&p))
+    }
+
+    /// True when `path` equals one of this scope's roots.
+    #[must_use]
+    pub fn matches_root(&self, path: &Path) -> bool {
+        let p = crate::lexical_path(path);
+        self.roots.iter().any(|r| r.matches_root(&p))
+    }
 }
 
 /// `path`'s modification time in nanoseconds (folding companion `<Bank>.ufs.patch`
@@ -85,13 +180,15 @@ pub fn identity(dir: &Path, product: Option<&str>, presets: &[PathBuf]) -> Strin
     format!("dir:{names:016x}:{size}:{fp:016x}")
 }
 
-/// The libraries saved at `path`, with paths re-anchored to each library's folder.
+/// Decodes an index snapshot from raw JSON bytes, re-anchoring relative paths
+/// to each library's folder. Returns `None` on invalid JSON or version mismatch.
 #[must_use]
-pub fn load(path: &Path) -> Vec<Library> {
-    let Some(file) = crate::load_json::<File>(path).filter(|f| f.version == VERSION) else {
-        return Vec::new();
-    };
-    file.libraries
+pub fn decode_snapshot(bytes: &[u8]) -> Option<IndexSnapshot> {
+    let file = serde_json::from_slice::<File>(bytes)
+        .ok()
+        .filter(|f| f.version == VERSION)?;
+    let libraries = file
+        .libraries
         .into_iter()
         .map(|mut l| {
             let dir = l.dir.clone();
@@ -103,14 +200,36 @@ pub fn load(path: &Path) -> Vec<Library> {
             }
             l
         })
-        .collect()
+        .collect();
+    Some(IndexSnapshot {
+        libraries,
+        roots: file.roots,
+    })
 }
 
-/// Atomically writes `libraries` to `path` with paths relative to each library's folder.
+/// Loads the saved index snapshot at `path`, or `None` if missing/corrupt.
+#[must_use]
+pub fn load_snapshot(path: &Path) -> Option<IndexSnapshot> {
+    let bytes = std::fs::read(path).ok()?;
+    decode_snapshot(&bytes)
+}
+
+/// The libraries saved at `path`, with paths re-anchored to each library's folder.
+#[must_use]
+pub fn load(path: &Path) -> Vec<Library> {
+    load_snapshot(path).map(|s| s.libraries).unwrap_or_default()
+}
+
+/// Atomically writes `libraries` and optional `roots` stamps to `path` with
+/// library paths relative to each library's folder.
 ///
 /// # Errors
 /// When the file can't be written.
-pub fn save(path: &Path, libraries: &[Library]) -> std::io::Result<()> {
+pub fn save_with_roots(
+    path: &Path,
+    libraries: &[Library],
+    roots: &[RootStamp],
+) -> std::io::Result<()> {
     let libraries = libraries
         .iter()
         .map(|l| {
@@ -130,8 +249,84 @@ pub fn save(path: &Path, libraries: &[Library]) -> std::io::Result<()> {
     let bytes = serde_json::to_vec(&File {
         version: VERSION,
         libraries,
+        roots: roots.to_vec(),
     })?;
     moose_core::file::write(path, bytes)
+}
+
+/// Atomically writes `libraries` to `path` with paths relative to each library's folder.
+///
+/// # Errors
+/// When the file can't be written.
+pub fn save(path: &Path, libraries: &[Library]) -> std::io::Result<()> {
+    save_with_roots(path, libraries, &[])
+}
+
+/// Keeps only libraries in `libraries` that belong to `roots`.
+pub fn retain_in_scope(libraries: &mut Vec<Library>, roots: &[Root]) {
+    let scope = Scope::new(roots);
+    libraries.retain(|l| scope.contains_library(&l.dir));
+}
+
+/// Returns clones of libraries in `libraries` that belong to `roots`.
+#[must_use]
+pub fn in_scope(libraries: &[Library], roots: &[Root]) -> Vec<Library> {
+    let scope = Scope::new(roots);
+    libraries
+        .iter()
+        .filter(|l| scope.contains_library(&l.dir))
+        .cloned()
+        .collect()
+}
+
+/// Keeps only root stamps that correspond to one of `roots`.
+#[must_use]
+pub fn roots_in_scope(stamps: &[RootStamp], roots: &[Root]) -> Vec<RootStamp> {
+    let scope = Scope::new(roots);
+    stamps
+        .iter()
+        .filter(|sr| scope.matches_root(&sr.path))
+        .cloned()
+        .collect()
+}
+
+/// Returns `true` when `snapshot` already covers every root in `roots` and
+/// neither the recorded root timestamps nor any in-scope library in
+/// `scoped_libraries` has become stale on disk.
+#[must_use]
+pub fn is_fresh_for_roots(
+    roots: &[Root],
+    snapshot: &IndexSnapshot,
+    scoped_libraries: &[Library],
+) -> bool {
+    if roots.is_empty() {
+        return true;
+    }
+    for root in roots {
+        let matcher = RootMatcher::new(root);
+        let saved = snapshot
+            .roots
+            .iter()
+            .find(|sr| matcher.matches_root(&crate::lexical_path(&sr.path)));
+        if let Some(saved) = saved {
+            if mtime(&root.path) != saved.stamp {
+                return false;
+            }
+        } else if root.path.exists() {
+            let has_cached = scoped_libraries
+                .iter()
+                .any(|l| matcher.matches_library(&crate::lexical_path(&l.dir)));
+            if !has_cached {
+                return false;
+            }
+        }
+    }
+    let catalog = Catalog {
+        libraries: scoped_libraries.to_vec(),
+        issues: Vec::new(),
+        roots: Vec::new(),
+    };
+    !stale(&catalog)
 }
 
 /// Folds scan results into the previous index, returning `(old, new)` moved folders.
@@ -162,7 +357,7 @@ pub fn reconcile(
             moved.push((prev.dir.clone(), now.dir.clone()));
             continue;
         }
-        let Some(root) = roots.iter().find(|r| prev.dir.starts_with(&r.path)) else {
+        let Some(root) = roots.iter().find(|r| r.contains_path(&prev.dir)) else {
             continue;
         };
         let unreadable = catalog
@@ -413,6 +608,186 @@ mod tests {
         assert_eq!(c.libraries.len(), 1, "relocated, not listed twice");
         assert_eq!(c.libraries[0].dir, new);
         assert_eq!(c.libraries[0].moved_from, [old]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn scope_filters_libraries_by_explicit_roots_and_single_semantics() {
+        let dir = tmp("scope");
+        let explicit = dir.join("explicit");
+        let sibling = dir.join("explicit2");
+        let single_lib = dir.join("single_lib");
+        let outside = dir.join("outside");
+        library(&explicit.join("Strings"));
+        library(&sibling.join("Brass"));
+        library(&single_lib);
+        library(&single_lib.join("Nested"));
+        library(&outside.join("Leak"));
+
+        let roots = vec![
+            Root {
+                path: explicit.clone(),
+                single: false,
+                auto: false,
+            },
+            Root {
+                path: single_lib.clone(),
+                single: true,
+                auto: false,
+            },
+        ];
+
+        let all = vec![
+            Library {
+                dir: explicit.join("Strings"),
+                name: "Strings".into(),
+                ..Library::default()
+            },
+            Library {
+                dir: explicit.join("OfflineLib"),
+                name: "OfflineLib".into(),
+                offline: Some("not found".into()),
+                ..Library::default()
+            },
+            Library {
+                dir: sibling.join("Brass"),
+                name: "Brass".into(),
+                ..Library::default()
+            },
+            Library {
+                dir: single_lib.clone(),
+                name: "Single".into(),
+                ..Library::default()
+            },
+            Library {
+                dir: single_lib.join("Nested"),
+                name: "NestedUnderSingle".into(),
+                ..Library::default()
+            },
+            Library {
+                dir: outside.join("Leak"),
+                name: "Leak".into(),
+                ..Library::default()
+            },
+        ];
+
+        let kept = in_scope(&all, &roots);
+        let names: Vec<&str> = kept.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, ["Strings", "OfflineLib", "Single"]);
+
+        // Cache::retain_in_scope keeps entries inside both folder and single roots
+        // and drops out-of-scope entries.
+        let bank_in = explicit.join("Strings/In.sf2");
+        let bank_single = single_lib.join("InsideSingle.sf2");
+        let bank_out = outside.join("Leak/Out.sf2");
+        std::fs::write(&bank_in, b"in").unwrap();
+        std::fs::write(&bank_single, b"single").unwrap();
+        std::fs::write(&bank_out, b"out").unwrap();
+
+        let mut cache = Cache::default();
+        let inspect = |_: &Path| {
+            Ok(crate::BankListing {
+                presets: vec!["000:000 Patch.sf2p".into()],
+                protection: crate::ProtectionStatus::Open,
+            })
+        };
+        let _ = cache.bank_listing(&bank_in, &inspect);
+        let _ = cache.bank_listing(&bank_single, &inspect);
+        let _ = cache.bank_listing(&bank_out, &inspect);
+        assert_eq!(cache.len(), 3);
+        let dropped = cache.retain_in_scope(&roots);
+        assert_eq!(dropped, 1);
+        assert_eq!(cache.len(), 2);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn index_snapshot_round_trips_root_stamps_and_detects_warm_vs_stale() {
+        let dir = tmp("snapshot-fresh");
+        let explicit = dir.join("explicit");
+        let empty = dir.join("empty");
+        let other = dir.join("other");
+        library(&explicit.join("Synth"));
+        std::fs::create_dir_all(&empty).unwrap();
+        library(&other.join("Unrelated"));
+
+        let explicit_root = Root {
+            path: explicit.clone(),
+            single: false,
+            auto: false,
+        };
+        let empty_root = Root {
+            path: empty.clone(),
+            single: false,
+            auto: false,
+        };
+
+        let catalog = scan(
+            &[
+                explicit_root.clone(),
+                empty_root.clone(),
+                Root {
+                    path: other.clone(),
+                    single: false,
+                    auto: false,
+                },
+            ],
+            &[],
+        );
+
+        // 1. Legacy v1 file (no `roots` field) with in-scope + out-of-scope rows is warm
+        //    for `explicit_root` when unchanged, even with unrelated rows in the raw file.
+        let legacy_file = dir.join("legacy-index.json");
+        save(&legacy_file, &catalog.libraries).unwrap();
+        let legacy_snap = load_snapshot(&legacy_file).unwrap();
+        assert!(legacy_snap.roots.is_empty());
+        let scoped = in_scope(&legacy_snap.libraries, std::slice::from_ref(&explicit_root));
+        assert_eq!(scoped.len(), 1);
+        assert!(
+            is_fresh_for_roots(std::slice::from_ref(&explicit_root), &legacy_snap, &scoped),
+            "warm legacy index covering explicit root must not force a startup rescan"
+        );
+        // Uncovered existing empty root with no root stamp triggers initial scan.
+        assert!(
+            !is_fresh_for_roots(
+                &[explicit_root.clone(), empty_root.clone()],
+                &legacy_snap,
+                &scoped,
+            ),
+            "uncovered existing root without a recorded root stamp must scan"
+        );
+
+        // 2. Snapshot saved with root stamps marks even an empty root warm until modified.
+        let stamped_file = dir.join("stamped-index.json");
+        let root_stamps = vec![
+            RootStamp {
+                path: explicit.clone(),
+                stamp: mtime(&explicit),
+            },
+            RootStamp {
+                path: empty.clone(),
+                stamp: mtime(&empty),
+            },
+        ];
+        save_with_roots(&stamped_file, &scoped, &root_stamps).unwrap();
+        let stamped_snap = load_snapshot(&stamped_file).unwrap();
+        assert_eq!(stamped_snap.roots, root_stamps);
+        assert!(is_fresh_for_roots(
+            &[explicit_root.clone(), empty_root.clone()],
+            &stamped_snap,
+            &scoped,
+        ));
+
+        // 3. Modifying the root directory invalidates its root stamp.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::create_dir_all(empty.join("Added")).unwrap();
+        assert!(!is_fresh_for_roots(
+            &[explicit_root, empty_root],
+            &stamped_snap,
+            &scoped,
+        ));
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

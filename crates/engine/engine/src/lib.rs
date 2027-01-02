@@ -33,7 +33,6 @@ mod pgs;
 mod racks;
 mod recall;
 mod refresh;
-mod reshaped;
 mod route_tags;
 mod runtime;
 mod script_files;
@@ -84,8 +83,11 @@ pub use kontra_racks::rack::Rack as EffectRack;
 pub use kontra_script_ui::{ControlLook, Key, KeyRange, MenuItem, Page};
 pub use kontra_script_ui::{ENTRY, FIRST_FONT};
 pub use kontra_time::SampleTime;
+pub use kontra_vm::diagnostics::{
+    MAX_RUNTIME_GAP_ACTIONS, MAX_RUNTIME_GAP_PARS, ParGapKind, RuntimeGapSnapshot,
+};
 pub use kontra_vm::{
-    Action, Faults, Foreign, Op, PageGeom, Program, Text, Vm, WidgetGeom, WidgetLook,
+    Action, Executable, Faults, Foreign, Op, PageGeom, Program, Text, Vm, WidgetGeom, WidgetLook,
 };
 pub use kontra_voice::{Ahdsr, Envelope, Loop, Region, RenderMode, drain_retired, retired_len};
 pub use ledger::NoteRef;
@@ -105,7 +107,9 @@ pub use script::{
 pub use trace::{RouteUnit, RouteValue, TraceEvent, VoiceEvent};
 pub use transport::Play;
 pub use zone_commands::detect_sample;
-pub use zone_edits::{Edit, Purge, Unpurge, ZoneEdit, evict_group_from_plan};
+pub use zone_edits::{
+    Edit, Purge, Unpurge, ZoneEdit, evict_group_from_plan, group_has_evicted_zones,
+};
 
 use buses::{BusState, Reroute};
 use group_masks::GroupMasks;
@@ -166,6 +170,8 @@ pub struct Stats {
     /// Script callbacks started, and waits resumed.
     pub script_starts: u64,
     pub script_resumes: u64,
+    /// Failed callback starts can change VM faults without running any instructions.
+    pub script_start_failures: u64,
     /// Script loop turns run, a measure of the work a script did.
     pub script_turns: u64,
     /// Controllers (and aftertouch) a script kept from the instrument, and
@@ -211,6 +217,8 @@ struct Slot {
     followers: Box<[kontra_dsp::dynamics::EnvelopeFollower]>,
     /// Cached per-voice envelope follower output levels (`0..=1`).
     follower_vals: Box<[f32]>,
+    /// Cached `(semitones, rate_ratio, base_step)` to skip `exp2_f64` when pitch is unchanged.
+    base_step_cache: (f64, f64, f64),
     #[cfg(feature = "trace")]
     pending_trace_cc: std::cell::Cell<u128>,
 }
@@ -259,6 +267,14 @@ pub struct Engine {
     /// Whether the plan has zones that play on release (a scan of every zone,
     /// so kept, not asked each block).
     release_zones: bool,
+    /// Whether any zone in the plan has `repeat_cuts == true`.
+    has_repeat_cuts: bool,
+    /// Whether any group has `SIDECHAIN` modulation routes.
+    has_sidechain_mods: bool,
+    /// Whether any plan bus statically targets `BYPASS_INSERTS` or `DIRECT_MAIN`.
+    has_plan_special_bus: bool,
+    /// Whether any active insert/main/bus/group slot holds a dynamics meter target.
+    has_fx_meters: bool,
     /// The host keys held down (bit = key) as of this ledger version.
     keys_down: (u64, u128),
     /// Each zone's key range, packed: a note's start scans these, not the zones.
@@ -290,6 +306,7 @@ pub struct Engine {
     /// Scratch for ledger queries, capacity = note table size.
     hits: Vec<NoteRef>,
     admission: Box<[admit::Mark]>,
+    mark_epoch: u32,
     ended: Vec<HostNote>,
     stats: Stats,
     /// Each script slot's state; taken out while its callback runs.
@@ -388,12 +405,7 @@ pub struct Engine {
     /// The editor's answers to picks (`PickFile`): slot, async id, and the
     /// file name, none when cancelled; until the script reads them.
     picked: Vec<(u8, i32, Option<kontra_vm::Text>)>,
-    /// Calls per action the engine does not implement yet, by action id.
-    unhandled: Box<[u32]>,
-    /// The engine-parameter addresses behind those calls (par, group, slot,
-    /// generic) and their counts; fixed size, the first ones seen.
-    unanswered_pars: Box<[([i32; 4], u32)]>,
-    called: Box<[u32]>,
+    diagnostics: kontra_vm::diagnostics::HostDiagnostics,
     memo: modulators::Memo,
     evaluation: voice_gain::Evaluation,
     /// The instrument's level, pan and tune (a script's group -1); level and
@@ -446,6 +458,8 @@ pub struct Engine {
     lp_batch_bufs: Vec<[[f32; 2]; MAX_SPAN as usize]>,
     /// Pre-allocated 8-voice per-frame amp gain scratch buffers for `PreAmpExact` batching.
     lp_amp_bufs: Vec<[[f32; 2]; MAX_SPAN as usize]>,
+    /// Reusable SIMD voice batch buckets (avoids zeroing ~1.6 KB on the stack every span).
+    batch_buckets: filters::BatchBuckets,
     /// Pre-allocated per-worker voice scratch and bus/chain/group accumulation buffers for `RtPool`.
     voice_pool_scratch: racks::pool::VoicePoolScratch,
     /// Each portamento scope's latest note ([`glide`]).
@@ -464,8 +478,6 @@ pub struct Engine {
     /// has seen in its current count (voice_groups.rs). Sized at build.
     note_seen: Box<[u32]>,
     note_stamp: u32,
-    /// What each group's routes reshape, by group.
-    reshaped: Box<[reshaped::Reshaped]>,
     /// Precompiled per-group modulation bitmasks and dense target buckets.
     mod_index: Box<[kontra_plan::modulation::GroupModIndex]>,
     /// The routes each script `#key` tag names.
@@ -555,6 +567,9 @@ pub struct Engine {
     pending_multi_pars: Vec<(u8, EnginePar, i32, i32, i32, i32)>,
     /// Consolidated auxiliary state (group start criteria, aux levels, control bindings, flags).
     pub(crate) extras: kontra_behaviour::ScriptExtras,
+    /// Monotonic and legato voice step counters for deterministic `Source::VoiceStep`.
+    pub(crate) voice_ordinal: u32,
+    pub(crate) legato_ordinal: u32,
 }
 
 impl Engine {
@@ -841,6 +856,7 @@ impl Engine {
                     start_frame: 0.0,
                     followers,
                     follower_vals: vec![0.0f32; max_followers].into_boxed_slice(),
+                    base_step_cache: (f64::NAN, 0.0, 1.0),
                     #[cfg(feature = "trace")]
                     pending_trace_cc: std::cell::Cell::new(0),
                 }
@@ -858,28 +874,11 @@ impl Engine {
             .unwrap_or(0)
             .max(plan.groups.len());
         let script_count = plan.scripts.len();
-        let vms = plan
-            .scripts
-            .iter()
-            .map(|s| {
-                Some(kontra_vm::Vm::new(
-                    &s.program,
-                    s.coroutines,
-                    s.foreign.as_ref(),
-                ))
-            })
-            .collect();
+        let vms = plan.scripts.iter().map(|s| Some(s.build_vm())).collect();
         let co_frames: Box<[Box<[Option<CallbackFrame>]>]> = plan
             .scripts
             .iter()
-            .map(|s| {
-                let cap = if s.foreign.is_some() {
-                    kontra_vm::TASKS
-                } else {
-                    s.coroutines.max(1)
-                };
-                vec![None; cap].into_boxed_slice()
-            })
+            .map(|s| vec![None; s.coroutine_capacity()].into_boxed_slice())
             .collect();
         let co_wait_streak: Box<[Box<[u32]>]> = co_frames
             .iter()
@@ -907,6 +906,12 @@ impl Engine {
         );
         let zone_index = Arc::new(plan::ZoneIndex::new(&plan.zones));
         let release_zones = plan.zones.iter().any(|z| z.trigger == Trigger::Release);
+        let has_repeat_cuts = plan.zones.iter().any(|z| z.repeat_cuts);
+        let has_sidechain_mods = shared.iter().any(|g| g.has_mod(mod_bits::SIDECHAIN));
+        let has_plan_special_bus = plan
+            .buses
+            .iter()
+            .any(|b| matches!(b.output, ir::Bus::BYPASS_INSERTS | ir::Bus::DIRECT_MAIN));
         // A plan without a graph of its own routes its buses: the lowered
         // graph, which a cyclic one also falls back to.
         use kontra_racks::graph::GraphRuntime;
@@ -970,6 +975,7 @@ impl Engine {
             ),
             hits: Vec::with_capacity(notes.capacity()),
             admission: vec![admit::Mark::default(); capacity].into_boxed_slice(),
+            mark_epoch: 0,
             ended: Vec::with_capacity(notes.capacity()),
             behaviour: Behaviour::new(&plan),
             notes,
@@ -990,6 +996,10 @@ impl Engine {
             block_turns: 0,
             fuel: 0,
             release_zones,
+            has_repeat_cuts,
+            has_sidechain_mods,
+            has_plan_special_bus,
+            has_fx_meters: false,
             keys_down: (u64::MAX, 0),
             zone_index,
             zones_edited: false,
@@ -1013,7 +1023,6 @@ impl Engine {
             deferred_ch_cc: [0; kontra_behaviour::CHANNELS],
             routes_moved: None,
             route_tags: route_tags::RouteTags::of_groups(&shared),
-            reshaped: shared.iter().map(reshaped::Reshaped::of).collect(),
             mod_index: shared
                 .iter()
                 .map(kontra_plan::modulation::GroupModIndex::of)
@@ -1028,6 +1037,7 @@ impl Engine {
             has_direct_out,
             lp_batch_bufs,
             lp_amp_bufs,
+            batch_buckets: filters::BatchBuckets::new(),
             voice_pool_scratch,
             glides: [glide::Latest::default(); glide::SCOPES],
             heard: [None; 2],
@@ -1073,9 +1083,7 @@ impl Engine {
             midi: midi_object::Object::new(),
             files: Vec::with_capacity(script_files::FILES),
             picked: Vec::with_capacity(script_files::FILES),
-            unhandled: vec![0; kontra_vm::Action::all().len()].into(),
-            unanswered_pars: vec![([0; 4], 0); 64].into(),
-            called: vec![0; kontra_vm::Action::all().len()].into(),
+            diagnostics: Default::default(),
             memo: Default::default(),
             evaluation: Default::default(),
             ui,
@@ -1127,6 +1135,8 @@ impl Engine {
             dispatch_ns: None,
             global_key: 0,
             global_scale: 0,
+            voice_ordinal: 0,
+            legato_ordinal: 0,
             async_subs: Vec::with_capacity(16),
             group_voice_group: vec![None; groups].into(),
             script_channels,
@@ -1183,6 +1193,7 @@ impl Engine {
         engine.building = false;
         engine.rebuild_racks();
         engine.build_chains();
+        engine.refresh_fx_meters_flag();
         engine.follow_knobs(true);
         engine
     }
@@ -1341,9 +1352,7 @@ impl Engine {
         for vm in self.vms.iter_mut().flatten() {
             vm.begin_block();
         }
-        if let Some(t) = t_script {
-            self.stage_ns[0] += u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        }
+        filters::add_ns(&mut self.stage_ns[0], t_script);
         let has_knob_mods = !self.plan.knob_mods.is_empty();
         while self.now < end {
             // One frame runs at most a queue's worth of resumes: a script
@@ -1383,9 +1392,7 @@ impl Engine {
             }
             self.flush_deferred_refreshes();
             self.flush_deferred_channel_refreshes();
-            if let Some(t) = t_disp {
-                self.stage_ns[0] += u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            }
+            filters::add_ns(&mut self.stage_ns[0], t_disp);
             let until = self
                 .queue
                 .next_at()
@@ -1397,22 +1404,16 @@ impl Engine {
             self.render_span(len);
             let t_ctrl = timing.then(std::time::Instant::now);
             self.advance_transport(len);
-            if let Some(t) = t_ctrl {
-                self.stage_ns[1] += u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            }
+            filters::add_ns(&mut self.stage_ns[1], t_ctrl);
             let from = (self.now.0 - start.0) as usize;
             let t_bus = timing.then(std::time::Instant::now);
             self.mix_out_multi(outputs, from, len);
             Reroute::step(&mut self.reroute, len);
-            if let Some(t) = t_bus {
-                self.stage_ns[5] += u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            }
+            filters::add_ns(&mut self.stage_ns[5], t_bus);
             if has_knob_mods {
                 let t_knob = timing.then(std::time::Instant::now);
                 self.follow_knobs(false);
-                if let Some(t) = t_knob {
-                    self.stage_ns[1] += u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                }
+                filters::add_ns(&mut self.stage_ns[1], t_knob);
             }
             self.now = until;
         }
@@ -1431,9 +1432,7 @@ impl Engine {
         }
         let t_end = timing.then(std::time::Instant::now);
         self.end_silent_notes();
-        if let Some(t) = t_end {
-            self.stage_ns[0] += u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        }
+        filters::add_ns(&mut self.stage_ns[0], t_end);
     }
 
     fn dispatch(&mut self, due: queue::Due, work: Work) {
@@ -1567,7 +1566,7 @@ impl Engine {
         self.masks.reset(note.slot());
         // A key played again fades active non-ending voices of that key that say so.
         let live_end = self.live_end.min(self.voices.len());
-        if live_end > 0 {
+        if self.has_repeat_cuts && live_end > 0 {
             let (fade, plan) = (self.fade_frames(), self.plan.clone());
             for i in 0..live_end {
                 let cut = self.voices.get(i).is_some_and(|s| {
@@ -2093,7 +2092,7 @@ mod release_regression {
             max_stack: 4,
         };
         let script = ScriptPlan {
-            program,
+            executable: Executable::bytecode(program),
             callbacks: Callbacks {
                 init: Some(0),
                 ..Callbacks::default()
@@ -2116,7 +2115,6 @@ mod release_regression {
             warp_modes: Vec::new(),
             mod_kinds: Vec::new(),
             knobs: Vec::new(),
-            foreign: None,
             files: None,
             arrays: Vec::new(),
             hears_own_releases: true,

@@ -9,7 +9,7 @@ use morf_kit::{Ink, Shape, Tone, art};
 use morf_kit_controls::s2_glyph;
 use morf_kit_data::S2Icon;
 
-use crate::tokens::{kit, resolve_fill};
+use crate::tokens::{resolve_fill, with_kit};
 
 /// The icons KONTRA's chrome displays.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -192,7 +192,8 @@ impl Icon {
 /// Spectrum 2 glyphs (such as [`Icon::Star`]) switch to their filled pair.
 #[must_use]
 pub fn glyph(ic: Icon, size: f32, ink: Fill, active: bool) -> El {
-    glyph_in(&kit(), ic, size, resolve_fill(&ink), active)
+    let color = resolve_fill(&ink);
+    with_kit(|t| glyph_in(t, ic, size, color, active))
 }
 
 /// [`glyph`] in explicit tokens and an exact colour.
@@ -206,9 +207,13 @@ pub(crate) fn glyph_in(
     if let Some(s2) = ic.to_s2(active) {
         return s2_glyph(t, s2, color, size).shrink(0);
     }
-    let mut t = t.clone();
-    t.color.ink = color;
-    art(&t, ic.shapes(size), (16.0, 16.0), (size, size), false).shrink(0)
+    let shapes = ic.shapes(size);
+    if t.color.ink == color {
+        return art(t, shapes, (16.0, 16.0), (size, size), false).shrink(0);
+    }
+    let mut owned = t.clone();
+    owned.color.ink = color;
+    art(&owned, shapes, (16.0, 16.0), (size, size), false).shrink(0)
 }
 
 #[cfg(test)]

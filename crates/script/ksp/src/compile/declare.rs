@@ -529,21 +529,17 @@ impl<'a> Compiler<'a> {
         if let Some(len) = Builtin::from_name(name).and_then(Builtin::array_len) {
             return Some(len);
         }
-        let v = *self.names.get(&name.to_ascii_lowercase())?;
+        let v = *super::get_ci(&self.names, name)?;
         self.var(v).ok()?.array().map(|(_, len)| len)
     }
 
     pub(super) fn is_declared(&self, name: &str) -> bool {
-        self.names.contains_key(&name.to_ascii_lowercase())
+        super::get_ci(&self.names, name).is_some()
     }
 
     /// The constant a declared name folds to: only a `const`'s value.
     pub(super) fn declared_value(&self, name: &str) -> Option<Value> {
-        match self
-            .vars
-            .get(*self.names.get(&name.to_ascii_lowercase())?)?
-            .home
-        {
+        match self.vars.get(*super::get_ci(&self.names, name)?)?.home {
             Home::Const(value) => Some(value),
             _ => None,
         }

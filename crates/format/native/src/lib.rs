@@ -1,8 +1,8 @@
-//! Native `.kontra` v2 lossless open instrument format reader, writer,
+//! Native `.kontra` open instrument format reader, writer,
 //! bundle container, unpacked creator folder, preflight linter, and IR bridge.
 //!
 //! Supports five interchangeable representations of the same versioned schema:
-//! - **TOML** (human-readable `.kontra`, v1 and v2)
+//! - **TOML** (human-readable `.kontra`, v1 through v3)
 //! - **JSON** (auto-detected when the payload begins with `{`, or via [`parse_json`])
 //! - **Binary envelope** (`b"KTRA\x01\x00"` + length-prefixed payload via [`to_binary`] / [`parse_bytes`])
 //! - **Unpacked Creator Folder** (`*.kontra.d/` via [`folder`])
@@ -24,6 +24,7 @@ pub mod schema;
 pub mod sha256;
 pub mod ui_schema;
 
+mod builder;
 mod graph;
 
 use std::fs::File;
@@ -70,7 +71,7 @@ pub use folder::{LoadedFolder, is_kontra_folder, read_folder, write_folder};
 pub use lint::{LintCode, LintIssue, LintReport, LintSeverity, lint_folder, lint_patch};
 pub use schema::{
     AudioGraphSpec, BINARY_MAGIC, BUNDLE_MAGIC, BalanceSpec, BeatSliceGridSpec, BellSpec,
-    BlendSpec, BreakpointSpec, BreakpointsSpec, BusSpec, ChannelLayoutSpec, ClockSpec,
+    BlendSpec, BreakpointSpec, BreakpointsSpec, BuilderSpec, BusSpec, ChannelLayoutSpec, ClockSpec,
     CrossfadeControlSpec, CrossfadeLawSpec, CrossfadeSpec, CurveSpec, DeltaValueSpec, DetectorSpec,
     DialectSpec, EffectKindSpec, EffectParamSpec, EffectSlotSpec, EffectSpec, EnergyChannelsSpec,
     EnvStageSpec, EnvelopeFollowerSpec, EnvelopeSpec, EqShapeSpec, Exp2Spec, FORMAT_VERSION,
@@ -89,6 +90,8 @@ pub use ui_schema::{
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("native builder: {0}")]
+    Builder(String),
     #[error("could not read native instrument: {0}")]
     Io(#[from] std::io::Error),
     #[error("invalid TOML in .kontra instrument: {0}")]
@@ -184,17 +187,20 @@ pub fn parse_json(text: &str, base: &Path) -> Result<ir::Instrument, Error> {
 
 /// Serializes an [`InstrumentSpec`] to pretty TOML.
 pub fn to_toml(spec: &InstrumentSpec) -> Result<String, Error> {
+    validate_version(spec)?;
     Ok(toml::to_string_pretty(spec)?)
 }
 
 /// Serializes an [`InstrumentSpec`] to pretty JSON.
 pub fn to_json(spec: &InstrumentSpec) -> Result<String, Error> {
+    validate_version(spec)?;
     Ok(serde_json::to_string_pretty(spec)?)
 }
 
 /// Serializes an [`InstrumentSpec`] into KONTRA's compact binary envelope
 /// (`BINARY_MAGIC` + u32 LE payload length + compact JSON payload).
 pub fn to_binary(spec: &InstrumentSpec) -> Result<Vec<u8>, Error> {
+    validate_version(spec)?;
     let payload = serde_json::to_vec(spec)?;
     let len = u32::try_from(payload.len())
         .map_err(|_| Error::Binary("payload exceeds 4 GiB limit".into()))?;
@@ -205,10 +211,20 @@ pub fn to_binary(spec: &InstrumentSpec) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
-pub(crate) fn check_version(spec: InstrumentSpec) -> Result<InstrumentSpec, Error> {
+pub(crate) fn validate_version(spec: &InstrumentSpec) -> Result<(), Error> {
     if spec.version == 0 || spec.version > FORMAT_VERSION {
         return Err(Error::UnsupportedVersion(spec.version));
     }
+    if spec.version < 3 && spec.builder.is_some() {
+        return Err(Error::Builder(
+            "set version = 3 to use authoring rules".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_version(spec: InstrumentSpec) -> Result<InstrumentSpec, Error> {
+    validate_version(&spec)?;
     Ok(spec)
 }
 
@@ -234,9 +250,8 @@ where
         &mut Notes,
     ) -> (usize, Option<&'a AudioHeader>),
 {
-    if spec.version == 0 || spec.version > FORMAT_VERSION {
-        return Err(Error::UnsupportedVersion(spec.version));
-    }
+    let resolved = builder::resolve(spec)?;
+    let spec = resolved.as_ref();
     let mut pool = SamplePool::new();
     let mut notes = Notes::default();
     let mut next_zone_id = 0u32;
@@ -775,6 +790,7 @@ pub fn from_ir_with_report(
                 .map(|s| ((s.offset > 0).then_some(s.offset), s.len))
                 .unwrap_or((None, None));
             zones.push(ZoneSpec {
+                tags: Default::default(),
                 id: Some(z.id),
                 sample,
                 sample_offset,
@@ -1169,7 +1185,8 @@ pub fn from_ir_with_report(
 
     Ok((
         InstrumentSpec {
-            version: FORMAT_VERSION,
+            version: schema::DATA_VERSION,
+            builder: None,
             name: instrument.name.clone(),
             metadata: None,
             ui: None,
@@ -1247,6 +1264,7 @@ fn to_format_error(path: &Path, err: Error) -> FormatError {
         Error::Toml(e) => FormatError::malformed(path, "toml", e.to_string()),
         Error::TomlWrite(e) => FormatError::malformed(path, "toml", e.to_string()),
         Error::Json(e) => FormatError::malformed(path, "json", e.to_string()),
+        Error::Builder(detail) => FormatError::malformed(path, "native builder", detail),
         Error::Binary(detail) => FormatError::malformed(path, "binary", detail),
         Error::Bundle(detail) => FormatError::malformed(path, "bundle", detail),
         Error::UnsupportedVersion(ver) => FormatError::unsupported(

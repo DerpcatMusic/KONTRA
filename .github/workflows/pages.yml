@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [main]
     paths: ['website/**', '.github/workflows/pages.yml']
+  # The tag is published after the push build. Rebuild from the published release.
+  workflow_run:
+    workflows: [Release]
+    branches: [main]
+    types: [completed]
   workflow_dispatch:
 permissions:
   contents: read
@@ -14,6 +19,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   build:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ${{ vars.RUNNER_OSS_LINUX || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -27,6 +33,7 @@ jobs:
           python3 website/check.py
           node website/test-releases.cjs
           python3 website/test_build_site.py
+          python3 website/test_update_feed.py
       - name: Build site
         run: python3 website/build_site.py "$RUNNER_TEMP/kontra-site"
       - name: Check built site
@@ -38,6 +45,24 @@ jobs:
           cargo install cargo-about --version 0.9.2 --features cli --locked
           python3 tools/licenses.py --output "$RUNNER_TEMP/kontra-site/licenses"
           cp LICENSE THIRD_PARTY.md "$RUNNER_TEMP/kontra-site/"
+      - name: Stage the latest published KONTRA update
+        if: github.repository == 'DerpcatMusic/KONTRA' && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KONTRA_UPDATE_PUBLIC_KEY: ${{ vars.KONTRA_UPDATE_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          dir=$(mktemp -d "$RUNNER_TEMP/kontra-update.XXXXXX")
+          gh release view --json tagName,assets > "$dir/release.json"
+          tag=$(jq -er '.tagName | select(test("^v[0-9]+[.][0-9]+[.][0-9]+$"))' "$dir/release.json")
+          if jq -e 'any(.assets[]; .name == "KONTRA-update.json")' "$dir/release.json" >/dev/null; then
+            gh release download "$tag" --pattern KONTRA-update.json --dir "$dir"
+            if jq -e 'has("signature")' "$dir/KONTRA-update.json" >/dev/null; then
+              gh release download "$tag" --dir "$dir" --pattern KONTRA-linux-x86_64.zip \
+                --pattern KONTRA-macos-universal.pkg --pattern KONTRA-windows-x86_64.zip
+            fi
+          fi
+          python3 website/update_feed.py "${tag#v}" "$dir" --site "$RUNNER_TEMP/kontra-site"
       - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
         if: github.event_name != 'pull_request'
         with:

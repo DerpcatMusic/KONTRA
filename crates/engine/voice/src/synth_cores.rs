@@ -86,13 +86,15 @@ impl SynthWorkBuf {
 
     #[inline(always)]
     pub fn next_rand(&mut self) -> f32 {
-        let s = self
-            .seed
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1);
-        self.seed = s;
-        ((s >> 40) as u32) as f32 * (1.0 / 8_388_608.0) - 1.0
+        next_noise(&mut self.seed)
     }
+}
+
+/// White noise in -1..1 from a linear congruential `seed`.
+#[inline(always)]
+pub(crate) fn next_noise(seed: &mut u64) -> f32 {
+    *seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+    ((*seed >> 40) as u32) as f32 * (1.0 / 8_388_608.0) - 1.0
 }
 
 pub(crate) struct RenderCtx<'a> {

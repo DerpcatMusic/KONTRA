@@ -4,9 +4,9 @@
 
 use kontra_stream::{Decoded, Mix, StreamClient};
 use kontra_voice::{
-    BeatMachineSpec, BeatSlice, HookCtx, HookState, Region, SourceHookFn, SourceModeSpec,
-    TimeMachine1Spec, TimeMachine2Spec, TimeMachineProSpec, ToneMachineSpec, VintageDacSpec,
-    VintageModel, Voice,
+    BeatMachineSpec, BeatSlice, HookCtx, HookState, Region, SampleInterpolation, SourceHookFn,
+    SourceModeSpec, TimeMachine1Spec, TimeMachine2Spec, TimeMachineProSpec, ToneMachineSpec,
+    VintageDacSpec, VintageModel, Voice,
 };
 
 const PI: f64 = std::f64::consts::PI;
@@ -59,6 +59,7 @@ pub const BEAT_SLICE_SLOT: i8 = -3;
 /// `(BEAT_SLICE_END_SLOT, end_frame_u32, slice_count_i32)`.
 pub const BEAT_SLICE_END_SLOT: i8 = -4;
 
+pub const META_STANDARD_LAGRANGE: u32 = kontra_ir::held_key("SRC_META_STANDARD_LAGRANGE");
 pub const META_SAVED_SPEED: u32 = kontra_ir::held_key("SRC_META_SAVED_SPEED");
 pub const META_TM2_GRAIN_MS: u32 = kontra_ir::held_key("SRC_META_TM2_GRAIN_MS");
 pub const META_TM2_TRANSIENT_COPY: u32 = kontra_ir::held_key("SRC_META_TM2_TRANSIENT_COPY");
@@ -269,6 +270,8 @@ pub struct SourceConfig {
     pub hqi: HqiMode,
     /// Whether an explicit interpolation quality mode was configured for standard/streaming playback.
     pub hqi_explicit: bool,
+    /// Source law for Standard only. The visible quality value remains zero.
+    pub standard_lagrange: bool,
     pub legato: bool,
     pub keep_formants: bool,
     pub smooth: f32,
@@ -303,6 +306,7 @@ impl Default for SourceConfig {
             mode: SourceMode::Plain,
             hqi: HqiMode::Standard,
             hqi_explicit: false,
+            standard_lagrange: false,
             legato: false,
             keep_formants: false,
             smooth: 0.5,
@@ -354,6 +358,7 @@ impl SourceConfig {
             }
             if slot == SOURCE_META_SLOT {
                 match key {
+                    META_STANDARD_LAGRANGE => cfg.standard_lagrange = val != 0,
                     META_SAVED_SPEED => {
                         let s = f64::from(val) / 1_000_000.0;
                         if s.is_finite() && s > 0.0 {
@@ -425,6 +430,7 @@ fn unpack_config(f: &[f32; 20], u: &[u64; 3]) -> (SourceConfig, bool) {
         mode: SourceMode::from_id((flags & 0xff) as i32),
         hqi: HqiMode::from_id(((flags >> 8) & 0xff) as i32),
         hqi_explicit: (flags & (1 << 27)) != 0,
+        standard_lagrange: false, // Standard runs on the voice, outside this hook.
         s1200_filter: VintageFilter::from_id(((flags >> 16) & 0xff) as i32),
         legato: (flags & (1 << 24)) != 0,
         keep_formants: (flags & (1 << 25)) != 0,
@@ -550,8 +556,8 @@ fn decode_beat_slices_from_held(
 }
 
 /// Attaches or updates `cfg` on a `Voice` (routes specialized modes to `Voice`'s
-/// pre-allocated zero-RT-alloc `SourceModeEngine`, and explicit HQI on `Plain`/`Dfd`
-/// to `render_sampler_hqi`).
+/// pre-allocated `SourceModeEngine`, Standard to the voice's native window,
+/// and High/Perfect to `render_sampler_hqi`).
 pub fn apply_to_voice(voice: &mut Voice, cfg: SourceConfig) {
     apply_to_voice_ex(voice, cfg, 0, cfg.slice_frames, &[], 120.0, false);
 }
@@ -568,8 +574,15 @@ fn apply_to_voice_ex(
 ) {
     let out_rate = cfg.out_rate.max(8_000.0).round() as u32;
     if cfg.mode.uses_custom_dsp() {
-        voice.set_linear_interp(false);
+        voice.set_sample_interpolation(SampleInterpolation::Native);
         voice.set_source_hook(None);
+        let apply_spec = |voice: &mut Voice, spec: &SourceModeSpec| {
+            if live_update {
+                voice.update_source_mode(Some(spec));
+            } else {
+                voice.configure_source_mode(Some(spec));
+            }
+        };
         match cfg.mode {
             SourceMode::BeatMachine => {
                 let smooth_min_ms = cfg.smooth.clamp(0.0, 1.0) * 4.0;
@@ -599,19 +612,15 @@ fn apply_to_voice_ex(
                     voice.configure_beat_machine(&bm);
                 }
             }
-            SourceMode::Tm1 => {
-                let spec = SourceModeSpec::TimeMachine1(TimeMachine1Spec {
+            SourceMode::Tm1 => apply_spec(
+                voice,
+                &SourceModeSpec::TimeMachine1(TimeMachine1Spec {
                     speed: cfg.speed_scale,
                     grain_ms: 12.0 + cfg.grain_length.clamp(0.0, 1.0) * 80.0,
                     smooth: cfg.smooth.clamp(0.0, 1.0),
                     out_rate,
-                });
-                if live_update {
-                    voice.update_source_mode(Some(&spec));
-                } else {
-                    voice.configure_source_mode(Some(&spec));
-                }
-            }
+                }),
+            ),
             SourceMode::Tm2 => {
                 let grain_ms = match cfg.tm2_grain_ms {
                     Some(saved_ms) => {
@@ -625,77 +634,63 @@ fn apply_to_voice_ex(
                     }
                 };
                 let transient_copy = cfg.tm2_transient_copy.unwrap_or(cfg.transient_size > 0.01);
-                let spec = SourceModeSpec::TimeMachine2(TimeMachine2Spec {
-                    speed: cfg.speed_scale,
-                    grain_ms: grain_ms.clamp(4.0, 160.0),
-                    transient_copy,
-                    out_rate,
-                });
-                if live_update {
-                    voice.update_source_mode(Some(&spec));
-                } else {
-                    voice.configure_source_mode(Some(&spec));
-                }
+                apply_spec(
+                    voice,
+                    &SourceModeSpec::TimeMachine2(TimeMachine2Spec {
+                        speed: cfg.speed_scale,
+                        grain_ms: grain_ms.clamp(4.0, 160.0),
+                        transient_copy,
+                        out_rate,
+                    }),
+                );
             }
             SourceMode::TmPro => {
-                let spec = SourceModeSpec::TimeMachinePro(TimeMachineProSpec {
-                    speed: cfg.speed_scale,
-                    keep_formants: cfg.keep_formants,
-                    formant_shift: (cfg.formant_shift.clamp(0.0, 1.0) - 0.5) * 4.0,
-                    envelope_order: cfg.envelope_order.clamp(0.0, 1.0),
-                    out_rate,
-                });
-                if live_update {
-                    voice.update_source_mode(Some(&spec));
-                } else {
-                    voice.configure_source_mode(Some(&spec));
-                }
+                apply_spec(
+                    voice,
+                    &SourceModeSpec::TimeMachinePro(TimeMachineProSpec {
+                        speed: cfg.speed_scale,
+                        keep_formants: cfg.keep_formants,
+                        formant_shift: (cfg.formant_shift.clamp(0.0, 1.0) - 0.5) * 4.0,
+                        envelope_order: cfg.envelope_order.clamp(0.0, 1.0),
+                        out_rate,
+                    }),
+                );
                 if let Some(eng) = voice.source_mode_engine_mut() {
                     eng.set_tmpro_hq(cfg.tmpro_hq);
                 }
             }
-            SourceMode::ToneMachine => {
-                let spec = SourceModeSpec::ToneMachine(ToneMachineSpec {
+            SourceMode::ToneMachine => apply_spec(
+                voice,
+                &SourceModeSpec::ToneMachine(ToneMachineSpec {
                     speed: cfg.speed_scale,
                     formant: (cfg.formant.clamp(0.0, 1.0) - 0.5) * 4.0,
                     smooth: cfg.smooth.clamp(0.0, 1.0),
                     dc_filter: cfg.tone_dc_filter,
                     out_rate,
-                });
-                if live_update {
-                    voice.update_source_mode(Some(&spec));
-                } else {
-                    voice.configure_source_mode(Some(&spec));
-                }
-            }
-            SourceMode::S1200 => {
-                let spec = SourceModeSpec::Vintage(VintageDacSpec {
+                }),
+            ),
+            SourceMode::S1200 => apply_spec(
+                voice,
+                &SourceModeSpec::Vintage(VintageDacSpec {
                     model: VintageModel::S1200,
                     filter_mode: cfg.s1200_filter as u8,
                     out_rate,
-                });
-                if live_update {
-                    voice.update_source_mode(Some(&spec));
-                } else {
-                    voice.configure_source_mode(Some(&spec));
-                }
-            }
+                }),
+            ),
             SourceMode::Mp60 => {
                 let filter_mode = if cfg.s1200_filter == VintageFilter::None {
                     5
                 } else {
                     cfg.s1200_filter as u8
                 };
-                let spec = SourceModeSpec::Vintage(VintageDacSpec {
-                    model: VintageModel::Mp60,
-                    filter_mode,
-                    out_rate,
-                });
-                if live_update {
-                    voice.update_source_mode(Some(&spec));
-                } else {
-                    voice.configure_source_mode(Some(&spec));
-                }
+                apply_spec(
+                    voice,
+                    &SourceModeSpec::Vintage(VintageDacSpec {
+                        model: VintageModel::Mp60,
+                        filter_mode,
+                        out_rate,
+                    }),
+                );
             }
             SourceMode::Plain | SourceMode::Dfd | SourceMode::Wavetable => {}
         }
@@ -704,20 +699,22 @@ fn apply_to_voice_ex(
 
     voice.configure_source_mode(None);
     if !cfg.hqi_explicit {
-        voice.set_linear_interp(false);
+        voice.set_sample_interpolation(SampleInterpolation::Native);
         voice.set_source_hook(None);
         return;
     }
-    // `Plain` / `Dfd` with `HqiMode::Standard` runs natively on `Voice`'s
-    // 2-point linear interpolator (keeping `Voice.ahead` cache, unity
-    // straight-through fast path, and SIMD resampling). `High` (4-pt Hermite)
-    // and `Perfect` (8-pt Lanczos-4 sinc) stay on `render_sampler_hqi`.
+    // Standard keeps the native cursor, loop crossfades and decode cache.
+    // Higher qualities use the separate HQI hook.
     if matches!(cfg.mode, SourceMode::Plain | SourceMode::Dfd) && cfg.hqi == HqiMode::Standard {
-        voice.set_linear_interp(true);
+        voice.set_sample_interpolation(if cfg.standard_lagrange {
+            SampleInterpolation::Lagrange
+        } else {
+            SampleInterpolation::Linear
+        });
         voice.set_source_hook(None);
         return;
     }
-    voice.set_linear_interp(false);
+    voice.set_sample_interpolation(SampleInterpolation::Native);
     if let Some((_, f, u)) = voice.source_hook_mut() {
         let init = (u[2] & (1 << 26)) != 0;
         write_cfg(&cfg, f, u, init);
@@ -796,6 +793,16 @@ pub fn attach_group_mode_with_mods(
     base_reverse: bool,
     deltas: SourceModDeltas,
 ) {
+    if held.is_empty() && !deltas.has_grain_speed && !deltas.has_play_direction {
+        if voice.is_source_mode_active() {
+            voice.configure_source_mode(None);
+        }
+        if voice.source_hook().is_some() {
+            voice.set_source_hook(None);
+        }
+        voice.set_sample_interpolation(SampleInterpolation::Native);
+        return;
+    }
     let slice_frames = region_end.saturating_sub(region_start);
     let mut cfg = SourceConfig::for_slot(rate as f32, slice_frames, held, player);
     cfg.formant_shift = (cfg.formant_shift + deltas.formant_shift).clamp(0.0, 1.0);
@@ -961,8 +968,8 @@ fn read_perfect_sinc(buf: &[[f32; 2]], x: f64, step: f64) -> [f32; 2] {
     [sum_l, sum_r]
 }
 
-/// Standard/streaming sampler playback with selectable interpolation quality:
-/// `Standard` = 2-pt Linear, `High` = 4-pt Cubic Hermite, `Perfect` = 8-pt Windowed Sinc.
+/// HQI hook for High (Hermite) and Perfect (windowed sinc).
+/// Standard normally uses the voice window with the source's selected law.
 #[allow(clippy::too_many_arguments)]
 fn render_sampler_hqi(
     cfg: &SourceConfig,

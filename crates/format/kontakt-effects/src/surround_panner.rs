@@ -2,7 +2,7 @@
 
 use kontra_ir as ir;
 
-use crate::module::{Cursor, KNOBS, MixMode, Module, UNIT_LAW, ids, knob_row};
+use crate::module::{Cursor, KNOBS, MixMode, Module, ids};
 
 /// True dB per Kontakt dB (`2^(dB/6)` -> `20 * log10(2) / 6`).
 const KONTAKT_DB: f32 = 20.0 * std::f32::consts::LOG10_2 / 6.0;
@@ -163,16 +163,20 @@ pub fn slot_type() -> ir::SlotType {
 /// KSP `$ENGINE_PAR_SP_*` knob laws (`fx_other.tsv` + `k-effects-batch-a.md`).
 #[must_use]
 pub fn rows() -> Vec<(&'static str, ir::KnobTarget, ir::Law)> {
-    let lin = |lo, hi| ir::Law::Linear { lo, hi };
-    vec![
-        knob_row("$ENGINE_PAR_SP_LFE_VOLUME", 0, lin(-36.0, 36.0)),
-        knob_row("$ENGINE_PAR_SP_SIZE", 1, lin(0.1, 1.0)),
-        knob_row("$ENGINE_PAR_SP_DIVERGENCE", 2, UNIT_LAW),
-        knob_row("$ENGINE_PAR_SP_OFFSET_DISTANCE", 3, UNIT_LAW),
-        knob_row("$ENGINE_PAR_SP_OFFSET_AZIMUTH", 4, lin(-1.0, 1.0)),
-        knob_row("$ENGINE_PAR_SP_OFFSET_X", 5, lin(-1.0, 1.0)),
-        knob_row("$ENGINE_PAR_SP_OFFSET_Y", 6, lin(-1.0, 1.0)),
-    ]
+    const fn lin(lo: f32, hi: f32) -> ir::Law {
+        ir::Law::Linear { lo, hi }
+    }
+    crate::knob_rows!(
+        "SP_";
+        0 => LFE_VOLUME: (lin(-36.0, 36.0)),
+        1 => SIZE: (lin(0.1, 1.0)),
+        2 => DIVERGENCE: unit,
+        3 => OFFSET_DISTANCE: unit,
+        4 => OFFSET_AZIMUTH: (lin(-1.0, 1.0)),
+        5 => OFFSET_X: (lin(-1.0, 1.0)),
+        6 => OFFSET_Y: (lin(-1.0, 1.0)),
+    )
+    .into()
 }
 
 #[cfg(test)]

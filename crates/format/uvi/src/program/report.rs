@@ -77,14 +77,6 @@ impl<L: Library> Translator<'_, '_, L> {
             let dest = connection.attribute("Destination").unwrap_or_default();
             let source = connection.attribute("Source").unwrap_or_default();
             let node = source_node(self.program, connection);
-            if node.is_some_and(|n| n.has_tag_name("VoiceModulator") && !flag(n, "Bypass")) {
-                self.notes.add(
-                    routing::impact(self.program, connection),
-                    "VoiceModulator requires a deterministic voice index",
-                    dest,
-                );
-                continue;
-            }
             let envelope = node.is_some_and(|n| {
                 n.has_tag_name("DAHDSR")
                     || n.has_tag_name("AHD")

@@ -21,7 +21,8 @@ impl<L: Library> Translator<'_, '_, L> {
                 && c.attribute("Destination") == Some("Gain")
                 && num(*c, "Ratio", 0.0).is_ok_and(|r| r != 0.0)
                 && !flag(*c, "Bypass")
-                && source_node(self.program, *c).is_some_and(is_amp_env)
+                && source_node(self.program, *c)
+                    .is_some_and(|n| is_amp_env(n) && !flag(n, "Bypass"))
         }) else {
             return Ok(None);
         };
@@ -29,10 +30,8 @@ impl<L: Library> Translator<'_, '_, L> {
             return Ok(None);
         };
         let source = connection.attribute("Source").unwrap_or_default();
-        self.envelopes
-            .entry(env.id())
-            .or_default()
-            .push((self.out.groups.len(), -1));
+        self.slots
+            .insert((self.out.groups.len(), env.id(), Slot::Amp), 0);
         let ratio = num(connection, "Ratio", 1.0)?;
         let depth = ratio.abs().clamp(0.0, 1.0) as f32;
         let floor = (1.0 - depth).max(0.0);
@@ -146,16 +145,25 @@ impl<L: Library> Translator<'_, '_, L> {
                 .and_then(|s| s.rsplit('/').next())
                 .unwrap_or_default()
                 .into();
-            let scope = if owner.has_tag_name("SamplePlayer") {
+            let player = owner.has_tag_name("SamplePlayer");
+            let scope = if player {
                 owner.ancestors().find(|n| n.has_tag_name("Keygroup"))
             } else {
                 Some(owner)
             };
-            let groups: Vec<usize> = scope
+            let groups = scope
                 .iter()
                 .flat_map(|n| n.descendants())
-                .filter_map(|n| self.made.get(&n.id()).copied())
-                .collect();
+                .filter_map(|n| self.made.get(&n.id()))
+                // SamplePlayer zones stay in the first group. Its pitch
+                // connection must not leak into sibling generators.
+                .flat_map(|range| {
+                    if player {
+                        range.start..range.start + 1
+                    } else {
+                        range.clone()
+                    }
+                });
             for group in groups {
                 let Some(g) = self.out.groups.get_mut(group) else {
                     continue;
@@ -368,6 +376,9 @@ pub(super) fn reach(
         }
         s if s.starts_with('$') => {
             let node = source_node(program, connection)?;
+            if flag(node, "Bypass") {
+                return None;
+            }
             match node.tag_name().name() {
                 "AHD" if sign > 0.0 => Route::timed(Timed::Envelope(ahd(node)?), ratio),
                 "AttackDecayEnv" if sign > 0.0 => {
@@ -448,10 +459,11 @@ pub(super) fn reach(
                         ratio,
                     }
                 }
-                // Source has no per-note voice ordinal or step count. Zone
-                // round robin only selects samples. Leave this connection
-                // uncarried so the report names the missing modulation.
-                "VoiceModulator" => return None,
+                "VoiceModulator" => {
+                    let steps = num(node, "NumSteps", 8.0).ok()?.round().clamp(1.0, 16.0) as u8;
+                    let legato = flag(node, "Legato");
+                    Route::fixed(ir::Source::VoiceStep { steps, legato }, ratio * sign)
+                }
                 "AHD" | "AttackDecayEnv" | "DAHDSR" | "AnalogADSR" | "MultiEnvelope"
                 | "DataEnvelope" | "StepEnvelope" => return None,
                 _ => {
@@ -550,6 +562,7 @@ pub(super) fn factor(mut r: Route, connection: Node) -> Option<Route> {
 /// Which copy of a modulator a group holds ([`Slots`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Slot {
+    Amp,
     Envelope,
     Lfo,
     Rise,
@@ -1099,6 +1112,7 @@ pub(super) fn script_route<'a, 'input>(
     let owner = connection.parent()?.parent()?;
     let source = source_node(program, connection)?;
     (owners.iter().any(|tag| owner.has_tag_name(*tag))
-        && source.has_tag_name("ScriptEventModulation"))
+        && source.has_tag_name("ScriptEventModulation")
+        && !flag(source, "Bypass"))
     .then_some((owner, source))
 }

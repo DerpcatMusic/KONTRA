@@ -12,161 +12,15 @@
 
 use std::sync::Arc;
 
-use kontra_dsp::core::eq::{
-    Bell, Biquad, Side, bell, process_cascade, process_cascade_batch_4, process_cascade_batch_8,
-    shelf,
-};
-use kontra_dsp::core::{high_pass, low_pass};
 use kontra_dsp::delay::{Comb, line_frames};
 use kontra_dsp::drive::{Clipper, ColorSat, Core, Crush, Outer, Overdrive};
 use kontra_dsp::dynamics::{Compressor, Transient};
-use kontra_dsp::filter::{
-    Cascade, Clocked, ClockedShape, Formant, PassBank, PassBankSettings, SpectralMorph, Svf, Wah,
-};
+use kontra_dsp::filter::{Cascade, Clocked, ClockedShape, Formant, SpectralMorph, Svf, Wah};
 use kontra_effects::processors::{
     cascade, clipper, color_sat, compressor, reduction, shaper, spectral_morph, transient, voicing,
     wah,
 };
-use kontra_effects::summed::{shape, vowels};
-
-fn eq_band(b: &ir::Bell, rate: u32) -> Biquad {
-    match b.shape {
-        ir::Shape::Peak => bell(
-            Bell {
-                hz: b.hz,
-                q: b.q,
-                gain_db: b.gain_db,
-            },
-            rate,
-        ),
-        ir::Shape::LowShelf => shelf(b.hz, b.gain_db, b.q, Side::Low, rate),
-        ir::Shape::HighShelf => shelf(b.hz, b.gain_db, b.q, Side::High, rate),
-        ir::Shape::HighPass => high_pass(b.hz, b.q, rate),
-        ir::Shape::LowPass => low_pass(b.hz, b.q, rate),
-    }
-}
-
-fn eq_pass_settings(hp_hz: Option<f32>, lp_hz: Option<f32>) -> PassBankSettings {
-    PassBankSettings {
-        hp_on: hp_hz.is_some(),
-        hp_hz: hp_hz.unwrap_or(20.0),
-        lp_on: lp_hz.is_some(),
-        lp_hz: lp_hz.unwrap_or(20_000.0),
-    }
-}
-
-/// Fast per-voice 4-band stereo EQ + optional console pass-filter bank.
-/// Routes active bands through `kontra_dsp::core::eq::process_cascade`,
-/// skipping flat 0 dB bands in O(1) and fusing multi-band cascades into one pass.
-#[derive(Clone)]
-pub struct FastVoiceEq {
-    biquads: [Biquad; 4],
-    bells: [ir::Bell; 4],
-    pass: PassBank,
-    pass_cfg: PassBankSettings,
-    rate: u32,
-}
-
-impl FastVoiceEq {
-    fn new(bells: [ir::Bell; 4], rate: u32) -> Self {
-        Self::with_pass(bells, None, None, rate)
-    }
-
-    fn with_pass(bells: [ir::Bell; 4], hp_hz: Option<f32>, lp_hz: Option<f32>, rate: u32) -> Self {
-        let pass_cfg = eq_pass_settings(hp_hz, lp_hz);
-        Self {
-            biquads: bells.map(|b| eq_band(&b, rate)),
-            bells,
-            pass: PassBank::new(pass_cfg, rate),
-            pass_cfg,
-            rate,
-        }
-    }
-
-    fn retune(&mut self, bells: [ir::Bell; 4], rate: u32) {
-        self.retune_pass(bells, None, None, rate);
-    }
-
-    fn retune_pass(
-        &mut self,
-        bells: [ir::Bell; 4],
-        hp_hz: Option<f32>,
-        lp_hz: Option<f32>,
-        rate: u32,
-    ) {
-        let next_pass = eq_pass_settings(hp_hz, lp_hz);
-        if self.bells == bells && self.pass_cfg == next_pass && self.rate == rate {
-            return;
-        }
-        for ((f, prev), &next) in self.biquads.iter_mut().zip(&mut self.bells).zip(&bells) {
-            if *prev != next || self.rate != rate {
-                f.retune(&eq_band(&next, rate));
-                *prev = next;
-            }
-        }
-        if self.rate != rate {
-            self.pass = PassBank::new(next_pass, rate);
-        } else if self.pass_cfg != next_pass {
-            self.pass.set(next_pass);
-        }
-        self.pass_cfg = next_pass;
-        self.rate = rate;
-    }
-
-    #[inline]
-    fn process(&mut self, io: &mut [[f32; 2]]) {
-        if self.pass_cfg.hp_on || self.pass_cfg.lp_on {
-            self.pass.process(io);
-        }
-        process_cascade(&mut self.biquads, io);
-    }
-
-    /// Processes 4 stereo voices in lockstep through their 4-band EQ cascades
-    /// using AVX2/AVX-512 SoA vectorization.
-    #[inline]
-    pub fn process_4_batch(mut eqs: [&mut Self; 4], mut io: [&mut [[f32; 2]]; 4]) {
-        for (eq, buf) in eqs.iter_mut().zip(io.iter_mut()) {
-            if eq.pass_cfg.hp_on || eq.pass_cfg.lp_on {
-                eq.pass.process(buf);
-            }
-        }
-        let [e0, e1, e2, e3] = eqs;
-        process_cascade_batch_4(
-            [
-                &mut e0.biquads,
-                &mut e1.biquads,
-                &mut e2.biquads,
-                &mut e3.biquads,
-            ],
-            io,
-        );
-    }
-
-    /// Processes 8 stereo voices in lockstep through their 4-band EQ cascades
-    /// using AVX-512 2×`__m512d` SoA vectorization.
-    #[inline]
-    pub fn process_8_batch(mut eqs: [&mut Self; 8], mut io: [&mut [[f32; 2]]; 8]) {
-        for (eq, buf) in eqs.iter_mut().zip(io.iter_mut()) {
-            if eq.pass_cfg.hp_on || eq.pass_cfg.lp_on {
-                eq.pass.process(buf);
-            }
-        }
-        let [e0, e1, e2, e3, e4, e5, e6, e7] = eqs;
-        process_cascade_batch_8(
-            [
-                &mut e0.biquads,
-                &mut e1.biquads,
-                &mut e2.biquads,
-                &mut e3.biquads,
-                &mut e4.biquads,
-                &mut e5.biquads,
-                &mut e6.biquads,
-                &mut e7.biquads,
-            ],
-            io,
-        );
-    }
-}
+use kontra_effects::summed::{VoiceEq, shape, vowels};
 use kontra_ir as ir;
 use kontra_plan::route_depth;
 
@@ -196,9 +50,19 @@ pub struct Unit {
     /// A drive unit's settings now and at the next refresh, `left` frames
     /// away; it steps between them every [`TICK`] frames.
     pub ramp: Option<Ramp>,
-    /// The effect settings the unit last took, when no ramp moved it since:
+    /// The last settings the unit took when no ramp moved it since:
     /// the same again changes nothing, so a refresh skips it.
-    pub tuned: Option<ir::EffectKind>,
+    pub tuned: Option<Tuned>,
+}
+
+/// Compact cache of the last parameters applied to a [`Unit`].
+#[derive(Clone)]
+pub enum Tuned {
+    Filter(f32, [f32; 3]),
+    Clocked([f32; 2]),
+    Comb(f32, f32),
+    Eq([ir::Bell; 4], Option<(Option<f32>, Option<f32>)>),
+    Effect(ir::EffectKind),
 }
 
 #[derive(Clone)]
@@ -219,7 +83,7 @@ pub enum Kind {
     Filter(Svf),
     Cascade(Cascade),
     Clocked(Clocked),
-    Eq(FastVoiceEq),
+    Eq(VoiceEq),
     Formant(Formant),
     Wah(Wah),
     SpectralMorph(SpectralMorph),
@@ -315,12 +179,12 @@ fn unit(kind: &ir::EffectKind, rate: u32) -> Option<(Kind, Outer)> {
             };
             Kind::Clocked(Clocked::new(shape, [c.cutoff, c.resonance], rate))
         }
-        ir::EffectKind::Eq(bells) => Kind::Eq(FastVoiceEq::new(*bells, rate)),
+        ir::EffectKind::Eq(bells) => Kind::Eq(VoiceEq::new(*bells, rate)),
         ir::EffectKind::EqPass {
             bands,
             hp_hz,
             lp_hz,
-        } => Kind::Eq(FastVoiceEq::with_pass(*bands, *hp_hz, *lp_hz, rate)),
+        } => Kind::Eq(VoiceEq::with_pass(*bands, *hp_hz, *lp_hz, rate)),
         ir::EffectKind::Formant(f) => Kind::Formant(Formant::new(vowels(*f), rate)),
         ir::EffectKind::Wah(w) => Kind::Wah(Wah::new(wah(*w), rate)),
         ir::EffectKind::SpectralMorph(m) => {
@@ -356,7 +220,7 @@ fn is_group_invariant_leaf(source: ir::Source) -> bool {
 }
 
 #[inline]
-fn is_group_invariant_source(group: &kontra_plan::Group, source: ir::Source) -> bool {
+pub(crate) fn is_group_invariant_source(group: &kontra_plan::Group, source: ir::Source) -> bool {
     match source {
         ir::Source::Shaped(id) => group
             .shapers
@@ -508,41 +372,6 @@ pub fn single_lp_simd_stages(rack: &[Unit], inserts: &[Option<ir::Effect>], amp_
     }
 }
 
-/// Returns `true` when `rack` is a single pre-amp, non-bypassed, non-ramping
-/// `Kind::Filter` eligible for 4-wide SIMD LP2/LP4 batching.
-#[must_use]
-#[inline]
-pub fn is_single_lp2_simd_filter(
-    rack: &[Unit],
-    inserts: &[Option<ir::Effect>],
-    amp_split: u8,
-) -> bool {
-    single_lp_simd_stages(rack, inserts, amp_split) != 0
-}
-
-/// Returns `Some(&mut Svf)` when `rack` satisfies [`is_single_lp2_simd_filter`].
-#[inline]
-pub fn single_lp2_simd_filter<'a>(
-    rack: &'a mut [Unit],
-    inserts: &[Option<ir::Effect>],
-    amp_split: u8,
-) -> Option<&'a mut Svf> {
-    let [u] = rack else { return None };
-    if u.insert >= amp_split || u.ramp.is_some() {
-        return None;
-    }
-    let e = inserts
-        .get(usize::from(u.insert))
-        .and_then(Option::as_ref)?;
-    if e.bypass {
-        return None;
-    }
-    match &mut u.kind {
-        Kind::Filter(svf) if svf.is_lp2_simd_eligible() => Some(svf),
-        _ => None,
-    }
-}
-
 /// Runs a voice's rack on `io` (before its envelope and gain), skipping
 /// inserts a script has bypassed; a drive effect's output and dry levels
 /// follow it, `spare` holding the dry (filters' fold into the matrix).
@@ -675,17 +504,325 @@ pub fn process(
 }
 
 #[inline]
-fn drive(
-    io: &mut [[f32; 2]],
-    spare: &mut [[f32; 2]],
-    e: &ir::Effect,
-    f: impl FnOnce(&mut [[f32; 2]]),
-) {
-    let mut dry = spare.get_mut(..io.len()).filter(|_| e.dry != 0.0);
-    if let Some(dry) = &mut dry {
-        dry.copy_from_slice(io);
+pub fn apply_matrix_buf(io: &mut [[f32; 2]], e: &ir::Effect) {
+    let [[ll, lr], [rl, rr]] = kontra_effects::matrix::matrix(e);
+    if lr == 0.0 && rl == 0.0 {
+        if ll != 1.0 || rr != 1.0 {
+            for f in io.iter_mut() {
+                f[0] = f[0].algebraic_mul(ll);
+                f[1] = f[1].algebraic_mul(rr);
+            }
+        }
+    } else {
+        for [l, r] in io.iter_mut() {
+            let (in_l, in_r) = (*l, *r);
+            *l = ll.algebraic_mul(in_l).algebraic_add(lr.algebraic_mul(in_r));
+            *r = rl.algebraic_mul(in_l).algebraic_add(rr.algebraic_mul(in_r));
+        }
     }
-    f(io);
+}
+
+pub const MAX_BATCH_STAGES: usize = 4;
+const MAX_BATCH_BUCKETS: usize = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StageTag {
+    Lp2,
+    Lp4,
+    SvfFull1,
+    SvfFull2,
+    OnePole,
+    Huovilainen,
+    ZeroDelay,
+    SallenKey,
+    ArLp,
+    Eq,
+    Overdrive(usize),
+    Shaper(u8),
+    Matrix,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BatchMode {
+    PostOrCommuted,
+    PreAmpExact,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct BatchSig {
+    pub mode: BatchMode,
+    pub len: u8,
+    pub stages: [StageTag; MAX_BATCH_STAGES],
+}
+
+#[derive(Clone, Copy)]
+pub struct VoiceBatchPlan {
+    pub sig: BatchSig,
+    pub unit_idx: [u8; MAX_BATCH_STAGES],
+}
+
+#[derive(Clone, Copy)]
+struct BatchBucket {
+    sig: BatchSig,
+    voices: [usize; 8],
+    unit_idx: [[u8; MAX_BATCH_STAGES]; 8],
+    count: usize,
+}
+
+impl BatchBucket {
+    const EMPTY: Self = Self {
+        sig: BatchSig {
+            mode: BatchMode::PostOrCommuted,
+            len: 0,
+            stages: [StageTag::Lp2; MAX_BATCH_STAGES],
+        },
+        voices: [0; 8],
+        unit_idx: [[0; MAX_BATCH_STAGES]; 8],
+        count: 0,
+    };
+}
+
+pub enum PushOutcome {
+    Queued,
+    Overflow,
+    Full([usize; 8], [[u8; MAX_BATCH_STAGES]; 8], BatchSig),
+}
+
+pub struct BatchBuckets {
+    slots: [BatchBucket; MAX_BATCH_BUCKETS],
+    len: usize,
+}
+
+impl Default for BatchBuckets {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BatchBuckets {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            slots: [BatchBucket::EMPTY; MAX_BATCH_BUCKETS],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        self.len = 0;
+    }
+
+    #[inline]
+    pub fn push(&mut self, index: usize, plan: VoiceBatchPlan) -> PushOutcome {
+        let bi = match self
+            .slots
+            .iter()
+            .take(self.len)
+            .position(|b| b.sig == plan.sig)
+        {
+            Some(bi) => bi,
+            None if self.len < MAX_BATCH_BUCKETS => {
+                let bi = self.len;
+                let Some(b) = self.slots.get_mut(bi) else {
+                    return PushOutcome::Overflow;
+                };
+                b.sig = plan.sig;
+                b.count = 0;
+                self.len += 1;
+                bi
+            }
+            None => return PushOutcome::Overflow,
+        };
+        let Some(b) = self.slots.get_mut(bi) else {
+            return PushOutcome::Overflow;
+        };
+        let c = b.count;
+        if let (Some(vs), Some(us)) = (b.voices.get_mut(c), b.unit_idx.get_mut(c)) {
+            *vs = index;
+            *us = plan.unit_idx;
+            b.count = c + 1;
+        }
+        if b.count == 8 {
+            b.count = 0;
+            PushOutcome::Full(b.voices, b.unit_idx, b.sig)
+        } else {
+            PushOutcome::Queued
+        }
+    }
+
+    #[inline]
+    pub fn flush<S>(
+        &self,
+        state: &mut S,
+        mut emit_four: impl FnMut(&mut S, [usize; 4], [[u8; MAX_BATCH_STAGES]; 4], BatchSig),
+        mut emit_scalar: impl FnMut(&mut S, usize),
+    ) {
+        for b in self.slots.iter().take(self.len) {
+            let mut off = 0usize;
+            if b.count >= 4
+                && let (Some(&v), Some(&u)) =
+                    (b.voices.first_chunk::<4>(), b.unit_idx.first_chunk::<4>())
+            {
+                emit_four(state, v, u, b.sig);
+                off = 4;
+            }
+            for &index in b.voices.iter().take(b.count).skip(off) {
+                emit_scalar(state, index);
+            }
+        }
+    }
+}
+
+#[inline]
+fn split_head_4_mut<T>(
+    slice: &mut [T],
+    base: usize,
+    [i0, i1, i2, i3]: [usize; 4],
+) -> Option<([&mut T; 4], &mut [T])> {
+    let (_, r0) = slice.split_at_mut_checked(i0.checked_sub(base)?)?;
+    let (v0, r1) = r0.split_first_mut()?;
+    let (_, r1) = r1.split_at_mut_checked(i1.checked_sub(i0 + 1)?)?;
+    let (v1, r2) = r1.split_first_mut()?;
+    let (_, r2) = r2.split_at_mut_checked(i2.checked_sub(i1 + 1)?)?;
+    let (v2, r3) = r2.split_first_mut()?;
+    let (_, r3) = r3.split_at_mut_checked(i3.checked_sub(i2 + 1)?)?;
+    let (v3, rest) = r3.split_first_mut()?;
+    Some(([v0, v1, v2, v3], rest))
+}
+
+#[inline]
+pub fn split_4_mut<T>(slice: &mut [T], idx: [usize; 4]) -> Option<[&mut T; 4]> {
+    Some(split_head_4_mut(slice, 0, idx)?.0)
+}
+
+#[inline]
+pub fn split_8_mut<T>(
+    slice: &mut [T],
+    [i0, i1, i2, i3, i4, i5, i6, i7]: [usize; 8],
+) -> Option<[&mut T; 8]> {
+    let ([v0, v1, v2, v3], rest) = split_head_4_mut(slice, 0, [i0, i1, i2, i3])?;
+    let ([v4, v5, v6, v7], _) = split_head_4_mut(rest, i3 + 1, [i4, i5, i6, i7])?;
+    Some([v0, v1, v2, v3, v4, v5, v6, v7])
+}
+
+#[inline]
+pub fn classify_rack_units(
+    rack: &[Unit],
+    inserts: &[Option<ir::Effect>],
+    amp_split: u8,
+) -> Option<(
+    bool,
+    u8,
+    [StageTag; MAX_BATCH_STAGES],
+    [u8; MAX_BATCH_STAGES],
+)> {
+    let mut stages = [StageTag::Lp2; MAX_BATCH_STAGES];
+    let mut unit_idx = [0u8; MAX_BATCH_STAGES];
+    let (mut count, mut any_pre, mut any_post) = (0usize, false, false);
+    for (idx, u) in rack.iter().enumerate() {
+        let Some(e) = inserts.get(usize::from(u.insert)).and_then(Option::as_ref) else {
+            continue;
+        };
+        if e.bypass {
+            continue;
+        }
+        if count >= MAX_BATCH_STAGES || u.ramp.as_ref().is_some_and(|r| r.at < r.len) {
+            return None;
+        }
+        let is_post = u.insert >= amp_split;
+        any_post |= is_post;
+        any_pre |= !is_post;
+        if any_pre && any_post {
+            return None;
+        }
+        let tag = match &u.kind {
+            Kind::Filter(svf) => match svf.lp_simd_stages() {
+                1 => StageTag::Lp2,
+                2 => StageTag::Lp4,
+                _ => match svf.full_simd_stages() {
+                    1 => StageTag::SvfFull1,
+                    2 => StageTag::SvfFull2,
+                    _ if svf.is_one_pole_simd_eligible() => StageTag::OnePole,
+                    _ if svf.is_huovilainen_simd_eligible() => StageTag::Huovilainen,
+                    _ if svf.is_zero_delay_simd_eligible() => StageTag::ZeroDelay,
+                    _ if svf.is_sallen_key_simd_eligible() => StageTag::SallenKey,
+                    _ if svf.is_ar_lp_simd_eligible() => StageTag::ArLp,
+                    _ => return None,
+                },
+            },
+            Kind::Eq(_) => StageTag::Eq,
+            Kind::Overdrive(od) => {
+                let cid = od.curve_id();
+                if !od.is_batch_ready() || cid == 0 {
+                    return None;
+                }
+                StageTag::Overdrive(cid)
+            }
+            Kind::Shaper(core) => {
+                let btag = core.simd_batch_tag();
+                if btag == 0
+                    || !u.outer.is_empty()
+                    || matches!(
+                        e.kind,
+                        ir::EffectKind::Shaper(ir::Shaper {
+                            curve: ir::DriveCurve::MonoTable { .. },
+                            ..
+                        })
+                    )
+                {
+                    return None;
+                }
+                StageTag::Shaper(btag)
+            }
+            Kind::Matrix => StageTag::Matrix,
+            _ => return None,
+        };
+        if let (Some(st), Some(ui)) = (stages.get_mut(count), unit_idx.get_mut(count)) {
+            *st = tag;
+            *ui = u8::try_from(idx).ok()?;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    Some((any_post, u8::try_from(count).ok()?, stages, unit_idx))
+}
+
+macro_rules! define_run_chain_eq_batch {
+    ($fn_name:ident, $n:expr, $split:ident, $eq_fn:ident, [$($c:ident, $e:ident, $l:ident, $m:ident, $b:ident);+]) => {
+        #[inline]
+        pub fn $fn_name(chains: &mut [crate::chain::Chain], idx: [usize; $n], len: usize) -> bool {
+            let Some([$($c),+]) = $split(chains, idx) else {
+                return false;
+            };
+            let ($(Some((($e, $l, $m), $b))),+) = (
+                $($c.group.as_mut().and_then(|(_, r)| r.single_bells_fast()).zip($c.mix.get_mut(..len))),+
+            ) else {
+                return false;
+            };
+            VoiceEq::$eq_fn([$($e),+], [$(&mut *$b),+]);
+            $($l.matrix($b, $m);)+
+            $($c.live = false;)+
+            true
+        }
+    };
+}
+
+define_run_chain_eq_batch!(
+    run_chain_eq_batch_4, 4, split_4_mut, process_4_batch,
+    [c0, e0, l0, m0, b0; c1, e1, l1, m1, b1; c2, e2, l2, m2, b2; c3, e3, l3, m3, b3]
+);
+define_run_chain_eq_batch!(
+    run_chain_eq_batch_8, 8, split_8_mut, process_8_batch,
+    [c0, e0, l0, m0, b0; c1, e1, l1, m1, b1; c2, e2, l2, m2, b2; c3, e3, l3, m3, b3;
+     c4, e4, l4, m4, b4; c5, e5, l5, m5, b5; c6, e6, l6, m6, b6; c7, e7, l7, m7, b7]
+);
+
+#[inline]
+pub fn apply_drive_out_dry(io: &mut [[f32; 2]], e: &ir::Effect, dry: &[[f32; 2]]) {
     if e.output != 1.0 {
         let out_g = e.output;
         let (chunks, rem) = io.as_flattened_mut().as_chunks_mut::<8>();
@@ -698,23 +835,122 @@ fn drive(
             *x = x.algebraic_mul(out_g);
         }
     }
-    if let Some(dry) = dry {
+    if e.dry != 0.0 && !dry.is_empty() {
         kontra_dsp::core::simd::mix_scaled_stereo(io, dry, e.dry, e.dry);
     }
 }
 
-pub fn tune_unit(u: &mut Unit, t: Tune<'_>, ramp: Option<Ramp>, rate: u32) {
-    let unchanged = match (&u.tuned, &t) {
-        (Some(prev), Tune::Effect(e)) => ramp.is_none() && u.ramp.is_none() && prev == *e,
-        _ => false,
+#[inline]
+pub fn resolve_filter(
+    f: ir::Filter,
+    offset_hz: f32,
+    octaves: f32,
+    q: f32,
+    resonance: f32,
+) -> (f32, [f32; 3]) {
+    let hz = if octaves == 0.0 {
+        f.hz
+    } else {
+        f.hz * kontra_dsp::core::math::fast_exp2_f32(f.octaves * octaves)
     };
+    let hz = if offset_hz == 0.0 {
+        hz
+    } else {
+        (hz + offset_hz).max(1.0)
+    };
+    let q_scale = if q == 0.0 {
+        1.0
+    } else {
+        kontra_dsp::core::math::fast_exp2_f32(-f.q_octaves * q)
+    };
+    (
+        hz,
+        f.damping
+            .map(|k| ((2.0 - (2.0 - k) * resonance) * q_scale).max(MIN_DAMPING)),
+    )
+}
+
+#[inline]
+pub fn resolve_comb(c: ir::Comb, octaves: f32, resonance: f32) -> (f32, f32) {
+    let hz = if octaves == 0.0 {
+        c.hz
+    } else {
+        c.hz * kontra_dsp::core::math::fast_exp2_f32(c.octaves * octaves)
+    };
+    (
+        hz.clamp(ir::COMB_LOWEST_HZ, 20_000.0),
+        (c.feedback * resonance).clamp(0.0, 0.999),
+    )
+}
+
+#[inline]
+fn drive(
+    io: &mut [[f32; 2]],
+    spare: &mut [[f32; 2]],
+    e: &ir::Effect,
+    f: impl FnOnce(&mut [[f32; 2]]),
+) {
+    let mut dry = spare.get_mut(..io.len()).filter(|_| e.dry != 0.0);
+    if let Some(dry) = &mut dry {
+        dry.copy_from_slice(io);
+    }
+    f(io);
+    apply_drive_out_dry(io, e, dry.as_deref().unwrap_or(&[]));
+}
+
+#[inline]
+fn opt_hz_close(a: Option<f32>, b: Option<f32>) -> bool {
+    a.zip(b).map_or(a.is_none() && b.is_none(), |(x, y)| {
+        (x - y).abs() <= 1e-6 * y.max(1.0)
+    })
+}
+
+#[inline]
+fn bells_close(a: &[ir::Bell; 4], b: &[ir::Bell; 4]) -> bool {
+    a.iter().zip(b).all(|(x, y)| {
+        x.shape == y.shape
+            && (x.hz - y.hz).abs() <= 1e-6 * y.hz.max(1.0)
+            && (x.q - y.q).abs() <= 1e-6
+            && (x.gain_db - y.gain_db).abs() <= 1e-6
+    })
+}
+
+pub fn tune_unit(u: &mut Unit, t: Tune<'_>, ramp: Option<Ramp>, rate: u32) {
+    let unchanged = ramp.is_none()
+        && u.ramp.is_none()
+        && match (&u.tuned, &t) {
+            (Some(Tuned::Filter(phz, pk)), Tune::Filter(hz, k)) => {
+                (phz - hz).abs() <= 1e-6 * hz.max(1.0)
+                    && pk.iter().zip(k).all(|(a, b)| (a - b).abs() <= 1e-6)
+            }
+            (Some(Tuned::Clocked([pc, pr])), Tune::Clocked([c, r])) => {
+                (pc - c).abs() <= 1e-6 && (pr - r).abs() <= 1e-6
+            }
+            (Some(Tuned::Comb(phz, pfb)), Tune::Comb(hz, fb)) => {
+                (phz - hz).abs() <= 1e-6 * hz.max(1.0) && (pfb - fb).abs() <= 1e-6
+            }
+            (Some(Tuned::Eq(pb, None)), Tune::Eq(b)) => bells_close(pb, b),
+            (Some(Tuned::Eq(pb, Some((php, plp)))), Tune::EqPass(b, hp, lp)) => {
+                bells_close(pb, b) && opt_hz_close(*php, *hp) && opt_hz_close(*plp, *lp)
+            }
+            (Some(Tuned::Effect(prev)), Tune::Effect(e)) => prev == *e,
+            _ => false,
+        };
     u.ramp = ramp;
     if unchanged {
         return;
     }
-    u.tuned = match &t {
-        Tune::Effect(e) if u.ramp.is_none() => Some((*e).clone()),
-        _ => None,
+    u.tuned = if u.ramp.is_none() {
+        Some(match &t {
+            Tune::Filter(hz, k) => Tuned::Filter(*hz, *k),
+            Tune::Clocked(knobs) => Tuned::Clocked(*knobs),
+            Tune::Comb(hz, fb) => Tuned::Comb(*hz, *fb),
+            Tune::Eq(bells) => Tuned::Eq(*bells, None),
+            Tune::EqPass(bells, hp, lp) => Tuned::Eq(*bells, Some((*hp, *lp))),
+            Tune::Effect(e) => Tuned::Effect((*e).clone()),
+        })
+    } else {
+        None
     };
     tune(&mut u.kind, &mut u.outer, t, rate);
 }

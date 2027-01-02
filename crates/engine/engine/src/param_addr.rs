@@ -6,181 +6,165 @@ use kontra_ir::{EffectKind, EnvStage, ParamAddr, RackAt, Scope};
 use crate::Engine;
 
 impl Engine {
+    fn mutate_group_insert(
+        &mut self,
+        g: u16,
+        insert: u8,
+        f: impl FnOnce(&mut kontra_ir::Effect) -> bool,
+    ) -> bool {
+        let gi = usize::from(g);
+        let ok = self
+            .groups
+            .get_mut(gi)
+            .and_then(|gr| gr.inserts.get_mut(usize::from(insert)))
+            .and_then(Option::as_mut)
+            .is_some_and(f);
+        if ok {
+            self.group_written(gi);
+        }
+        ok
+    }
+
     /// Writes a live parameter addressed by `(scope, addr)` with zero heap
     /// allocations. Returns `true` if the target existed and was updated.
     pub fn set_param(&mut self, scope: Scope, addr: ParamAddr, value: f32) -> bool {
         if !value.is_finite() {
             return false;
         }
-        let changed = match (scope, addr) {
-            (Scope::Instrument, ParamAddr::Volume) => {
-                self.instrument.gain = value.max(0.0);
-                true
-            }
-            (Scope::Instrument, ParamAddr::Pan) => {
-                self.instrument.pan = value.clamp(-1.0, 1.0);
-                true
-            }
-            (Scope::Instrument, ParamAddr::Pitch) => {
-                self.instrument.tune = f64::from(value);
-                true
-            }
-            (Scope::Bus(b), ParamAddr::Volume) => {
-                self.buses.get_mut(usize::from(b)).is_some_and(|bus| {
-                    bus.gain = value.max(0.0);
+        let changed =
+            match (scope, addr) {
+                (Scope::Instrument, ParamAddr::Volume) => {
+                    self.instrument.gain = value.max(0.0);
                     true
-                })
-            }
-            (Scope::Bus(b), ParamAddr::Pan) => {
-                self.buses.get_mut(usize::from(b)).is_some_and(|bus| {
-                    bus.pan = value.clamp(-1.0, 1.0);
+                }
+                (Scope::Instrument, ParamAddr::Pan) => {
+                    self.instrument.pan = value.clamp(-1.0, 1.0);
                     true
-                })
-            }
-            (Scope::Bus(b), ParamAddr::BusSend { send }) => self
-                .buses
-                .get_mut(usize::from(b))
-                .and_then(|bus| bus.sends.get_mut(usize::from(send)))
-                .is_some_and(|s| {
-                    s.level = value.max(0.0);
+                }
+                (Scope::Instrument, ParamAddr::Pitch) => {
+                    self.instrument.tune = f64::from(value);
                     true
-                }),
-            (Scope::Group(g), ParamAddr::Volume) => {
-                self.groups.get_mut(usize::from(g)).is_some_and(|gr| {
-                    gr.level.gain = value.max(0.0);
-                    true
-                })
-            }
-            (Scope::Group(g), ParamAddr::Pan) => {
-                self.groups.get_mut(usize::from(g)).is_some_and(|gr| {
-                    gr.level.pan = value.clamp(-1.0, 1.0);
-                    true
-                })
-            }
-            (Scope::Group(g), ParamAddr::Pitch) => {
-                self.groups.get_mut(usize::from(g)).is_some_and(|gr| {
-                    gr.level.tune = f64::from(value);
-                    true
-                })
-            }
-            (Scope::Group(g), ParamAddr::FilterCutoff { insert, .. }) => {
-                let gi = usize::from(g);
-                let ok = self
-                    .groups
-                    .get_mut(gi)
-                    .and_then(|gr| gr.inserts.get_mut(usize::from(insert)))
-                    .and_then(Option::as_mut)
-                    .is_some_and(|e| {
-                        if let EffectKind::Filter(ref mut f) = e.kind {
+                }
+                (Scope::Bus(b), ParamAddr::Volume) => {
+                    self.buses.get_mut(usize::from(b)).is_some_and(|bus| {
+                        bus.gain = value.max(0.0);
+                        true
+                    })
+                }
+                (Scope::Bus(b), ParamAddr::Pan) => {
+                    self.buses.get_mut(usize::from(b)).is_some_and(|bus| {
+                        bus.pan = value.clamp(-1.0, 1.0);
+                        true
+                    })
+                }
+                (Scope::Bus(b), ParamAddr::BusSend { send }) => self
+                    .buses
+                    .get_mut(usize::from(b))
+                    .and_then(|bus| bus.sends.get_mut(usize::from(send)))
+                    .is_some_and(|s| {
+                        s.level = value.max(0.0);
+                        true
+                    }),
+                (Scope::Group(g), ParamAddr::Volume) => {
+                    self.groups.get_mut(usize::from(g)).is_some_and(|gr| {
+                        gr.level.gain = value.max(0.0);
+                        true
+                    })
+                }
+                (Scope::Group(g), ParamAddr::Pan) => {
+                    self.groups.get_mut(usize::from(g)).is_some_and(|gr| {
+                        gr.level.pan = value.clamp(-1.0, 1.0);
+                        true
+                    })
+                }
+                (Scope::Group(g), ParamAddr::Pitch) => {
+                    self.groups.get_mut(usize::from(g)).is_some_and(|gr| {
+                        gr.level.tune = f64::from(value);
+                        true
+                    })
+                }
+                (Scope::Group(g), ParamAddr::FilterCutoff { insert, .. }) => self
+                    .mutate_group_insert(g, insert, |e| match e.kind {
+                        EffectKind::Filter(ref mut f) => {
                             f.hz = value.clamp(20.0, 22_000.0);
                             true
-                        } else {
-                            false
                         }
-                    });
-                if ok {
-                    self.group_written(gi);
-                }
-                ok
-            }
-            (Scope::Group(g), ParamAddr::FilterResonance { insert }) => {
-                let gi = usize::from(g);
-                let ok = self
-                    .groups
-                    .get_mut(gi)
-                    .and_then(|gr| gr.inserts.get_mut(usize::from(insert)))
-                    .and_then(Option::as_mut)
-                    .is_some_and(|e| {
-                        if let EffectKind::Filter(ref mut f) = e.kind {
+                        _ => false,
+                    }),
+                (Scope::Group(g), ParamAddr::FilterResonance { insert }) => self
+                    .mutate_group_insert(g, insert, |e| match e.kind {
+                        EffectKind::Filter(ref mut f) => {
                             f.damping = [value.clamp(0.02, 2.0); 3];
                             true
-                        } else {
-                            false
                         }
-                    });
-                if ok {
-                    self.group_written(gi);
-                }
-                ok
-            }
-            (Scope::Group(g), ParamAddr::EqBandGain { insert, band }) => {
-                let gi = usize::from(g);
-                let ok = self
-                    .groups
-                    .get_mut(gi)
-                    .and_then(|gr| gr.inserts.get_mut(usize::from(insert)))
-                    .and_then(Option::as_mut)
-                    .is_some_and(|e| {
-                        if let EffectKind::Eq(ref mut bands) = e.kind
-                            && let Some(b) = bands.get_mut(usize::from(band))
-                        {
-                            b.gain_db = value.clamp(-24.0, 24.0);
-                            true
-                        } else {
-                            false
+                        _ => false,
+                    }),
+                (Scope::Group(g), ParamAddr::EqBandGain { insert, band }) => self
+                    .mutate_group_insert(g, insert, |e| match e.kind {
+                        EffectKind::Eq(ref mut bands) => {
+                            bands.get_mut(usize::from(band)).is_some_and(|b| {
+                                b.gain_db = value.clamp(-24.0, 24.0);
+                                true
+                            })
                         }
-                    });
-                if ok {
-                    self.group_written(gi);
-                }
-                ok
-            }
-            (
-                Scope::Group(g),
-                ParamAddr::EnvelopeStage {
-                    envelope: None,
-                    stage,
-                },
-            ) => {
-                let rate = f64::from(self.rate.max(1));
-                let ok = self
-                    .groups
-                    .get_mut(usize::from(g))
-                    .is_some_and(|gr| set_amp_stage(&mut gr.envelope, stage, value, rate));
-                if ok {
-                    self.refresh_all(None);
-                }
-                ok
-            }
-            (
-                Scope::Instrument,
-                ParamAddr::EnvelopeStage {
-                    envelope: None,
-                    stage,
-                },
-            ) => {
-                let rate = f64::from(self.rate.max(1));
-                let mut ok = false;
-                for gr in &mut self.groups {
-                    ok |= set_amp_stage(&mut gr.envelope, stage, value, rate);
-                }
-                if ok {
-                    self.refresh_all(None);
-                }
-                ok
-            }
-            (scope, ParamAddr::EffectParam { insert, param }) => {
-                let at = match scope {
-                    Scope::Group(g) => Some(RackAt::Group(u32::from(g))),
-                    Scope::Instrument => Some(RackAt::Inserts),
-                    Scope::Bus(0) => Some(RackAt::MainBus),
-                    Scope::Bus(b) => u8::try_from(b - 1).ok().map(RackAt::Bus),
-                    _ => None,
-                };
-                let ok = at
-                    .and_then(|at| self.slot_at_mut(at, i32::from(insert)))
-                    .and_then(Option::as_mut)
-                    .is_some_and(|e| param.set(e, value));
-                if ok {
-                    if let Scope::Group(g) = scope {
-                        self.group_written(usize::from(g));
+                        _ => false,
+                    }),
+                (
+                    Scope::Group(g),
+                    ParamAddr::EnvelopeStage {
+                        envelope: None,
+                        stage,
+                    },
+                ) => {
+                    let rate = f64::from(self.rate.max(1));
+                    let ok = self
+                        .groups
+                        .get_mut(usize::from(g))
+                        .is_some_and(|gr| set_amp_stage(&mut gr.envelope, stage, value, rate));
+                    if ok {
+                        self.refresh_all(None);
                     }
-                    self.refresh_all(None);
+                    ok
                 }
-                ok
-            }
-            _ => false,
-        };
+                (
+                    Scope::Instrument,
+                    ParamAddr::EnvelopeStage {
+                        envelope: None,
+                        stage,
+                    },
+                ) => {
+                    let rate = f64::from(self.rate.max(1));
+                    let mut ok = false;
+                    for gr in &mut self.groups {
+                        ok |= set_amp_stage(&mut gr.envelope, stage, value, rate);
+                    }
+                    if ok {
+                        self.refresh_all(None);
+                    }
+                    ok
+                }
+                (scope, ParamAddr::EffectParam { insert, param }) => {
+                    let at = match scope {
+                        Scope::Group(g) => Some(RackAt::Group(u32::from(g))),
+                        Scope::Instrument => Some(RackAt::Inserts),
+                        Scope::Bus(0) => Some(RackAt::MainBus),
+                        Scope::Bus(b) => u8::try_from(b - 1).ok().map(RackAt::Bus),
+                        _ => None,
+                    };
+                    let ok = at
+                        .and_then(|at| self.slot_at_mut(at, i32::from(insert)))
+                        .and_then(Option::as_mut)
+                        .is_some_and(|e| param.set(e, value));
+                    if ok {
+                        if let Scope::Group(g) = scope {
+                            self.group_written(usize::from(g));
+                        }
+                        self.refresh_all(None);
+                    }
+                    ok
+                }
+                _ => false,
+            };
         if changed && self.running.context.is_none() {
             self.fire_ui_update();
         }

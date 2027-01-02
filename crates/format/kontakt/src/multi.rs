@@ -101,6 +101,7 @@ pub struct Slot {
 pub struct Multi {
     pub slots: Vec<Slot>,
     pub scripts: Vec<ir::Script>,
+    pub script_diagnostics: Vec<ir::Diagnostic>,
     pub master: BankMaster,
     pub outputs: Vec<OutputStrip>,
     pub channel_map: Vec<u32>,
@@ -167,12 +168,13 @@ pub(crate) fn from_chunks(
     installs: &[PathBuf],
 ) -> Result<Multi, Error> {
     let root = Root::of(path, chunks)?;
+    let mut notes = kontra_format::Notes::default();
     let scripts = match &root {
-        Root::Bank(bank) => scripts_from_bank(path, bank)?,
+        Root::Bank(bank) => scripts_from_bank(path, bank, &mut notes)?,
         Root::Container(_) => Vec::new(),
     };
     let meta = match &root {
-        Root::Bank(bank) => bank_metadata(bank),
+        Root::Bank(bank) => bank_metadata(bank, &mut notes),
         Root::Container(_) => BankMetadata::default(),
     };
     let (slots, failed) =
@@ -180,6 +182,7 @@ pub(crate) fn from_chunks(
     Ok(Multi {
         slots,
         scripts,
+        script_diagnostics: notes.finish(),
         master: meta.master,
         outputs: meta.outputs,
         channel_map: meta.channel_map,
@@ -198,7 +201,7 @@ struct BankMetadata {
     session_state: Option<Vec<u8>>,
 }
 
-fn bank_metadata(bank: &Bank) -> BankMetadata {
+fn bank_metadata(bank: &Bank, notes: &mut kontra_format::Notes) -> BankMetadata {
     let master = bank
         .params()
         .map(|p| BankMaster {
@@ -224,6 +227,7 @@ fn bank_metadata(bank: &Bank) -> BankMetadata {
                                 crate::effects::translate_chunk(
                                     c,
                                     &format!("multi output {} slot {i}", p.name),
+                                    notes,
                                 )
                             })
                             .collect();
@@ -268,6 +272,7 @@ pub(crate) fn instrument(
     let Multi {
         mut slots,
         scripts,
+        script_diagnostics,
         failed,
         ..
     } = from_chunks(path, chunks, monolith, encrypted, None, &[])?;
@@ -275,6 +280,7 @@ pub(crate) fn instrument(
     if slots.is_empty() {
         if failed.is_empty() {
             let mut instrument = ir::Instrument::DEFAULT;
+            instrument.diagnostics = script_diagnostics;
             instrument.name = path
                 .file_stem()
                 .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
@@ -300,6 +306,7 @@ pub(crate) fn instrument(
     }
     let chosen = slots.remove(at);
     let mut instrument = chosen.instrument;
+    instrument.diagnostics.extend(script_diagnostics);
     let mut note = |impact, feature: &str, detail: String| {
         instrument.diagnostics.push(ir::Diagnostic {
             impact,
@@ -728,15 +735,30 @@ fn output(private: &[u8]) -> u16 {
 /// # Errors
 /// When the file is not a multi this can read.
 pub fn scripts(path: &Path) -> Result<Vec<ir::Script>, Error> {
-    let (chunks, _, _) = container::opened(path)?;
-    match Root::of(path, &chunks)? {
-        Root::Bank(bank) => scripts_from_bank(path, &bank),
-        // An instrument bank has no multi scripts.
-        Root::Container(_) => Ok(Vec::new()),
-    }
+    scripts_with_diagnostics(path).map(|(scripts, _)| scripts)
 }
 
-fn scripts_from_bank(path: &Path, bank: &Bank) -> Result<Vec<ir::Script>, Error> {
+/// Reads only the multi's script chain and source failures for session restore.
+///
+/// # Errors
+/// When the file is not a readable multi.
+pub fn scripts_with_diagnostics(
+    path: &Path,
+) -> Result<(Vec<ir::Script>, Vec<ir::Diagnostic>), Error> {
+    let (chunks, _, _) = container::opened(path)?;
+    let mut notes = kontra_format::Notes::default();
+    let scripts = match Root::of(path, &chunks)? {
+        Root::Bank(bank) => scripts_from_bank(path, &bank, &mut notes)?,
+        Root::Container(_) => Vec::new(),
+    };
+    Ok((scripts, notes.finish()))
+}
+
+fn scripts_from_bank(
+    path: &Path,
+    bank: &Bank,
+    notes: &mut kontra_format::Notes,
+) -> Result<Vec<ir::Script>, Error> {
     let mut out = Vec::new();
     let mut resources = None;
     let (links, _) = crate::links::links(&bank.0.private_data);
@@ -747,27 +769,22 @@ fn scripts_from_bank(path: &Path, bank: &Bank) -> Result<Vec<ir::Script>, Error>
         if script.bypass {
             continue;
         }
-        let inline = script.text.filter(|t| !t.trim().is_empty());
-        let linked = if inline.is_none() {
-            script
-                .textfile_name
-                .as_deref()
-                .filter(|n| !n.is_empty())
-                .and_then(|file| {
-                    let res =
-                        resources.get_or_insert_with(|| crate::resources::Resources::open(path));
-                    let clean = file.replace('\\', "/");
-                    let clean = clean.trim_start_matches('/');
-                    let bytes = res
-                        .read(&format!("scripts/{clean}"))
-                        .or_else(|| res.read(&format!("scripts/{clean}.txt")))
-                        .or_else(|| res.read(clean))?;
-                    Some(ni_file::kontakt::objects::BParScript::decode_source(bytes))
-                })
-        } else {
-            None
-        };
-        if let Some(text) = inline.or(linked).filter(|t| !t.trim().is_empty()) {
+        let linked = script
+            .textfile_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(|file| {
+                let res = resources.get_or_insert_with(|| crate::resources::Resources::open(path));
+                (file, crate::translate::read_linked_script(file, res))
+            });
+        if let Some(text) = crate::translate::resolve_script_source(
+            slot,
+            script.description.as_deref(),
+            script.text,
+            linked,
+            notes,
+        ) {
             let data = multi_script_data(&text, path, &mut resources);
             out.push(ir::Script {
                 name: script.description.unwrap_or_default(),
@@ -1169,7 +1186,41 @@ mod tests {
             }],
         });
         let multi_path = dir.join("Test.nkm");
-        let scripts = scripts_from_bank(&multi_path, &bank).unwrap();
+        let scripts =
+            scripts_from_bank(&multi_path, &bank, &mut kontra_format::Notes::default()).unwrap();
+        std::fs::remove_file(dir.join("Resources/scripts/arp.txt")).unwrap();
+        let mut notes = kontra_format::Notes::default();
+        assert!(
+            scripts_from_bank(&multi_path, &bank, &mut notes)
+                .unwrap()
+                .is_empty()
+        );
+        let missing = notes.finish();
+        assert_eq!(missing[0].kind(), ir::DiagnosticKind::Asset);
+        assert!(
+            missing[0].detail.contains("slot 1 (MultiArp)"),
+            "{missing:?}"
+        );
+        let mut bank = bank;
+        let mut children = std::mem::take(&mut bank.0.children);
+        children.push(Chunk {
+            id: 0x37,
+            data: vec![0; 8],
+        });
+        let chunks = KontaktChunks(vec![Chunk {
+            id: ni_file::kontakt::objects::KONTAKT_BANK_ID,
+            data: object(&bank.0, &children),
+        }]);
+        let empty = instrument(&multi_path, &chunks, None, None).unwrap();
+        assert!(
+            empty
+                .diagnostics
+                .iter()
+                .any(|d| d.feature == "script linked file missing"
+                    && d.kind() == ir::DiagnosticKind::Asset),
+            "{:?}",
+            empty.diagnostics
+        );
         let _ = std::fs::remove_dir_all(&dir);
 
         assert_eq!(scripts.len(), 1);
@@ -1181,6 +1232,85 @@ mod tests {
         assert_eq!(scripts[0].links.len(), 1);
         assert_eq!(scripts[0].links[0].cc, 74);
         assert_eq!(scripts[0].links[0].control, ir::Linked::Slider(2));
+    }
+
+    /// When a script slot has both stale inline text and a linked script file in
+    /// `Resources/scripts/`, the linked file takes precedence; if the linked file
+    /// is missing or only a single-line stub, KONTRA falls back to inline text.
+    #[test]
+    fn scripts_from_bank_prefers_linked_script_over_stale_inline_and_falls_back() {
+        let dir =
+            std::env::temp_dir().join(format!("kontra-linked-precedence-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Resources/scripts")).unwrap();
+        let linked_path = dir.join("Resources/scripts/main.txt");
+        let inline_src = "on init\n  message(\"old inline\")\nend on\n";
+        let linked_src = "on init\n  message(\"new file\")\nend on\n";
+        std::fs::write(&linked_path, linked_src).unwrap();
+
+        let make_bank = || {
+            let mut pub_data = Vec::new();
+            pub_data.extend_from_slice(&(inline_src.len() as i32).to_le_bytes());
+            pub_data.extend_from_slice(inline_src.as_bytes());
+            pub_data.extend_from_slice(&[0, 0, 0]); // editor_open, touched, bypass
+            pub_data.extend_from_slice(&0u32.to_le_bytes()); // password_hash len
+            let desc = b"Main";
+            pub_data.extend_from_slice(&(desc.len() as u32).to_le_bytes());
+            pub_data.extend_from_slice(desc);
+            let file = b"main";
+            pub_data.extend_from_slice(&(file.len() as u32).to_le_bytes());
+            pub_data.extend_from_slice(file);
+            pub_data.extend_from_slice(&0u32.to_le_bytes()); // persistent count
+
+            let mut chunk_bytes = Vec::new();
+            chunk_bytes.push(0); // unstructured
+            chunk_bytes.extend_from_slice(&0x60u16.to_le_bytes());
+            chunk_bytes.extend_from_slice(&pub_data);
+            Bank(StructuredObject {
+                version: 0x51,
+                public_data: Vec::new(),
+                private_data: Vec::new(),
+                children: vec![Chunk {
+                    id: SCRIPT,
+                    data: chunk_bytes,
+                }],
+            })
+        };
+
+        let multi_path = dir.join("Test.nkm");
+        let bank = make_bank();
+
+        // 1. Linked file exists and has multi-line script -> linked wins over stale inline.
+        let scripts =
+            scripts_from_bank(&multi_path, &bank, &mut kontra_format::Notes::default()).unwrap();
+        assert_eq!(scripts.len(), 1);
+        assert!(
+            scripts[0].source.contains("new file"),
+            "linked file must take precedence over stale inline text, got: {}",
+            scripts[0].source
+        );
+
+        // 2. Single-line stub linked file -> falls back to inline.
+        std::fs::write(&linked_path, "{ stub }").unwrap();
+        let scripts =
+            scripts_from_bank(&multi_path, &bank, &mut kontra_format::Notes::default()).unwrap();
+        assert!(
+            scripts[0].source.contains("old inline"),
+            "single-line linked file must fall back to inline text, got: {}",
+            scripts[0].source
+        );
+
+        // 3. Missing linked file -> falls back to inline.
+        std::fs::remove_file(&linked_path).unwrap();
+        let scripts =
+            scripts_from_bank(&multi_path, &bank, &mut kontra_format::Notes::default()).unwrap();
+        assert!(
+            scripts[0].source.contains("old inline"),
+            "missing linked file must fall back to inline text, got: {}",
+            scripts[0].source
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A structured object's bytes, as Kontakt stores one: structured flag,

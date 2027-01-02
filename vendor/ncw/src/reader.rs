@@ -69,9 +69,19 @@ impl<R: Read + Seek> NcwReader<R> {
             .seek_relative(i64::from(header.blocks_offset) - crate::header::HEADER_SIZE as i64)?;
         // Cap the initial allocation: `num_blocks` comes from an untrusted header, and a
         // short file will fail the reads long before the vector grows large.
+        // Read in 4 KiB chunks (1024 entries at a time) instead of one `read_exact` per u32.
         let mut block_offsets = Vec::with_capacity(num_blocks.min(1024));
-        for _ in 0..num_blocks {
-            block_offsets.push(reader.read_u32_le()?);
+        let mut chunk_buf = [0u8; 4096];
+        let mut remaining = num_blocks;
+        while remaining > 0 {
+            let take = remaining.min(1024);
+            let bytes = &mut chunk_buf[..take * 4];
+            reader.read_exact(bytes)?;
+            block_offsets.reserve(take);
+            for &raw in bytes.as_chunks::<4>().0 {
+                block_offsets.push(u32::from_le_bytes(raw));
+            }
+            remaining -= take;
         }
 
         let sentinel = reader.read_u32_le()?;
@@ -95,12 +105,12 @@ impl<R: Read + Seek> NcwReader<R> {
         // Header word and block flags are separate roles; where the header
         // defines the output type, a block that disagrees has no proved
         // meaning, so refuse it instead of picking one.
-        if let Some(float) = header.declared_float() {
-            if float != (sample_format == SampleFormat::Float) {
-                return Err(Error::InvalidHeader(
-                    "header sample-format word contradicts the block flags",
-                ));
-            }
+        if let Some(float) = header.declared_float()
+            && float != (sample_format == SampleFormat::Float)
+        {
+            return Err(Error::InvalidHeader(
+                "header sample-format word contradicts the block flags",
+            ));
         }
 
         Ok(Self {
@@ -225,8 +235,8 @@ pub fn decode_group<R: Read>(
 ) -> Result<(), Error> {
     let num_channels = header.channels as usize;
     channels.resize_with(num_channels, Vec::new);
-    let mut pair_mid_side = Vec::with_capacity(num_channels / 2);
-    for (channel_index, channel) in channels.iter_mut().enumerate() {
+    let mut pair_is_mid_side = false;
+    for channel_index in 0..num_channels {
         let block_header = BlockHeader::read(group).map_err(|error| match error {
             Error::InvalidBlockSignature => Error::InvalidBlockSignatureAt {
                 block: index,
@@ -244,17 +254,14 @@ pub fn decode_group<R: Read>(
                     "mid/side encoding requires an even channel count",
                 ));
             }
-            if num_channels & 1 == 0 {
-                pair_mid_side.push(mid_side);
-            }
+            pair_is_mid_side = mid_side;
         }
+        let channel = &mut channels[channel_index];
         channel.clear();
         read_block(group, header, &block_header, channel)?;
-    }
-    for (pair, &mid_side) in pair_mid_side.iter().enumerate() {
-        if mid_side {
-            let base = pair * 2;
-            let (left_half, right_half) = channels[base..base + 2].split_at_mut(1);
+        if channel_index % 2 == 1 && pair_is_mid_side {
+            let (left_half, right_half) =
+                channels[channel_index - 1..=channel_index].split_at_mut(1);
             decode_mid_side(&mut left_half[0], &mut right_half[0], format);
         }
     }
@@ -286,7 +293,8 @@ pub fn decode_group_fixed(
     let mut rest = group;
     let mut mid_side = false;
     for (channel, values) in out.iter_mut().take(channels).enumerate() {
-        let block = BlockHeader::read(&mut rest)?;
+        let (block, after_header) = BlockHeader::from_slice(rest)?;
+        rest = after_header;
         if block.sample_format() != format {
             return Err(Error::InvalidHeader("sample format changes between blocks"));
         }

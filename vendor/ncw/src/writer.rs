@@ -36,7 +36,7 @@ fn validate(samples: &[i32], spec: PcmSpec) -> Result<usize> {
             "writer requires mono/stereo PCM16/24 with nonzero sample rate",
         ));
     }
-    if samples.len() % spec.channels as usize != 0 {
+    if !samples.len().is_multiple_of(spec.channels as usize) {
         return Err(invalid("incomplete sample frame"));
     }
     let limit = 1i32 << (spec.bits_per_sample - 1);
@@ -261,8 +261,10 @@ pub fn encode_pcm_with_template(
         return Err(invalid("invalid template table/data bounds"));
     }
     let offsets: Vec<usize> = template[table..start]
-        .chunks_exact(4)
-        .map(|v| u32::from_le_bytes(v.try_into().unwrap()) as usize)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&v| u32::from_le_bytes(v) as usize)
         .collect();
     if offsets[0] != 0
         || offsets[count] != header.data_size as usize

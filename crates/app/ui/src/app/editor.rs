@@ -24,7 +24,7 @@ pub(super) mod widgets;
 use std::borrow::Cow;
 
 use kontra_design::ui::{self, Plane, PressTone, SwitchKind, TextSize, TextTone};
-use kontra_design::{CONTROL, SPACE, kit};
+use kontra_design::{CONTROL, SPACE};
 use kontra_protocol::edit::{
     EditScope, EditorEffectSlot, EditorGroup, EditorModRoute, EditorRack, EditorScriptSlot,
     EditorSnapshot, EditorZone,
@@ -174,17 +174,31 @@ fn state_id(n: usize) -> Id {
     Id::from(format!("ed-{n}-wb-state"))
 }
 
+/// A visual row can be reused for another instrument with the same script revision.
+fn take_state(ui: &mut Ui, p: &Part, n: usize) -> WorkbenchUiState {
+    let mut state = std::mem::take(ui.local::<WorkbenchUiState>(state_id(n)));
+    let instrument = Some((p.slot, p.generation));
+    if state.instrument != instrument {
+        state = WorkbenchUiState {
+            instrument,
+            ..Default::default()
+        };
+        scripting::clear_local(ui, n);
+    }
+    state
+}
+
 /// The editor's share of the part's strip: its views, then what acts on every edit, sitting on
 /// `Plane::Sidebar` (`#1c1c1c`) via [`ui::head`].
 pub(super) fn strip(
     ui: &mut Ui,
+    t: &Tokens,
     p: &Part,
     n: usize,
     v: &mut View,
     out: &mut Vec<Action>,
 ) -> (El, El) {
-    let t: Tokens = kit();
-    let mut state = std::mem::take(ui.local::<WorkbenchUiState>(state_id(n)));
+    let mut state = take_state(ui, p, n);
     // The selection's pillar may have moved since: a tree jump, a restored tab, a test.
     if !state.initialized || v.editor_selection.pillar != state.last_pillar {
         state.sub_tab = WorkbenchTab::from_pillar(v.editor_selection.pillar);
@@ -195,10 +209,10 @@ pub(super) fn strip(
     let mut tabs = Vec::with_capacity(WorkbenchTab::LABELS.len());
     let mut picked = None;
     for (i, name) in WorkbenchTab::LABELS.into_iter().enumerate() {
-        let mut active = at == Some(i);
+        let mut active = at == i;
         let tab = ui::switch(
             ui,
-            &t,
+            t,
             format!("ed-{n}-tabs:{i}"),
             SwitchKind::Plain,
             name,
@@ -222,7 +236,7 @@ pub(super) fn strip(
     let mut step = |what: &str, name: &str, does: Option<&String>, act: Action| {
         let r = ui::press(
             ui,
-            &t,
+            t,
             format!("ed-{n}-{what}"),
             None,
             name,
@@ -242,7 +256,7 @@ pub(super) fn strip(
     let mut ab_on = snap.is_some_and(|s| s.ab_original);
     let ab = ui::switch(
         ui,
-        &t,
+        t,
         format!("ed-{n}-ab"),
         SwitchKind::Plain,
         "A/B",
@@ -255,7 +269,7 @@ pub(super) fn strip(
     let edits = snap.map_or(0, |s| s.delta_count);
     let save = ui::press(
         ui,
-        &t,
+        t,
         format!("ed-{n}-save-delta"),
         None,
         "Save",
@@ -268,13 +282,13 @@ pub(super) fn strip(
     if save.changed {
         out.push(Action::SaveDelta(n));
     }
-    let views = ui::head(&t, Plane::Sidebar, row(tabs), row([]));
+    let views = ui::head(t, Plane::Sidebar, row(tabs), row([]));
     let end = ui::head(
-        &t,
+        t,
         Plane::Sidebar,
         row([]),
         ui::across(
-            &t,
+            t,
             [
                 undo,
                 redo,
@@ -286,24 +300,31 @@ pub(super) fn strip(
     (views, end)
 }
 
+fn scroll_pane(t: &Tokens, part: usize, view: El, height: f32) -> El {
+    view.pad((0.0, t.space.s, 0.0, 0.0))
+        .max_h(height)
+        .scroll_y()
+        .id(format!("ed-{part}-main-scroll"))
+}
+
 /// `room`: the height the rack leaves under the part's header, 0 while unknown.
 #[allow(clippy::too_many_lines)]
 pub(super) fn view(
     ui: &mut Ui,
+    t: &Tokens,
     p: &Part,
     n: usize,
     room: f32,
     v: &mut View,
     out: &mut Vec<Action>,
 ) -> El {
-    let t: Tokens = kit();
     let snap = project_snapshot(p, n);
     let part_u8 = u8::try_from(n).unwrap_or(0);
     if matches!(v.editor_selection.scope, EditScope::Part(id) if id != part_u8) {
         v.editor_selection.scope = EditScope::Part(part_u8);
     }
     // Out of `ui.local` for the frame, so `ui` stays borrowable.
-    let mut state = std::mem::take(ui.local::<WorkbenchUiState>(state_id(n)));
+    let mut state = take_state(ui, p, n);
     if !state.initialized || v.editor_selection.pillar != state.last_pillar {
         state.sub_tab = WorkbenchTab::from_pillar(v.editor_selection.pillar);
         state.last_pillar = v.editor_selection.pillar;
@@ -324,7 +345,7 @@ pub(super) fn view(
     if v.editor_selection.edit_all_groups {
         let exit_all = ui::press(
             ui,
-            &t,
+            t,
             format!("ed-{n}-edit-all-banner-exit"),
             None,
             "Single Group",
@@ -334,11 +355,11 @@ pub(super) fn view(
             v.editor_selection.edit_all_groups = false;
         }
         let warn = strip_nowrap(
-            &t,
+            t,
             [
-                dot(&t, Tone::Warning),
+                dot(t, Tone::Warning),
                 ui::text(
-                    &t,
+                    t,
                     format!("Editing all {} groups", snap.groups.len()),
                     TextSize::Body,
                     TextTone::Warning,
@@ -346,7 +367,7 @@ pub(super) fn view(
             ],
         );
         shell_items.push(
-            ui::head(&t, Plane::Panel, warn, exit_all.el).id(format!("ed-{n}-edit-all-banner")),
+            ui::head(t, Plane::Panel, warn, exit_all.el).id(format!("ed-{n}-edit-all-banner")),
         );
     }
 
@@ -362,11 +383,21 @@ pub(super) fn view(
     } else {
         CONTROL * 20.0
     };
-    let show_tree = state.sub_tab.shows_tree() && state.tree_visible;
+    let show_tree = match state.sub_tab {
+        WorkbenchTab::Map => true,
+        // The graph is itself a group navigator. Reclaim the tree's width for the signal paths.
+        WorkbenchTab::Sound => {
+            (!state.setup_graph_open && !*ui.local::<bool>(format!("ed-{n}-sf-max")))
+                || widgets::resolve_group(&snap, &v.editor_selection, &state).is_none()
+        }
+        // The in-dock group picker only exists once a valid group is selected.
+        WorkbenchTab::Mod => widgets::resolve_group(&snap, &v.editor_selection, &state).is_none(),
+        WorkbenchTab::Script | WorkbenchTab::MixInspector => false,
+    };
     let tree_parts = if show_tree {
         let (_, split_handle) = splitter(
             ui,
-            &t,
+            t,
             &format!("ed-{n}-tree-split"),
             &mut state.tree_split,
             body_w,
@@ -375,11 +406,11 @@ pub(super) fn view(
         );
         state.tree_split = state.tree_split.clamp(0.14, 0.34);
         let tree_pane = ui::region(
-            &t,
+            t,
             Plane::Sidebar,
             tree::view(
                 ui,
-                &t,
+                t,
                 p,
                 &snap,
                 n,
@@ -390,6 +421,7 @@ pub(super) fn view(
             ),
         )
         .w(Len::Pct(state.tree_split * 100.0))
+        .min_w(CONTROL * 10.0)
         .h(pane_h)
         .shrink(0);
         Some((tree_pane, split_handle))
@@ -399,37 +431,62 @@ pub(super) fn view(
 
     // Before the views: it settles which parameter a pulled modulator is nearest to this frame.
     mod_link::begin(ui, n, &snap, &mut state.mod_link);
+    let pinned_dock = matches!(state.sub_tab, WorkbenchTab::Sound | WorkbenchTab::Mod);
     let main_view = match state.sub_tab {
         WorkbenchTab::Map => mapping_wave::view(
             ui,
-            &t,
+            t,
             &snap,
             n,
+            pane_h,
             v.playing,
             &mut v.editor_selection,
             &mut state,
             out,
         ),
-        WorkbenchTab::Sound => {
-            signal_flow::view(ui, &t, &snap, n, &mut v.editor_selection, &mut state, out)
+        WorkbenchTab::Sound => signal_flow::view(
+            ui,
+            t,
+            &snap,
+            n,
+            &mut v.editor_selection,
+            &mut state,
+            out,
+            p,
+            pane_h,
+        ),
+        WorkbenchTab::MixInspector => {
+            fx_chain::view(ui, t, &snap, p, v, n, pane_h, &mut state, out)
         }
-        WorkbenchTab::MixInspector => fx_chain::view(ui, &t, &snap, p, v, n, &mut state, out),
-        WorkbenchTab::Mod => {
-            modulation::view(ui, &t, &snap, n, &mut v.editor_selection, &mut state, out)
-        }
-        WorkbenchTab::Script => {
-            scripting::view(ui, &t, &snap, n, &mut v.editor_selection, &mut state, out)
-        }
+        WorkbenchTab::Mod => modulation::view(
+            ui,
+            t,
+            &snap,
+            n,
+            pane_h,
+            &mut v.editor_selection,
+            &mut state,
+            out,
+        ),
+        WorkbenchTab::Script => scripting::view(
+            ui,
+            t,
+            &snap,
+            n,
+            pane_h,
+            &mut v.editor_selection,
+            &mut state,
+            out,
+        ),
     };
 
-    let main_pane = main_view
-        .flex(1.0)
-        .min_w(0)
-        // Clear of the scroll thumb.
-        .pad((0.0, t.space.s, 0.0, 0.0))
-        .max_h(pane_h)
-        .scroll_y()
-        .id(format!("ed-{n}-main-scroll"));
+    let main_pane = if pinned_dock {
+        main_view.h(pane_h)
+    } else {
+        scroll_pane(t, n, main_view, pane_h)
+    }
+    .flex(1.0)
+    .min_w(0);
 
     if let Some((group, route)) = state.mod_link.take_inspected() {
         state.selected_mod = ModSelection::Route { group, route };
@@ -445,7 +502,7 @@ pub(super) fn view(
         .align(Align::Stretch)
         .w(Len::Fill)
         .id(&body_id);
-    let cable = mod_link::cable(ui, &t, &body_id, &state.mod_link);
+    let cable = mod_link::cable(ui, t, &body_id, &state.mod_link);
     let split_body = stack([split_body, cable]);
 
     shell_items.push(split_body);
@@ -453,7 +510,7 @@ pub(super) fn view(
     // Put state back into `ui.local`
     *ui.local::<WorkbenchUiState>(state_id(n)) = state;
 
-    ui::region(&t, Plane::Stage, ui::down(&t, shell_items))
+    ui::region(t, Plane::Stage, ui::down(t, shell_items))
 }
 
 #[cfg(test)]
@@ -515,7 +572,9 @@ mod tests {
         let mut out = Vec::new();
         for _ in 0..2 {
             bench.frame(Input::default(), &mut |ui| {
-                view(ui, &p, 0, 760.0, &mut v, &mut out).w(1280.0).h(760.0)
+                view(ui, &t, &p, 0, 760.0, &mut v, &mut out)
+                    .w(1280.0)
+                    .h(760.0)
             });
         }
 

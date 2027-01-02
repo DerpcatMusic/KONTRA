@@ -6,7 +6,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use kontra_engine::{Callbacks, Engine, ir::Law};
+use kontra_engine::{
+    Callbacks, Engine,
+    ir::{Impact, Law},
+};
 use kontra_stream::{Store, StoreConfig};
 use serde_json::{Value, json};
 
@@ -45,6 +48,21 @@ fn decoder(
         }
         Ok(pictures.failures().first().map(|f| f.reason.clone()))
     }
+}
+
+/// A script without an interface: nothing is missing.
+const NO_UI: &str = "no UI model";
+
+/// Assets that were read and then failed to decode. An unresolved one is
+/// counted apart.
+fn undecoded(ui: &[Value]) -> usize {
+    (ui.iter().filter_map(|m| m.get("assets")?.as_array()))
+        .flatten()
+        .filter(|a| {
+            let is = |key, want| a.get(key).and_then(Value::as_str) == Some(want);
+            is("decode_status", "failed") && is("read_status", "resolved")
+        })
+        .count()
 }
 
 pub fn run(path: &Path, decode_assets: bool) -> Result<(Value, String)> {
@@ -138,6 +156,10 @@ pub fn run(path: &Path, decode_assets: bool) -> Result<(Value, String)> {
         let compiled = runtime.and_then(|slot| loaded.plan.scripts.get(slot));
         if let Some(fields) = row.as_object_mut() {
             fields.insert("runtime_slot".into(), json!(runtime));
+            if let Some(status) = loaded.script_statuses.get(original) {
+                fields.insert("source_slot".into(), json!(status.slot));
+                fields.insert("compile_error".into(), json!(status.error));
+            }
             fields.insert(
                 "compile_status".into(),
                 json!(if compiled.is_some() {
@@ -169,7 +191,7 @@ pub fn run(path: &Path, decode_assets: bool) -> Result<(Value, String)> {
                 );
                 fields.insert(
                     "callback_entry_kind".into(),
-                    json!(if script.foreign.is_some() {
+                    json!(if script.is_foreign() {
                         "foreign_dispatch"
                     } else {
                         "bytecode_offset"
@@ -188,6 +210,7 @@ pub fn run(path: &Path, decode_assets: bool) -> Result<(Value, String)> {
     let mut input_zones = 0usize;
     let mut unprepared_reasons: BTreeMap<&str, usize> = BTreeMap::new();
     for (group_id, group) in groups.iter_mut().enumerate() {
+        let dormant = group.get("purged").and_then(Value::as_bool) == Some(true);
         if let Some(items) = group.get_mut("zones").and_then(Value::as_array_mut) {
             input_zones += items.len();
             for (member, zone) in items.iter_mut().enumerate() {
@@ -196,6 +219,7 @@ pub fn run(path: &Path, decode_assets: bool) -> Result<(Value, String)> {
                         .then(|| prepared.contains(&(group_id, member)));
                     let reason = match present {
                         Some(true) => None,
+                        _ if dormant => Some("purged_group"),
                         Some(false) => fields
                             .get("sample")
                             .and_then(Value::as_u64)
@@ -218,7 +242,7 @@ pub fn run(path: &Path, decode_assets: bool) -> Result<(Value, String)> {
         .iter()
         .map(|d| {
             json!({
-                "impact": format!("{:?}", d.impact), "feature": d.feature, "detail": d.detail,
+                "impact": format!("{:?}", d.impact), "feature": d.feature, "kind": format!("{:?}", d.kind()), "detail": d.detail,
             })
         })
         .collect();
@@ -241,7 +265,7 @@ pub fn run(path: &Path, decode_assets: bool) -> Result<(Value, String)> {
         } else if let Some(page) = page {
             Ok(kontra_host::ui::lua::tree(page, &metadata))
         } else {
-            Err("no UI model".to_owned())
+            Err(NO_UI.to_owned())
         };
         ui_time += started.elapsed();
         let tree = match tree {
@@ -291,6 +315,7 @@ pub fn run(path: &Path, decode_assets: bool) -> Result<(Value, String)> {
             "unsupported":tree.unsupported.iter().map(|u| format!("{u:?}")).collect::<Vec<_>>() }));
     }
 
+    let undecoded_assets = undecoded(&ui);
     let (resolved_assets, unresolved_assets) = ui
         .iter()
         .filter_map(|model| model.get("assets").and_then(Value::as_array))
@@ -309,6 +334,9 @@ pub fn run(path: &Path, decode_assets: bool) -> Result<(Value, String)> {
         "law application provenance outside instrumented Kontakt and UVI paths; UVI cross-node mapper inputs",
         "reason for unresolved UI assets",
     ];
+    if !decode_assets {
+        unavailable.push("whether UI assets decode (run with --decode-assets)");
+    }
     if mapping.is_none() {
         unavailable.extend([
             "original-to-runtime script slot mapping",
@@ -331,6 +359,57 @@ pub fn run(path: &Path, decode_assets: bool) -> Result<(Value, String)> {
         })
         .collect();
     let faults = format!("{:?}", engine.script_faults());
+    let impact = |want| {
+        (loaded.diagnostics.iter())
+            .filter(|d| d.impact == want)
+            .count()
+    };
+    let gaps = engine.runtime_gaps();
+    // Counts only what this command looked at; `unavailable` names the rest.
+    let losses = [
+        ("broken diagnostics", impact(Impact::Broken)),
+        ("audible diagnostics", impact(Impact::Audible)),
+        ("cosmetic diagnostics", impact(Impact::Cosmetic)),
+        (
+            "failed zones",
+            (loaded.load_summary.unprepared_reasons.iter())
+                .map(|(_, n)| n)
+                .sum::<usize>()
+                .max(input_zones.saturating_sub(zones + loaded.load_summary.zones_dormant)),
+        ),
+        (
+            "scripts not compiled",
+            (loaded.script_statuses.iter())
+                .filter(|s| !s.compiled)
+                .count(),
+        ),
+        (
+            "interfaces not built",
+            (ui.iter().filter_map(|m| m.get("error")?.as_str()))
+                .filter(|e| *e != NO_UI)
+                .count(),
+        ),
+        (
+            "interface gaps",
+            (ui.iter().filter_map(|m| m.get("unsupported")?.as_array()))
+                .map(Vec::len)
+                .sum(),
+        ),
+        ("unresolved interface assets", unresolved_assets),
+        ("undecodable interface assets", undecoded_assets),
+        ("unhandled script actions", engine.unhandled_actions().len()),
+        (
+            "engine parameter gaps",
+            gaps.par_gaps().len() + usize::from(gaps.par_gaps_overflow_calls > 0),
+        ),
+        (
+            "scripts with faults",
+            (engine.script_slot_faults().into_iter().flatten())
+                .filter(|f| *f != kontra_engine::Faults::default())
+                .count(),
+        ),
+    ];
+    let losses: BTreeMap<&str, usize> = losses.into_iter().filter(|(_, n)| *n > 0).collect();
     let summary = format!(
         "{}\n  samples: {}; groups: {}; zones: {} translated / {} prepared; scripts: {}; UI models: {}\n  unprepared zones by reason: {unprepared_reasons:?}\n  diagnostics: {}; init unanswered: {}; unanswered engine parameters: {}; script faults: {}\n  compiled callback/dispatch entries: {callback_summary}; referenced UI assets: {resolved_assets} resolved / {unresolved_assets} not resolved\n  recorded translator law applications: {}; other law provenance unavailable\n",
         loaded.name,
@@ -357,11 +436,19 @@ pub fn run(path: &Path, decode_assets: bool) -> Result<(Value, String)> {
         heads_start.elapsed()
     });
     let timings = json!({"time_to_first_note_seconds": first_note.as_secs_f64(), "heads_seconds": heads_time.map(|t| t.as_secs_f64()), "read_seconds": read_time.as_secs_f64(),"translate_seconds": translate_time.map(|t| t.as_secs_f64()), "file_open_seconds": build_times.files.as_secs_f64(), "prepare_seconds": build_times.prepare.as_secs_f64(), "script_seconds": build_times.scripts.as_secs_f64(), "engine_init_seconds": engine_init_time.as_secs_f64(), "ui_seconds": ui_time.as_secs_f64(), "pinned_bytes": pinned_bytes});
-    let summary = format!("{summary}  load stages: {timings}\n");
+    let summary = format!(
+        "{summary}  known losses: {}\n  load stages: {timings}\n",
+        if losses.is_empty() {
+            "none".to_owned()
+        } else {
+            format!("{losses:?}")
+        }
+    );
     Ok((
         json!({"timings": timings, "schema_version": 1, "command": "load", "instrument": path,
         "engine": "v3", "result": {"name": loaded.name, "samples": samples, "groups": groups,
-        "translated_zones": input_zones, "prepared_zones": zones, "unprepared_reasons": unprepared_reasons, "effects": effects, "slot_parameter_laws": parameter_laws, "scripts": scripts, "ui": ui,
+        "dormant_zones":loaded.load_summary.zones_dormant, "failed_zone_reasons":loaded.load_summary.unprepared_reasons, "translated_zones": input_zones, "prepared_zones": zones, "unprepared_reasons": unprepared_reasons, "effects": effects, "slot_parameter_laws": parameter_laws, "scripts": scripts, "ui": ui,
+        "no_known_losses": losses.is_empty(), "known_losses": losses,
         "diagnostics": diagnostics, "init_unanswered": unanswered, "init_unanswered_pars": unanswered_pars, "script_faults": faults,
         "laws": null, "law_applications": law_applications.iter().map(|a| json!({"law_id":a.id.0, "location":a.location, "input":a.input, "output":a.output})).collect::<Vec<_>>(), "law_coverage":"partial: Kontakt group/zone gain-pan-tune, group envelopes/release counter, timed envelopes/LFO/flex gate/EQ, external volume/lag/EQ/LFO rate/shapers saved EQ/filters, compressor/limiter, time floor, stream and filter lookups; UVI keygroup/zone gain-pan-tune, amplitude/AHD envelopes, LFO shape, matrix cell, filter and key/velocity fades", "compiled_callback_count": callback_count, "script_mapping_available": mapping.is_some(), "unavailable": unavailable}}),
         summary,
@@ -476,6 +563,39 @@ fn absent_reason(sample: usize, sample_count: usize, resident: &HashSet<usize>) 
 mod tests {
     use super::*;
     use kontra_engine::ir::FormulaId;
+
+    #[test]
+    fn a_load_says_what_it_lost_and_what_it_did_not_look_at() {
+        let dir = std::env::temp_dir().join(format!("kontra-inspect-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tone.sfz");
+        let load = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            run(&path, false).unwrap()
+        };
+        let (whole, summary) = load("<region> sample=*sine key=60\n");
+        assert_eq!(whole["result"]["no_known_losses"], true, "{summary}");
+        assert!(summary.contains("known losses: none"), "{summary}");
+        let unavailable = whole["result"]["unavailable"].to_string();
+        assert!(unavailable.contains("--decode-assets"), "{unavailable}");
+
+        let (partial, summary) =
+            load("<region> sample=*sine key=60\n<region> sample=gone.wav key=61\n");
+        assert_eq!(partial["result"]["no_known_losses"], false, "{summary}");
+        assert!(!summary.contains("known losses: none"), "{summary}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_corrupt_asset_is_a_loss_and_a_missing_one_is_not_counted_twice() {
+        let asset = |read, decode| json!({"read_status": read, "decode_status": decode});
+        let ui = [json!({"assets": [
+            asset("resolved", "decoded"),
+            asset("resolved", "failed"),
+            asset("not_resolved", "failed"),
+        ]})];
+        assert_eq!(undecoded(&ui), 1);
+    }
 
     #[test]
     fn law_shapes_preserve_parameters_and_points() {

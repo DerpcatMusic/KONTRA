@@ -262,6 +262,14 @@ pub fn sync_unit(beats: f32) -> i32 {
         .map_or(0, |(i, _)| i as i32)
 }
 
+/// Encodes a saved `(synced, beats)` pair into a KSP `$NI_SYNC_UNIT_*` code
+/// (`0.0` = `$NI_SYNC_UNIT_ABS` when free-running, else the nearest unit index).
+#[must_use]
+#[inline]
+pub fn sync_code(synced: bool, beats: f32) -> f32 {
+    if synced { sync_unit(beats) as f32 } else { 0.0 }
+}
+
 #[must_use]
 pub fn f32_le(bytes: &[u8], at: usize) -> Option<f32> {
     Some(f32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?)).filter(|v| v.is_finite())

@@ -32,6 +32,12 @@ pub(crate) struct Transport {
 }
 
 impl Transport {
+    pub(super) fn clear_listeners(&mut self, slot: usize) {
+        if let Some(bits) = self.listens.get_mut(slot) {
+            *bits = 0;
+        }
+    }
+
     pub(crate) fn new(slots: usize) -> Self {
         Self {
             playing: false,

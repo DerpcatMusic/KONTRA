@@ -623,6 +623,39 @@ impl Widget {
         self.images.iter().find(|i| i.role == role).map(|i| i.asset)
     }
 
+    /// Frame extent including inset, and the axes that should keep an
+    /// authored dimension. Used by both page sizing and widget layout.
+    #[must_use]
+    pub fn layout_picture(&self, assets: &[Asset]) -> Option<(Size, [bool; 2])> {
+        self.images
+            .iter()
+            .filter(|image| image.role != Role::Handle)
+            .find_map(|image| {
+                let AssetKind::Image(meta) = &assets.get(image.asset.0)?.kind else {
+                    return None;
+                };
+                let mut size = meta.size?;
+                let mut keep = meta.stretch;
+                // A single static KSP tab overlay can cover several rows (#1641).
+                // Its image must not enlarge the scripted hit area over controls below.
+                if image.role == Role::Strip
+                    && image.strip_mode == StripMode::SixStateKontakt
+                    && matches!(self.kind, Kind::Button { .. } | Kind::Switch)
+                    && meta.frames == 1
+                    && !meta.alpha
+                    && !self.default_axes[1]
+                    && self.rect.height > 0.
+                    && size.height > self.rect.height
+                {
+                    keep[1] = true;
+                    keep[0] |= !self.default_axes[0] && self.rect.width > 0.;
+                }
+                size.width += f64::from(image.inset[0]);
+                size.height += f64::from(image.inset[1]);
+                Some((size, keep))
+            })
+    }
+
     /// A button or switch whose picture carries the label (no text, has strip).
     pub fn label_in_image(&self) -> bool {
         matches!(self.kind, Kind::Button { .. } | Kind::Switch)
