@@ -38,6 +38,9 @@ impl WrittenPar {
     }
 }
 
+/// What a parameter stands at now; `None` where it is gone.
+pub type Read<'a> = &'a mut dyn FnMut(&WrittenPar) -> Option<i32>;
+
 /// Every [`WrittenPar`], found by its place. It has no room and keeps nothing
 /// until [`Self::start`]; recording never allocates.
 #[derive(Default)]
@@ -45,6 +48,10 @@ pub struct Written {
     list: Vec<WrittenPar>,
     index: Box<[u16]>,
     order: u32,
+    /// Whether more than one script has set some.
+    shared: bool,
+    /// Each one's order and what it read as, from [`Self::before_edit`].
+    seen: Vec<(u32, Option<i32>)>,
 }
 
 impl Written {
@@ -52,12 +59,60 @@ impl Written {
     pub fn start(&mut self) {
         self.list = Vec::with_capacity(KEPT);
         self.index = vec![EMPTY; PLACES].into();
+        self.seen = Vec::with_capacity(KEPT);
     }
 
     /// The parameters kept, in no order.
     #[must_use]
     pub fn list(&self) -> &[WrittenPar] {
         &self.list
+    }
+
+    /// Counts every change kept so far.
+    #[must_use]
+    pub fn changes(&self) -> u32 {
+        self.order
+    }
+
+    /// Notes what each reads as (`read`) before the host edits the sound.
+    pub fn before_edit(&mut self, read: Read<'_>) {
+        self.seen.clear();
+        let seen = self.list.iter().map(|p| (p.order, read(p)));
+        self.seen.extend(seen);
+    }
+
+    /// Forgets those the edit moved: the host saves its own edit, and a
+    /// script's older value must not be set over it on reopen.
+    pub fn after_edit(&mut self, read: Read<'_>) {
+        let (kept, mut seen) = (self.list.len(), self.seen.iter());
+        self.list.retain(|p| {
+            seen.next()
+                .is_none_or(|&(order, was)| order != p.order || was == read(p))
+        });
+        if self.list.len() == kept {
+            return;
+        }
+        self.order = self.order.wrapping_add(1);
+        self.index.fill(EMPTY);
+        for (n, p) in (0u16..).zip(&self.list) {
+            let mut place = p.place();
+            while self.index.get(place).is_some_and(|&e| e != EMPTY) {
+                place = (place + 1) % PLACES;
+            }
+            if let Some(entry) = self.index.get_mut(place) {
+                *entry = n;
+            }
+        }
+    }
+
+    /// Whether another script has since set something else where `par` is set.
+    fn overtaken(&self, par: &WrittenPar) -> bool {
+        self.list.iter().any(|o| {
+            o.script != par.script
+                && o.order > par.order
+                && o.value != par.value
+                && o.at[..2] == par.at[..2]
+        })
     }
 
     /// Forgets them all, and goes on keeping.
@@ -84,16 +139,21 @@ impl Written {
         }
     }
 
-    /// Keeps `par`, as the latest when its value is new.
+    /// Keeps `par`, as the latest when its value is new or another script's
+    /// came between.
     pub fn keep(&mut self, mut par: WrittenPar) {
         let mut place = par.place();
         // Without room the index has no places.
-        while let Some(entry) = self.index.get_mut(place) {
-            match self.list.get_mut(usize::from(*entry)) {
+        while let Some(&entry) = self.index.get(place) {
+            match self.list.get(usize::from(entry)) {
                 Some(old) if old.same_place(&par) => {
-                    if old.value != par.value {
+                    par.order = old.order;
+                    if old.value != par.value || self.shared && self.overtaken(&par) {
                         self.order = self.order.wrapping_add(1);
-                        (old.value, old.order) = (par.value, self.order);
+                        par.order = self.order;
+                        if let Some(old) = self.list.get_mut(usize::from(entry)) {
+                            *old = par;
+                        }
                     }
                     return;
                 }
@@ -102,7 +162,10 @@ impl Written {
                     if self.list.len() < KEPT {
                         self.order = self.order.wrapping_add(1);
                         par.order = self.order;
-                        *entry = self.list.len() as u16;
+                        if let Some(entry) = self.index.get_mut(place) {
+                            *entry = self.list.len() as u16;
+                        }
+                        self.shared |= self.list.first().is_some_and(|p| p.script != par.script);
                         self.list.push(par);
                     }
                     return;
@@ -144,6 +207,48 @@ mod tests {
         kept.sort_by_key(|p| p.order);
         let kept: Vec<_> = kept.iter().map(|p| (p.par, p.value)).collect();
         assert_eq!(kept, [(2, 20), (1, 11)]);
+    }
+
+    #[test]
+    fn a_value_set_again_over_another_scripts_becomes_the_latest() {
+        let other = WrittenPar {
+            script: 1,
+            ..par(7, 1)
+        };
+        let mut w = started();
+        w.keep(par(1, 0));
+        w.keep(other);
+        w.keep(par(1, 0));
+        let last = w.list().iter().max_by_key(|p| p.order).unwrap();
+        assert_eq!((last.script, last.value), (0, 0));
+        let changes = w.changes();
+        w.keep(par(1, 0));
+        assert_eq!(w.changes(), changes, "setting it again is no change");
+    }
+
+    #[test]
+    fn only_what_an_edit_moved_is_forgotten_and_the_rest_is_still_found() {
+        let mut w = started();
+        for n in 0..KEPT as i32 {
+            w.keep(par(n, n));
+        }
+        let (room, changes) = (w.list.capacity(), w.changes());
+        w.before_edit(&mut |p| Some(p.value));
+        // A script's answer to the edit is newer than the edit.
+        w.keep(par(4, 40));
+        w.after_edit(&mut |p| Some(p.value + i32::from(p.par % 2 == 0)));
+        assert_ne!(w.changes(), changes);
+        assert_eq!(w.list.len(), KEPT / 2 + 1);
+        assert!(w.list.iter().all(|p| p.par == 4 || p.par % 2 == 1));
+        for n in (1..KEPT as i32).step_by(2) {
+            w.keep(par(n, n + 1));
+        }
+        assert_eq!(w.list.len(), KEPT / 2 + 1, "each was found again");
+        assert_eq!(w.list.capacity(), room);
+        let changes = w.changes();
+        w.before_edit(&mut |p| Some(p.value));
+        w.after_edit(&mut |p| Some(p.value));
+        assert_eq!(w.changes(), changes);
     }
 
     #[test]

@@ -1409,6 +1409,213 @@ mod rack {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// An instrument whose buttons each switch an effect (a quarter of the
+    /// level) on: one of the instrument, one of its only group, one of its
+    /// second bus, and, two seconds late, the instrument's second.
+    fn effect_buttons(dir: &std::path::Path) -> std::path::PathBuf {
+        use kontra_engine::ir;
+        let _ = std::fs::remove_dir_all(dir);
+        sfz_library(dir, "");
+        let gain = Some(ir::Effect {
+            kind: ir::EffectKind::Gain(0.25),
+            bypass: true,
+            output: 1.0,
+            dry: 0.0,
+        });
+        let mut instrument = kontra_host::instrument::read(&dir.join("x.sfz")).unwrap();
+        instrument.inserts = vec![gain.clone(), gain.clone()];
+        instrument.groups[0].inserts = vec![gain];
+        let mut source = String::from("on init\n");
+        for n in 0..4 {
+            source += &format!("declare ui_switch $s{n}\nmake_persistent($s{n})\n");
+        }
+        source += "end on\n";
+        for (n, wait, at) in [
+            (0, "", "-1, 0, 1"),
+            (1, "", "0, 0, -1"),
+            (2, "", "-1, 0, $NI_BUS_OFFSET + 1"),
+            (3, "wait(2000000)\n", "-1, 1, 1"),
+        ] {
+            source += &format!(
+                "on ui_control ($s{n})\n{wait}set_engine_par($ENGINE_PAR_EFFECT_BYPASS, 1 - $s{n}, {at})\nend on\n"
+            );
+        }
+        instrument.scripts = vec![ir::Script {
+            name: "s".into(),
+            slot: 0,
+            dialect: ir::Dialect::Ksp,
+            source,
+            saved: Vec::new(),
+            data: Vec::new(),
+            links: Vec::new(),
+            container: None,
+            player: false,
+            midi_channel: None,
+        }];
+        let file = dir.join("x.kontra");
+        let spec = kontra_format_native::from_ir(&instrument, Some(dir)).unwrap();
+        std::fs::write(&file, kontra_format_native::to_binary(&spec).unwrap()).unwrap();
+        file
+    }
+
+    fn idle(rack: &mut Rack, audio: &mut RackAudio, blocks: usize) {
+        for _ in 0..blocks {
+            rack.tick();
+            audio.process(BLOCK, &[]);
+        }
+        rack.tick();
+    }
+
+    /// The level of a held note, which then ends.
+    fn held_level(rack: &mut Rack, audio: &mut RackAudio) -> f32 {
+        idle(rack, audio, 8);
+        audio.process(BLOCK, &[(0, note(0))]);
+        let mut peak = 0.0f32;
+        for _ in 0..8 {
+            audio.process(BLOCK, &[]);
+            peak = (audio.output(0, BLOCK).iter()).fold(peak, |p, f| p.max(f[0].abs()));
+        }
+        let off = Event::NoteOff(kontra_engine::HostPattern {
+            port: 0,
+            channel: 0,
+            key: 60,
+            id: -1,
+            clap: true,
+        });
+        audio.process(BLOCK, &[(0, off)]);
+        while audio.output(0, BLOCK).iter().any(|f| f[0].abs() > 1e-4) {
+            audio.process(BLOCK, &[]);
+        }
+        idle(rack, audio, 8);
+        peak
+    }
+
+    /// The level of `rack`'s project when it reopens.
+    fn reopened(rack: &Rack) -> f32 {
+        let saved = kontra_host::state::Saved::parse(&rack.save().write()).unwrap();
+        let (mut again, mut audio) = self::rack();
+        assert!(again.restore(&saved).is_empty());
+        held_level(&mut again, &mut audio)
+    }
+
+    fn places(rack: &Rack) -> Vec<([i32; 3], i32)> {
+        let part = &rack.save().parts[0];
+        part.engine_pars.iter().map(|p| (p.at, p.value)).collect()
+    }
+
+    /// The mixer bypasses an effect a button switched on: the project reopens
+    /// with it bypassed, until the button is used again.
+    #[test]
+    fn a_later_mixer_edit_and_not_the_button_before_it_is_what_reopens() {
+        use kontra_protocol::mixer::{MixerRack, SlotEdit};
+        let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("effect-mixer");
+        let file = effect_buttons(&dir);
+        for (button, at) in [(0, MixerRack::Inserts), (1, MixerRack::Group(0))] {
+            let (mut rack, mut audio) = rack();
+            rack.load(0, &file).unwrap();
+            let plain = held_level(&mut rack, &mut audio);
+            let about = |level: f32, by: f32| (level / (plain * by) - 1.0).abs() < 0.05;
+            rack.control(0, 0, None, 1.0, Default::default());
+            rack.control(0, 1, None, 1.0, Default::default());
+            assert!(
+                about(held_level(&mut rack, &mut audio), 1.0 / 16.0),
+                "{at:?}"
+            );
+            rack.edit_slot(0, at, 0, SlotEdit::Bypass(true), 0);
+            // No note follows: the project must not need one to keep it.
+            idle(&mut rack, &mut audio, 8);
+            let level_reopened = reopened(&rack);
+            assert!(
+                about(level_reopened, 0.25),
+                "{at:?}: {plain} {level_reopened}"
+            );
+            assert_eq!(places(&rack).len(), 1, "{at:?}: the other button's stays");
+            rack.control(0, button, None, 1.0, Default::default());
+            idle(&mut rack, &mut audio, 8);
+            let level_reopened = reopened(&rack);
+            assert!(
+                about(level_reopened, 1.0 / 16.0),
+                "{at:?}: {plain} {level_reopened}"
+            );
+        }
+        // Another effect in the slot is not the one the button switched.
+        let (mut rack, mut audio) = rack();
+        rack.load(0, &file).unwrap();
+        idle(&mut rack, &mut audio, 8);
+        rack.control(0, 0, None, 1.0, Default::default());
+        idle(&mut rack, &mut audio, 8);
+        assert_eq!(places(&rack), [([-1, 0, 1], 0)]);
+        rack.swap_slot(0, MixerRack::Inserts, 0, None);
+        idle(&mut rack, &mut audio, 8);
+        assert_eq!(places(&rack), []);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The editor builds the engine again for a new bus: what the buttons
+    /// switched still sounds and is still saved, and so is what they switch
+    /// next, each by the place its bus or group has now.
+    #[test]
+    fn buttons_are_still_kept_after_the_editor_builds_the_part_again() {
+        use kontra_protocol::edit::EditOp;
+        let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("effect-editor");
+        let file = effect_buttons(&dir);
+        let (mut rack, mut audio) = rack();
+        rack.load(0, &file).unwrap();
+        let plain = held_level(&mut rack, &mut audio);
+        rack.control(0, 0, None, 1.0, Default::default());
+        idle(&mut rack, &mut audio, 8);
+        let bus = |name: &str| EditOp::AddBus { name: name.into() };
+        let edit = |rack: &mut Rack, op: EditOp| {
+            assert!(rack.apply_edit(0, 0, op.clone(), op).is_some());
+        };
+        for name in ["a", "b"] {
+            edit(&mut rack, bus(name));
+        }
+        let on = held_level(&mut rack, &mut audio);
+        assert!(on < plain * 0.3, "it still sounds: {plain} {on}");
+        rack.control(0, 1, None, 1.0, Default::default());
+        idle(&mut rack, &mut audio, 8);
+        let kept = [([-1, 0, 1], 0), ([0, 0, -1], 0)];
+        assert_eq!(places(&rack), kept);
+        edit(&mut rack, EditOp::AddGroup { name: "g".into() });
+        edit(&mut rack, EditOp::RemoveGroup { group: 0 });
+        assert_eq!(places(&rack), kept[..1]);
+        rack.undo_edit(0);
+        assert_eq!(places(&rack), kept, "the group is back");
+        idle(&mut rack, &mut audio, 8);
+        assert_eq!(places(&rack), kept);
+        use kontra_protocol::mixer::MixerRack;
+        rack.swap_slot(0, MixerRack::Bus(2), 0, Some(0));
+        idle(&mut rack, &mut audio, 8);
+        rack.control(0, 2, None, 1.0, Default::default());
+        idle(&mut rack, &mut audio, 8);
+        assert_eq!(places(&rack).last(), Some(&([-1, 0, 1025], 0)));
+        edit(&mut rack, EditOp::RemoveBus { bus: 1 });
+        idle(&mut rack, &mut audio, 8);
+        assert_eq!(places(&rack).last(), Some(&([-1, 0, 1024], 0)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A button's callback waits and then switches its effect, with nothing
+    /// played and nothing to see: the project has it all the same.
+    #[test]
+    fn an_effect_switched_after_a_wait_is_saved_without_a_note() {
+        let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("effect-late");
+        let file = effect_buttons(&dir);
+        let (mut rack, mut audio) = rack();
+        rack.load(0, &file).unwrap();
+        idle(&mut rack, &mut audio, 8);
+        rack.control(0, 3, None, 1.0, Default::default());
+        idle(&mut rack, &mut audio, 40);
+        assert_eq!(places(&rack), [], "still waiting");
+        idle(&mut rack, &mut audio, 3 * RATE as usize / BLOCK);
+        assert_eq!(places(&rack), [([-1, 1, 1], 0)]);
+        let captures = rack.captures_sent();
+        idle(&mut rack, &mut audio, 100);
+        assert_eq!(rack.captures_sent(), captures, "nothing more to read");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A button whose script keeps no value of its own switches a round robin:
     /// off, the group plays on every step; on, in its turn; and it reopens so.
     #[test]

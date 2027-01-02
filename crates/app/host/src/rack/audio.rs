@@ -33,6 +33,8 @@ struct Playing {
     last_ui_seq: u64,
     last_script_fp: u64,
     last_ui_fp: u64,
+    /// [`Engine::written_changes`] as of the last block.
+    last_kept: u32,
     last_telemetry_fp: u64,
     ui_epoch: u64,
     persist_epoch: u64,
@@ -61,6 +63,7 @@ impl Playing {
         epoch: u64,
     ) -> Self {
         let last_ui_fp = ui_state_fingerprint(&engine);
+        let last_kept = engine.written_changes();
         let last_telemetry_fp = telemetry_fingerprint(&engine);
         let (cur_l, cur_r) = if mix.silent {
             (0.0, 0.0)
@@ -78,6 +81,7 @@ impl Playing {
             last_ui_seq: 0,
             last_script_fp,
             last_ui_fp,
+            last_kept,
             last_telemetry_fp,
             ui_epoch: epoch,
             persist_epoch: epoch,
@@ -1589,6 +1593,13 @@ impl RackAudio {
             drain_ok!(drain_purges, self.channels.zones.purges);
             drain_ok!(drain_unpurges, self.channels.unpurges);
             drain_ok!(drain_files, self.channels.files);
+            // Also what changed without an event or a sign of it in the
+            // interface: a button's effect after a wait, a host's edit.
+            let kept = p.engine.written_changes();
+            if kept != p.last_kept {
+                p.last_kept = kept;
+                p.persist_after_process = true;
+            }
             let fp = script_fingerprint(&p.engine);
             let script_ran = fp != p.last_script_fp;
             if script_ran {
@@ -2281,7 +2292,12 @@ impl RackAudio {
                         p.engine.swap_plan(&mut swap.plan, &swap.edits);
                     }
                     if let Some(racks) = &mut swap.racks {
-                        p.engine.swap_racks(racks);
+                        // A rack grown by a slot holds no edit of the others.
+                        if swap.grown {
+                            p.engine.swap_racks(racks);
+                        } else {
+                            p.engine.edited_by_host(|e| e.swap_racks(racks));
+                        }
                     }
                     p.persist_after_process = true;
                 }
@@ -2305,7 +2321,11 @@ impl RackAudio {
                 if let Some(p) = self.live_part_mut(part, generation)
                     && let Some(new) = unit.take()
                 {
-                    *unit = Some(p.engine.install(new));
+                    if new.request().id == 0 {
+                        p.engine.edited_by_host(|e| *unit = Some(e.install(new)));
+                    } else {
+                        *unit = Some(p.engine.install(new));
+                    }
                 }
                 self.send_pending(PendingReturn::Units(unit));
             }
@@ -2622,7 +2642,9 @@ impl RackAudio {
                 addr,
                 value,
             } => self.run_ui_cmd(part, generation, Some(ui_seq), false, |p| {
-                p.engine.set_param(scope, addr, value);
+                p.engine.edited_by_host(|e| {
+                    e.set_param(scope, addr, value);
+                });
             }),
             Command::SetMacro {
                 part,
@@ -2659,7 +2681,7 @@ impl RackAudio {
                 slot,
                 edit,
             } => self.run_ui_cmd(part, generation, Some(ui_seq), false, |p| {
-                edit_slot(&mut p.engine, at, slot, edit);
+                p.engine.edited_by_host(|e| edit_slot(e, at, slot, edit));
             }),
             Command::NoteLength {
                 part,
@@ -2675,7 +2697,9 @@ impl RackAudio {
                 generation,
                 edit,
             } => self.run_ui_cmd(part, generation, None, false, |p| {
-                p.engine.apply_live_edit(edit);
+                p.engine.edited_by_host(|e| {
+                    e.apply_live_edit(edit);
+                });
             }),
             Command::ReadEdit(mut frame) => {
                 if let Some(p) = self.live_part_mut(frame.part, frame.generation) {
@@ -2688,7 +2712,9 @@ impl RackAudio {
                 let (part, generation, group) = (swap.part, swap.generation, swap.group);
                 let mut changed = false;
                 if let Some(p) = self.live_part_mut(part, generation) {
-                    changed = p.engine.swap_group(group, &mut swap.replacement);
+                    p.engine.edited_by_host(|e| {
+                        changed = e.swap_group(group, &mut swap.replacement);
+                    });
                 }
                 if changed {
                     self.mark_part_dirty(part);

@@ -96,6 +96,36 @@ impl Engine {
         self.written.list()
     }
 
+    /// Counts every change to [`Self::written_pars`].
+    #[must_use]
+    pub fn written_changes(&self) -> u32 {
+        self.written.changes()
+    }
+
+    /// Runs `edit`, by which the host changes the sound and which it saves
+    /// itself: [`Self::written_pars`] keeps none of what it moved.
+    pub fn edited_by_host(&mut self, edit: impl FnOnce(&mut Self)) {
+        self.read_written(crate::written::Written::before_edit);
+        edit(self);
+        self.read_written(crate::written::Written::after_edit);
+    }
+
+    fn read_written(&mut self, f: fn(&mut crate::written::Written, crate::written::Read<'_>)) {
+        if self.written.list().is_empty() {
+            return;
+        }
+        let mut written = std::mem::take(&mut self.written);
+        let running = std::mem::replace(&mut self.running, Running::IDLE);
+        f(&mut written, &mut |p| {
+            self.running.slot = p.script;
+            let [group, slot, generic] = p.at;
+            // An emptied slot would read as 0.
+            let there = !self.absent(p.par, group, slot, generic);
+            there.then(|| self.get_engine_par(p.par, group, slot, generic))?
+        });
+        (self.written, self.running) = (written, running);
+    }
+
     /// Keeps the engine parameters the scripts' controls set from here on, for
     /// a project to save. It begins with the `saved` ones, set again in the
     /// order given now that the scripts have initialised. Not real-time.

@@ -463,8 +463,8 @@ pub struct ScriptState {
     direct_macros: BTreeMap<u16, f32>,
     // Only saved or explicitly edited levels take precedence over script init.
     level_overrides: Vec<bool>,
-    /// The engine parameters the part was restored with, saved again until
-    /// its scripts are first read.
+    /// The engine parameters to save: those the part was restored with until
+    /// its scripts are first read, then those of the last read.
     engine_pars: Vec<crate::state::SavedEnginePar>,
     pub vars: Vec<crate::persist::Vars>,
     pub loaded: Vec<Vec<String>>,
@@ -577,10 +577,13 @@ pub(crate) fn keep_written_pars(
 
 /// The name of parameter `par` in its script's own symbols.
 #[cfg(feature = "compat")]
-fn written_name(par: &kontra_engine::WrittenPar, symbols: &[Box<[Box<str>]>]) -> Option<String> {
+fn written_name<'a>(
+    par: &kontra_engine::WrittenPar,
+    symbols: &'a [Box<[Box<str>]>],
+) -> Option<&'a str> {
     let n = usize::try_from(par.par.checked_sub(kontra_ksp::SYMBOL_BASE)?).ok()?;
     let name = symbols.get(usize::from(par.script))?.get(n)?;
-    (!name.is_empty()).then(|| name.to_string())
+    (!name.is_empty()).then_some(name)
 }
 
 fn resolve_par_name(par_id: i32, script: Option<u8>, symbols: &[Box<[Box<str>]>]) -> String {
@@ -747,6 +750,27 @@ pub(crate) fn sync_runtime_evidence(script: &mut ScriptState, engine: &Engine) {
 }
 
 impl ScriptState {
+    /// Has the project save `pars`, by the names the scripts that set them
+    /// gave: a later edit of a script numbers its names anew.
+    #[cfg(feature = "compat")]
+    fn name_pars(&mut self, pars: &[kontra_engine::WrittenPar]) {
+        let named = || {
+            pars.iter()
+                .filter_map(|w| Some((w.script, written_name(w, &self.symbols)?, w.at, w.value)))
+        };
+        let kept = (self.engine_pars.iter()).map(|p| (p.script, p.name.as_str(), p.at, p.value));
+        if kept.eq(named()) {
+            return;
+        }
+        let pars = named().map(|(script, name, at, value)| crate::state::SavedEnginePar {
+            script,
+            name: name.to_owned(),
+            at,
+            value,
+        });
+        self.engine_pars = pars.collect();
+    }
+
     fn saved(&self) -> Vec<Vec<String>> {
         match &self.latest {
             Some(capture) => crate::persist::saved(&self.loaded, &self.vars, capture),
@@ -2603,26 +2627,8 @@ impl Rack {
     /// last [`Rack::tick`].
     #[must_use]
     pub fn saved_engine_pars(&self, part: usize) -> Vec<crate::state::SavedEnginePar> {
-        let Some(p) = self.part(part) else {
-            return Vec::new();
-        };
-        #[cfg(feature = "compat")]
-        if let Some(pars) =
-            (p.script.latest.as_deref()).and_then(crate::persist::Capture::written_pars)
-        {
-            return pars
-                .iter()
-                .filter_map(|w| {
-                    Some(crate::state::SavedEnginePar {
-                        script: w.script,
-                        name: written_name(w, &p.script.symbols)?,
-                        at: w.at,
-                        value: w.value,
-                    })
-                })
-                .collect();
-        }
-        p.script.engine_pars.clone()
+        self.part(part)
+            .map_or_else(Vec::new, |p| p.script.engine_pars.clone())
     }
 
     /// Saved script values for `part` as of the last [`Rack::tick`].
@@ -4151,7 +4157,7 @@ impl Rack {
         // The model shows the new slot and room for one more.
         p.mixer.refresh(&plan);
         p.plan = Some(Arc::clone(&plan));
-        self.send_plan_swap(part, generation, plan, Box::default(), Some(racks));
+        self.send_racks(part, generation, plan, Box::default(), Some(racks), true);
     }
 
     /// Group `g`'s chain is run by every voice of it, so it has no slot to
@@ -4650,6 +4656,10 @@ impl Rack {
                     continue;
                 }
                 p.script.persist_epoch_seen = p.script.persist_epoch_seen.max(c.persist_epoch);
+                #[cfg(feature = "compat")]
+                if let Some(pars) = c.written_pars() {
+                    p.script.name_pars(&pars);
+                }
                 crate::persist::landed(c, &mut p.script.latest, &mut p.script.spare);
             }
         }

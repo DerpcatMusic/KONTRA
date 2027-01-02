@@ -1367,6 +1367,7 @@ impl Rack {
         Some(AbSnapshot {
             mixer_edits: p.mixer.edits().to_vec(),
             level_overrides: p.script.level_overrides.clone(),
+            engine_pars: p.script.engine_pars.clone(),
             plan,
             script_names: es.script_names.clone(),
             script_bindings: ScriptBindings::capture(p),
@@ -1409,6 +1410,12 @@ impl Rack {
         });
         let plan = snap.plan;
         if let Some(Some(p)) = self.parts.get_mut(part) {
+            // A button pressed since stays pressed, unless the numbers its
+            // parameters go by are others now.
+            let places = |plan: &Plan| (plan.groups.len(), plan.buses.len());
+            if p.plan.as_deref().map(places) != Some(places(&plan)) {
+                p.script.engine_pars = snap.engine_pars;
+            }
             if !same_audio {
                 snap.script_bindings.install(p, true);
             }
@@ -1447,6 +1454,16 @@ impl Rack {
         let Some(p) = self.part(part) else { return };
         let edits = p.mixer.edits().to_vec();
         self.reinstall_with_mixer(part, plan, &edits);
+    }
+
+    /// Moves the script-set parameters to save along with the groups or buses
+    /// they address; `gone` renumbers one's place and tells if it went.
+    fn renumber_pars(&mut self, part: usize, gone: impl Fn(&mut [i32; 3]) -> Option<bool>) {
+        self.drain_captures();
+        if let Some(p) = self.part_mut(part) {
+            let pars = &mut p.script.engine_pars;
+            pars.retain_mut(|p| gone(&mut p.at) != Some(true));
+        }
     }
 
     fn reinstall_with_mixer(
@@ -1500,6 +1517,8 @@ impl Rack {
             }
             engine.restore_group_levels(&levels);
         }
+        #[cfg(feature = "compat")]
+        super::keep_written_pars(&mut engine, &p.script.engine_pars, &p.script.symbols);
         super::requests::init_tables(&mut engine, &self.store.client());
         p.script.restore_controls(&mut engine);
         let plan = Arc::clone(engine.plan());
@@ -2735,6 +2754,12 @@ impl Rack {
                     return false;
                 };
                 let edits = mixer_after_removal(p, None, Some(bus));
+                self.renumber_pars(part, |[group, _, generic]| {
+                    (*group < 0).then_some(())?;
+                    let place = Plan::bus_at(*generic)?;
+                    *generic -= i32::from(place > bus);
+                    Some(place == bus)
+                });
                 self.reinstall_with_mixer(part, Arc::new(plan), &edits);
             }
             EditOp::SetBusOutput { bus, output } => {
@@ -2790,6 +2815,11 @@ impl Rack {
                     return false;
                 }
                 plan.groups.remove(group);
+                self.renumber_pars(part, |[g, ..]| {
+                    let place = usize::try_from(*g).ok()?;
+                    *g -= i32::from(place > group);
+                    Some(place == group)
+                });
                 let mut keep_indices = Vec::with_capacity(plan.zones.len());
                 let mut new_zones = Vec::with_capacity(plan.zones.len());
                 for (zi, mut z) in plan.zones.into_iter().enumerate() {
@@ -4166,6 +4196,8 @@ impl Rack {
             || old.scripts.get(idx).is_some_and(ScriptPlan::is_foreign)
             || !plan.can_swap_script(old, idx)
             || p.script.vars != bindings.vars
+            // The engine keeps a script's parameters by the old numbers.
+            || p.script.symbols.get(idx) != bindings.symbols.get(idx)
             || plan.sustain_pedal != old.sustain_pedal
             || plan.release_zones != old.release_zones
             || plan.group_start != old.group_start
