@@ -93,6 +93,8 @@ pub struct App {
     pub level: f64,
     /// True stereo Master peak meter `[L, R]` (`0.0..=1.0`).
     pub master_level: [f64; 2],
+    /// Keys held on any part, one bit per MIDI note.
+    pub held_keys: u128,
     /// Rack-level console mixer channels (`Ch 1`..`Ch 16`) + Master inserts.
     pub console: kontra_protocol::mixer::ConsoleMixer,
     /// Per-channel stereo peak meters (`Ch 1`..`Ch 16`, `0.0..=1.0`).
@@ -2079,9 +2081,11 @@ fn keys(
         .collect();
     let shown = Keys {
         range,
-        held: face
-            .and_then(|f| f.tree.key_pressed.clone())
-            .unwrap_or_else(|| v.playing.into_iter().collect()),
+        held: held_keys(
+            face.and_then(|f| f.tree.key_pressed.as_deref()),
+            app.held_keys,
+            v.playing,
+        ),
         spans: app
             .parts
             .iter()
@@ -2151,6 +2155,18 @@ fn keys(
     hhair([bend.el, wheel.el, bed.el, side])
 }
 
+/// The notes the keyboard shows down: the `scripted` ones when the
+/// instrument's scripts choose them, else those held over MIDI and the one the
+/// mouse holds.
+fn held_keys(scripted: Option<&[u8]>, held: u128, playing: Option<u8>) -> Vec<u8> {
+    if let Some(keys) = scripted {
+        return keys.to_vec();
+    }
+    (0..128)
+        .filter(|&n| held >> n & 1 == 1 || playing == Some(n))
+        .collect()
+}
+
 fn keyboard_range(octave: i8, octaves: u8) -> (u8, u8) {
     let span = u16::from(octaves.clamp(1, 10)) * 12;
     let max_low = ((128u16.saturating_sub(span)) / 12) * 12;
@@ -2172,6 +2188,19 @@ fn db(v: f64) -> String {
 mod tests {
     use super::*;
     use morf::{Input, Size as ViewSize};
+
+    #[test]
+    fn the_keyboard_shows_midi_held_keys_and_the_mouse_held_one() {
+        let held = 1 << 60 | 1 << 64 | 1 << 127;
+        assert_eq!(held_keys(None, held, Some(62)), [60, 62, 64, 127]);
+        assert_eq!(held_keys(None, held, Some(60)), [60, 64, 127]);
+        assert!(held_keys(None, 0, None).is_empty());
+        assert_eq!(
+            held_keys(Some(&[40]), held, Some(62)),
+            [40],
+            "scripts choose"
+        );
+    }
 
     #[test]
     fn keyboard_range_shifts_low_left_on_ultrawide_without_truncating_above_127() {

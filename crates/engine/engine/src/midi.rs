@@ -279,6 +279,7 @@ impl Engine {
                     self.hits = hits;
                     return;
                 }
+                self.notes_ended |= 1 << (channel & 63);
                 let fast_fade = (0.002 * f64::from(self.rate)).round().max(2.0) as u32;
                 self.notes
                     .select(&mut hits, |n| n.host.port_channel() == channel);
@@ -342,6 +343,7 @@ impl Engine {
                     self.hits = hits;
                     return;
                 }
+                self.notes_ended |= 1 << (channel & 63);
                 let sustain_down = self.pedal.get(ch) == Some(&true);
                 self.notes.select(&mut hits, |n| {
                     !n.released && n.host.port_channel() == channel

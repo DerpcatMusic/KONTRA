@@ -778,11 +778,7 @@ fn build_fretboard(
     for (s, &open_midi) in open_pitches.iter().take(strings).enumerate() {
         let cell_id = format!("part-{n}-ample-open-{s}");
         let label = note_name(open_midi);
-        let is_lit = tree
-            .key_pressed
-            .as_ref()
-            .is_some_and(|keys| keys.contains(&open_midi))
-            || audition.held_note == Some(open_midi);
+        let is_lit = tree.held_notes.contains(&open_midi) || audition.held_note == Some(open_midi);
         let plane = if is_lit {
             Plane::Control
         } else {
@@ -855,7 +851,7 @@ fn build_fretboard(
         });
     }
 
-    let mut active_notes: Vec<u8> = tree.key_pressed.clone().unwrap_or_default();
+    let mut active_notes = tree.held_notes.clone();
     if let Some(held) = audition.held_note
         && !active_notes.contains(&held)
     {

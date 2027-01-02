@@ -275,6 +275,8 @@ pub struct Engine {
     has_plan_special_bus: bool,
     /// Whether any active insert/main/bus/group slot holds a dynamics meter target.
     has_fx_meters: bool,
+    /// The MIDI channels whose notes All Sound Off or All Notes Off ended.
+    notes_ended: u64,
     /// The host keys held down (bit = key) as of this ledger version.
     keys_down: (u64, u128),
     /// Each zone's key range, packed: a note's start scans these, not the zones.
@@ -1000,6 +1002,7 @@ impl Engine {
             has_sidechain_mods,
             has_plan_special_bus,
             has_fx_meters: false,
+            notes_ended: 0,
             keys_down: (u64::MAX, 0),
             zone_index,
             zones_edited: false,

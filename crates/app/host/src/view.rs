@@ -33,6 +33,7 @@ pub struct KeyState {
     pub keybed: Vec<(u8, model::Rgba)>,
     pub key_names: Vec<(u8, String)>,
     pub key_pressed: Option<Vec<u8>>,
+    pub held_notes: Vec<u8>,
     pub message: String,
 }
 
@@ -42,6 +43,7 @@ impl KeyState {
             keybed: tree.keybed.clone(),
             key_names: tree.key_names.clone(),
             key_pressed: tree.key_pressed.clone(),
+            held_notes: tree.held_notes.clone(),
             message: tree.message.clone(),
         }
     }
@@ -159,6 +161,7 @@ impl TreePatch {
                     tree.keybed.clone_from(&keys.keybed);
                     tree.key_names.clone_from(&keys.key_names);
                     tree.key_pressed.clone_from(&keys.key_pressed);
+                    tree.held_notes.clone_from(&keys.held_notes);
                     tree.message.clone_from(&keys.message);
                 }
                 let mut changed = Vec::with_capacity(updates.len());
@@ -1279,9 +1282,8 @@ impl View {
     /// widget changes.
     pub fn sync_active_notes(&mut self, notes: &[u8]) -> bool {
         let mut changed = false;
-        let next_pressed = Some(notes.to_vec());
-        if self.tree().key_pressed != next_pressed {
-            self.tree_mut().key_pressed = next_pressed;
+        if self.tree().held_notes != notes {
+            self.tree_mut().held_notes = notes.to_vec();
             changed = true;
         }
         let mut dirty_widgets = Self::sync_radio_keyswitches(self.tree_mut(), notes);
@@ -2839,6 +2841,10 @@ mod tests {
         let mask = (1u128 << 26) | (1u128 << 52);
         assert!(view.sync_live_midi(mask, 0));
         assert!(view.revision > rev_before);
+        // The face draws these itself; only a script stands in for the
+        // keyboard's own held keys.
+        assert_eq!(view.tree().held_notes, [26, 52]);
+        assert_eq!(view.tree().key_pressed, None);
 
         let ks_states: Vec<(u8, i32)> = view
             .tree()

@@ -132,9 +132,17 @@ impl Playing {
             .enumerate()
             .filter(|(_, (target, _))| target.is_none_or(|t| t == part_idx))
             .map(|(i, &(_, body))| (i as u32, body));
-        events.extend(played.chain(filtered).map(|(at, body)| Timed {
-            at: SampleTime(self.held.due(now.0 + u64::from(at), &body)),
-            body,
+        events.extend(played.chain(filtered).map(|(at, body)| {
+            let due = self.held.due(now.0 + u64::from(at), &body);
+            if let Some((_, 120 | 123, _)) = midi_control_change(&body)
+                && let Some(channel) = body.port_channel()
+            {
+                self.held.ending(channel, due);
+            }
+            Timed {
+                at: SampleTime(due),
+                body,
+            }
         }));
         program
     }
@@ -1668,6 +1676,7 @@ impl RackAudio {
             stats.events_refused += s.events_refused;
             stats.missing_frames += s.missing_frames;
             if let Some(mask) = self.meters.active_notes.get_mut(n) {
+                p.held.ended(p.engine.take_notes_ended());
                 *mask = p.held.active_mask();
             }
             if let Some(cc4) = self.meters.cc4.get_mut(n) {
@@ -3788,6 +3797,75 @@ end on
         assert_eq!(audio_par.events.capacity(), capacity);
         for part in audio_par.parts.iter().flatten() {
             assert_eq!(part.held.active_mask(), 0);
+        }
+    }
+
+    /// The keyboard shows no key down after All Sound Off or All Notes Off,
+    /// by MIDI 1 or 2, on the channel it names and only there; an instrument
+    /// or a script that refuses them keeps its notes, and so its keys.
+    #[cfg(feature = "compat")]
+    #[test]
+    fn all_notes_off_lets_the_channels_keys_go() {
+        use crate::rack::{Event, Rack, Store, StoreConfig, ir};
+        use kontra_engine::HostNote;
+        const BLOCK: usize = 256;
+        let on = Event::NoteOn {
+            note: HostNote {
+                port: 0,
+                channel: 0,
+                key: 60,
+                id: -1,
+                clap: false,
+            },
+            velocity: 0.8,
+            tune: 0.0,
+        };
+        let ignores = "on controller
+            ignore_controller
+        end on";
+        for (accepts, source, ends) in
+            [(true, "", true), (false, "", false), (true, ignores, false)]
+        {
+            let mut instrument = ir::Instrument {
+                groups: vec![ir::Group::DEFAULT],
+                ..ir::Instrument::DEFAULT
+            };
+            instrument.set_accept_all_notes_off(accepts);
+            if !source.is_empty() {
+                instrument.scripts = vec![ir::Script {
+                    name: "s".into(),
+                    slot: 0,
+                    dialect: ir::Dialect::Ksp,
+                    source: source.into(),
+                    saved: Vec::new(),
+                    data: Vec::new(),
+                    links: Vec::new(),
+                    container: None,
+                    player: false,
+                    midi_channel: None,
+                }];
+            }
+            let store = Store::new(StoreConfig::DEFAULT).unwrap();
+            let (mut rack, mut audio) = Rack::new(48_000, store, BLOCK);
+            rack.load_ir(0, instrument, None).unwrap();
+            rack.tick();
+            audio.process(BLOCK, &[]);
+            let mut keys = |events: &[(u32, Event)]| {
+                audio.process(BLOCK, events);
+                audio.meters.active_notes[0]
+            };
+            for cc in [120u8, 123] {
+                let midi2 = Event::midi2([0x40B0_0000 | u32::from(cc) << 8, 0]).unwrap();
+                for all_off in [Event::midi1(0xB0, cc, 0), midi2] {
+                    assert_eq!(keys(&[(0, on)]), 1 << 60);
+                    let other = Event::midi1(0xB1, cc, 0);
+                    assert_eq!(keys(&[(0, other)]), 1 << 60, "another channel's");
+                    let left = if ends { 0 } else { 1 << 60 };
+                    assert_eq!(keys(&[(0, all_off)]), left, "{all_off:?} {source}");
+                    // A note after it in the same block stays down.
+                    assert_eq!(keys(&[(0, all_off), (1, on)]), 1 << 60);
+                }
+            }
         }
     }
 
