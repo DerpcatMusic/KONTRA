@@ -165,17 +165,14 @@ impl Resources {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|raw| {
-                let norm = kontra_format::paths::normalize_separators(raw);
+                let mut norm = kontra_format::paths::normalize_separators(raw);
+                // Some presets name the container's index (`.nkc`) in its place,
+                // which may be missing.
+                if norm.to_ascii_lowercase().ends_with(".nkc") {
+                    norm.truncate(norm.len() - 1);
+                    norm.push('r');
+                }
                 if let Some(resolved) = resolve_preferred_container(&path, &root_canon, &norm) {
-                    // Some presets name the container's index (`.nkc`) in its place.
-                    let resolved = if resolved
-                        .extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("nkc"))
-                    {
-                        container_of(&resolved).unwrap_or(resolved)
-                    } else {
-                        resolved
-                    };
                     let canon = resolved.canonicalize().unwrap_or_else(|_| resolved.clone());
                     if seen.insert(canon.clone()) {
                         if canon.is_dir() {
@@ -193,12 +190,10 @@ impl Resources {
                         }
                     }
                 }
-                let name = norm.rsplit('/').next().unwrap_or(&norm);
-                let name = name.to_ascii_lowercase();
-                match name.strip_suffix(".nkc") {
-                    Some(stem) => format!("{stem}.nkr"),
-                    None => name,
-                }
+                norm.rsplit('/')
+                    .next()
+                    .unwrap_or(&norm)
+                    .to_ascii_lowercase()
             });
 
         let mut places = vec![root.clone()];
@@ -907,11 +902,6 @@ fn entries(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// The container (`.nkr`) that index file `nkc` belongs to.
-fn container_of(nkc: &Path) -> Option<PathBuf> {
-    find_file_case_insensitive(nkc.parent()?, nkc.with_extension("nkr").file_name()?)
-}
-
 /// The `Resources` folder beside container `nkr`, which Kontakt reads instead
 /// of the container for as long as it is there (KSP manual, Resource Container).
 fn folder_beside(nkr: &Path) -> Option<PathBuf> {
@@ -921,12 +911,12 @@ fn folder_beside(nkr: &Path) -> Option<PathBuf> {
         .map(|p| p.canonicalize().unwrap_or(p))
 }
 
-/// A loose file's first `max_bytes`, or all of it: one over `limit` is refused
-/// rather than cut short.
+/// A loose file's first `max_bytes`, or all of it. One over `limit` is refused
+/// for both: its start must not describe a picture another source then supplies.
 fn read_loose(path: &Path, max_bytes: Option<usize>, limit: u64) -> Result<Vec<u8>, String> {
     let file = File::open(path).map_err(|e| format!("open failed: {e}"))?;
     let size = file.metadata().map_or(0, |m| m.len());
-    if max_bytes.is_none() && size > limit {
+    if size > limit {
         return Err(format!("exceeds {limit}-byte limit ({size} bytes)"));
     }
     let mut bytes = Vec::new();
@@ -1326,9 +1316,11 @@ fn the_resources_folder_beside_a_container_is_read_wherever_the_container_is() {
     std::fs::write(pictures.join("Dial.png"), b"dial").unwrap();
     std::fs::write(pictures.join("Old.png"), b"new").unwrap();
     let preset = instruments.join("Patch.nki");
-    std::fs::write(dir.join("Samples/Resources/Pack.nkc"), b"").unwrap();
-    // A preset may name the container by its index file.
-    for named in ["Pack.nkr", "Pack.nkc"] {
+    // A preset may name the container by its index file, here or not.
+    for (named, index) in [("Pack.nkr", false), ("Pack.nkc", false), ("Pack.nkc", true)] {
+        if index {
+            std::fs::write(dir.join("Samples/Resources/Pack.nkc"), b"").unwrap();
+        }
         let named = format!("../Samples/Resources/{named}");
         let mut res = Resources::open_preferring(&preset, Some(&named));
         let mut read = |name: &str| res.read(name);
@@ -1522,7 +1514,9 @@ fn a_loose_file_is_read_whole_or_left_to_the_archive() {
         std::fs::write(dir.join(format!("Samples/{name}.nkr")), packed).unwrap();
         let mut res = Resources::open(&instrument);
         let path = format!("pictures/{name}");
-        assert_eq!(res.read_prefix(&path, 4).as_deref(), Some(&[0; 4][..]));
+        // The start comes from the same file as the whole.
+        let start: &[u8] = if whole { &[0; 4] } else { b"pack" };
+        assert_eq!(res.read_prefix(&path, 4).as_deref(), Some(start), "{name}");
         let bytes = res.read_checked(&path).unwrap().unwrap();
         if whole {
             assert_eq!(bytes.len() as u64, size, "{name}");
