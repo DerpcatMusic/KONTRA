@@ -421,7 +421,7 @@ fn synced_positions(
 fn zone_speed_sync_plays_each_sample_from_its_own_tempo_to_the_hosts() {
     let mut store = Store::new(StoreConfig::DEFAULT).expect("store");
     let mut zone = ramp_zone(&mut store, "zone_sync", 0, 192_000);
-    zone.saved_tempo = 100.0;
+    zone.saved_tempo = Some(100.0);
     // Time Machine 1 and 2.
     for mode in [3, 6] {
         let at = |zone: &Zone, unit, spans: &[(f32, usize)]| {
@@ -443,7 +443,7 @@ fn zone_speed_sync_plays_each_sample_from_its_own_tempo_to_the_hosts() {
 
         // 192000 frames at 48 kHz are 4 s: 8 beats at 120, Kontakt's guess.
         let mut unknown = zone.clone();
-        unknown.saved_tempo = 0.0;
+        unknown.saved_tempo = None;
         let guessed = at(&unknown, 22, &[(120.0, 48_000)])[0];
         assert!(near(guessed, free), "no saved tempo: {guessed:.0}");
     }

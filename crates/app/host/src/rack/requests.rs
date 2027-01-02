@@ -1622,7 +1622,7 @@ fn apply_load_sample(
     let patch = |z: &mut Zone| {
         z.region.sample = Arc::clone(&cached.sample);
         z.sample_rate = cached.rate;
-        z.saved_tempo = 0.0;
+        z.saved_tempo = None;
         z.region.start = start;
         z.region.end = cached.frames;
         z.region.loops = loops.clone();
@@ -1688,7 +1688,7 @@ fn apply_load_mapping(
         z.tune = spec.tune;
         z.gain = spec.gain;
         z.sample_rate = cached.rate;
-        z.saved_tempo = 0.0;
+        z.saved_tempo = None;
         z.region.sample = Arc::clone(&cached.sample);
         z.region.start = spec.start.min(cached.frames);
         z.region.end = cached.frames;
