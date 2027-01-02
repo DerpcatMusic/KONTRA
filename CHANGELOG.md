@@ -11,6 +11,22 @@ About box shows this file, embedded when the plugin is built.
 See [how changes reach the release notes](CONTRIBUTING.md#pull-requests-commits-and-releases).
 The hand-written notes of the 0.3 series (the previous engine) live in git history (`docs/history/CHANGELOG-0.3.md`).
 
+## 1.6.0 (2027-01-02)
+
+- feat: Write one rule for a collection of tagged recordings, with microphone trims and live MIDI-controlled dynamic blends in native instruments.
+- feat: Build custom Luau controls with vector layers and use performance scripts alongside native instrument maps.
+- feat: Trace a group to its mixer channel, compare bus effects in a grid and edit numbered modulators alongside the sample. Load reports identify interrupted imports, missing material and skipped controls.
+- improvement: Browse only selected folders, scroll through every format, and open snapshots directly. Edit modulation routes, add or remove LFOs and envelopes, scroll large scripts, and review a minute of CPU use in Health.
+- improvement: Health reports now distinguish dormant samples from loading failures and include script locations, unsupported operations and affected mappings.
+- improvement: Improve rapid-note playback, script editing across formats, Kontakt sample playback and delay feedback, UVI event routing, and instrument artwork.
+- improvement: Serve self-hosted Matari Sans 1.0.0 (Body and Brand cuts) with OpenType pair interlocks on the KONTRA website.
+- improvement: KONTRA checks its own releases and offers signed plug-in updates from DerpcatMusic. Check manually in Settings or open Updates in About.
+- fix: Keep knob modulation connected after script edits, update the intended Kontakt array element and route UVI controls to the correct oscillators and inserts.
+- fix: Repair failed imported scripts, keep new script values after reopening, and refresh dependent scripts together. Improve dense-note playback and include host and renderer details in diagnostics.
+- fix: Restore saved Time Machine speeds and tempo divisions, apply layer settings to every waveform in stacked UVI oscillators and keep file-loaded KSP arrays fresh on reload.
+- optimization: Large instrument interfaces respond faster: turning, hovering, showing or hiding one control redraws only the part of the page around it, in every format.
+- optimization: Make large scripts scroll more smoothly while instrument settings change and reduce repeated work during playback.
+
 ## 1.5.1 (2026-12-30)
 
 - improvement: Streamlined Settings with top tabs, aligned preference rows, a single Library scroll view, About/Diagnostics links, clickable wordmark, and automatic theme contrast.
