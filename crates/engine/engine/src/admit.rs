@@ -393,8 +393,7 @@ impl Engine {
             &mut self.admission,
             &mut self.mark_epoch,
         );
-        let has_scripts = !self.plan.scripts.is_empty();
-        let keep_held = self.release_zones || has_scripts;
+        let keep_held = self.release_zones || !self.plan.scripts.is_empty();
         let mut hits = std::mem::take(&mut self.hits);
         hits.clear();
         for (r, _) in self.notes.live() {
@@ -411,14 +410,10 @@ impl Engine {
             if playing || children != 0 {
                 continue;
             }
-            let held = |n: &crate::ledger::Note| !n.is_up() || n.pedal_held || n.sostenuto_held;
-            let waiting = self.notes.get(note).is_some_and(|n| match n.origin {
-                Origin::Host => keep_held && held(n),
-                Origin::Child(p) => {
-                    has_scripts && !n.is_up() && !n.ignored && self.notes.get(p).is_some_and(held)
-                }
-                Origin::Script => false,
-            });
+            let waiting = keep_held
+                && (self.notes).awaits_release(note, |n| {
+                    Mark::get(&self.admission, n.slot(), ep).is_some_and(|(playing, _)| playing)
+                });
             if !waiting
                 && !self.has_callback(note)
                 && !self.waits_in_line(note)

@@ -216,6 +216,12 @@ impl Note {
         }
     }
 
+    /// A script's note another ignored, kept only to hear its release: no
+    /// key is down for it.
+    pub fn only_awaits_release(&self) -> bool {
+        self.ignored && self.origin != Origin::Host
+    }
+
     /// The key went up, whether or not its release was ignored.
     pub fn is_up(&self) -> bool {
         self.released || self.key_up
@@ -384,6 +390,8 @@ pub struct Ledger {
 
 /// The most notes a ledger holds: an event id keeps 16 bits of the slot.
 pub const MAX_NOTES: usize = 1 << 16;
+/// How far up a chain of scripts' notes a walk goes.
+const MAX_DEPTH: usize = 32;
 
 impl Ledger {
     /// Room for `capacity` notes, at most [`MAX_NOTES`] (more would share
@@ -448,6 +456,36 @@ impl Ledger {
             .filter(|e| e.generation == r.generation)?
             .note
             .as_ref()
+    }
+
+    /// Whether the release of `r` is still to come: its key's, its own
+    /// scheduled end or its parent's. For a note a script ignored, a parent
+    /// with no set end counts while it `sounds`: a silent one stays only for
+    /// its children.
+    pub fn awaits_release(&self, r: NoteRef, sounds: impl Fn(NoteRef) -> bool) -> bool {
+        let held = |n: &Note| !n.is_up() || n.pedal_held || n.sostenuto_held;
+        let mut at = r;
+        for _ in 0..MAX_DEPTH {
+            let Some(n) = self.get(at) else { return false };
+            let parent = match n.origin {
+                Origin::Host => return held(n),
+                _ if n.is_up() => return false,
+                Origin::Child(p) => Some(p),
+                Origin::Script => None,
+            };
+            if at == r && !n.ignored {
+                return parent.and_then(|p| self.get(p)).is_some_and(held);
+            }
+            if n.end_epoch != 0 {
+                return true;
+            }
+            let Some(p) = parent else { return false };
+            if sounds(p) && self.get(p).is_some_and(|n| !n.is_up()) {
+                return true;
+            }
+            at = p;
+        }
+        false
     }
 
     /// As [`Self::get`], to change it.
