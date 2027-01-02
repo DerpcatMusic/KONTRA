@@ -11,6 +11,32 @@ About box shows this file, embedded when the plugin is built.
 See [how changes reach the release notes](CONTRIBUTING.md#pull-requests-commits-and-releases).
 The hand-written notes of the 0.3 series (the previous engine) live in git history (`docs/history/CHANGELOG-0.3.md`).
 
+## 1.6.1 (2027-01-02)
+
+> Massive audio-thread CPU overhaul (50%+ faster polyphonic playback, sub-1 ms worst-case callbacks), principled UI redesign across Perform/Sound/Mod/FX, and broad Kontakt, UVI, Toontrack, and Ample format parity fixes.
+
+### Performance
+- optimization: **Polyphonic playback & latency tails** — Cut audio-thread median time up to 54% and worst-case callback spikes by 88–93% across dense multi-mic, brass, wavetable, and voice-steal workloads.
+- optimization: **Voice & filter engine** — Accelerated unity-pitch playback, sine oscillators, granular clouds, wavetables, envelopes, fades, and resonant/ladder/one-pole filters for lower CPU at high voice counts.
+- optimization: **Compressed samples & streaming** — Over 2× faster NCW sample decoding, up to 4.8× faster 24-bit PCM streaming mixdown, direct cross-block streaming cache hits, and 1.5× faster wavetable prep.
+- optimization: **Scripted instruments** — Over 2× faster Luau script callbacks with zero audio-thread allocations, plus faster KSP script execution, event handling, and host queries.
+- optimization: **Effect racks & idle playback** — Skip silent buses, effect chains, and idle meter updates during playback while cutting UI snapshot and host editing overhead.
+- optimization: **Editor responsiveness** — Cut per-frame editor rendering overhead and repeated layout work across complex instruments.
+
+### Interface & Workflow
+- improvement: **Unified bottom Modulators dock** — Persistent LFO, Env, Play, and Macro bank shared across Sound and Mod with high-contrast active keycaps across all 16 slots and quiet dim empty positions.
+- improvement: **Welded Perform & Sound layout** — Replaced heavy cards with hairline-welded bands, thinned Macros into a top strip, and tucked Amp Env and filter titles neatly inside their curve plots.
+- improvement: **Compact horizontal FX chains** — Redesigned group and bus insert chains into space-efficient wrapping cards (~1/3 size) with aligned signal arrows and horizontal drag-reordering.
+- improvement: **Cleaner modulation indicators & controls** — Shrunk modulation depth pies to compact top-half indicators, replaced broken script menu glyphs with vector chevrons, and fixed tight-window clipping.
+- improvement: **Signed in-app updates & release notes** — Embedded KONTRA's independent personal update verification key and upgraded release notes to clean, grouped changelogs.
+
+### Format Compatibility & Fixes
+- fix: **Kontakt effects & modulation** — Fixed tempo-sync decoding and unsyncing on EP Preamps, Reverb Delight, and Ring Mod, live compressor parameter retention, 3-band EQ scripting, and poly/channel aftertouch separation.
+- fix: **Kontakt libraries & scripts** — Imported community fixes for older wavetable presets, large archived wallpapers (up to 48 MiB), `_pgs_changed` script callbacks, and trailing-point real numbers.
+- fix: **Toontrack effects** — Fixed silent 0%-repeat slapback and stereo balance on delays, plus accurate rate scaling, tempo-sync divisions, and color range on chorus, vibrato, and flanger.
+- fix: **UVI Digital EQ** — Added full static and live script support for overall output gain, frequency transpose, band-pass, and notch band modes.
+- fix: **Ample instruments** — Wired explicit play modes (Instrument/Keyboard/Solo), envelope decay and sustain, overdrive pedal tone stack, and stereo multi-tap delay routing.
+
 ## 1.6.0 (2027-01-02)
 
 - feat: Write one rule for a collection of tagged recordings, with microphone trims and live MIDI-controlled dynamic blends in native instruments.
