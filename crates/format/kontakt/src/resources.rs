@@ -250,7 +250,8 @@ impl Resources {
 
         // If `preferred` wasn't directly resolved by relative path (e.g. stored
         // with a foreign OS prefix), promote the matching `.nkr` ahead of other
-        // archives, while keeping loose `Resources/` folders first overall.
+        // archives and the folder beside it ahead of other folders, while
+        // keeping loose `Resources/` folders first overall.
         if let Some(want_name) = preferred_name
             && !want_name.is_empty()
             && let Some(pos) = archive_sources.iter().position(|s| match s {
@@ -259,8 +260,16 @@ impl Resources {
                     .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(&want_name)),
                 _ => false,
             })
-            && pos > 0
         {
+            if let Some(Source::Nkr(_, _, _, nkr)) = archive_sources.get(pos)
+                && let Some(folder) = folder_beside(nkr)
+                && let Some(at) = loose_sources.iter().position(|s| {
+                    matches!(s, Source::Loose(p) if p.canonicalize().is_ok_and(|p| p == folder))
+                })
+            {
+                let preferred_folder = loose_sources.remove(at);
+                loose_sources.insert(0, preferred_folder);
+            }
             let preferred_src = archive_sources.remove(pos);
             archive_sources.insert(0, preferred_src);
         }
@@ -1339,6 +1348,32 @@ fn the_resources_folder_beside_a_container_is_read_wherever_the_container_is() {
     std::fs::write(dir.join("Library.nicnt"), []).unwrap();
     let mut res = Resources::open(&deep.join("Patch.nki"));
     assert_eq!(res.read("pictures/Knob.png").as_deref(), Some(&b"knob"[..]));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The container a preset names comes first, and so does the folder beside it,
+/// also when only the name is left of a path from another computer.
+#[cfg(test)]
+#[test]
+fn a_container_named_by_a_foreign_path_leads_with_the_folder_beside_it() {
+    let dir = std::env::temp_dir().join(format!("kontra-kontakt-foreign-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let deep = dir.join("Instruments/Main");
+    for (place, name) in [(dir.join("Resources"), "Alpha"), (deep.clone(), "Zeta")] {
+        let pictures = place.join("Resources/pictures");
+        std::fs::create_dir_all(&pictures).unwrap();
+        std::fs::write(pictures.join("Dial.png"), name).unwrap();
+        let nkr = make_plain_nkr_nested(&["Resources", "pictures", "Old.png"], name.as_bytes());
+        std::fs::write(place.join(format!("{name}.nkr")), nkr).unwrap();
+    }
+    std::fs::write(dir.join("Library.nicnt"), []).unwrap();
+    for named in ["Zeta.nkc", r"F:\Lib\Zeta.nkc", r"F:\Lib\Zeta.nkr"] {
+        let mut res = Resources::open_preferring(&deep.join("Patch.nki"), Some(named));
+        for picture in ["pictures/Dial.png", "pictures/Old.png"] {
+            let bytes = res.read(picture);
+            assert_eq!(bytes.as_deref(), Some(&b"Zeta"[..]), "{named}: {picture}");
+        }
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 
