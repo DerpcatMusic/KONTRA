@@ -1831,3 +1831,36 @@ fn a_streamed_time_machine_voice_that_speeds_up_is_fetched_for_at_once() {
         assert_eq!(missing[39], missing[8], "engine {i}: {missing:?}");
     }
 }
+
+/// A copied transient plays at the note's pitch, not the cursor's speed:
+/// several octaves up it runs far ahead of the cursor and its grains.
+#[test]
+fn a_streamed_time_machine_voice_finds_the_transients_it_copies() {
+    for (speed, step) in [(1.0, 32.0), (0.3, 32.0), (2.0, 12.0)] {
+        let spec = SourceModeSpec::TimeMachine2(TimeMachine2Spec {
+            speed,
+            grain_ms: 8.0,
+            transient_copy: true,
+            out_rate: 96_000,
+        });
+        let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let client = store.client();
+        // Loud for 12,000 frames of every 48,000.
+        let onsets = |n| if n % 48_000 < 12_000 { 0.95 } else { 0.0 };
+        let region = region_fn(&mut store, "onsets", 20 * SECOND, 1024, onsets).unwrap();
+        let mut voice = Voice::allocate();
+        voice.start(start(region, step, Ahdsr::GATE));
+        voice.configure_source_mode(Some(&spec));
+        let mut scratch = Scratch::allocate();
+        let mut missing = Vec::new();
+        for block in 0..200 {
+            let mut out = [[0.0; 2]; 512];
+            voice.render(&mut scratch, &client, block * 512, &mut out);
+            assert!(client.settle(std::time::Duration::from_secs(5)));
+            missing.push(voice.missing_frames());
+        }
+        assert!(voice.is_active(), "speed {speed}: ended early");
+        // All but the first block, before anything is loaded.
+        assert_eq!(missing[199], missing[0], "speed {speed}: {missing:?}");
+    }
+}

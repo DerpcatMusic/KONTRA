@@ -114,6 +114,12 @@ pub struct TimeMachine2Spec {
     pub transient_copy: bool,
     pub out_rate: u32,
 }
+impl TimeMachine2Spec {
+    /// Output frames a copied transient plays for.
+    fn lock_frames(&self) -> u32 {
+        ((f64::from(self.out_rate) * 0.016).round() as u32).max(64)
+    }
+}
 /// Configuration for Time Machine Pro (phase-locked cepstral formant-preserving STFT).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TimeMachineProSpec {
@@ -1145,7 +1151,7 @@ impl TimeMachine2State {
         }
         let eff_speed = (self.spec.speed * ctx.speed).clamp(0.05, 8.0);
         let grain_len = grain_frames(self.spec.grain_ms, 8.0, 160.0, self.spec.out_rate, 256.0);
-        let lock_len = ((f64::from(self.spec.out_rate) * 0.016).round() as u32).max(64);
+        let lock_len = self.spec.lock_frames();
         let fast_decay = (-1.0 / (0.0012 * f64::from(self.spec.out_rate))).exp() as f32;
         let bg_decay = (-1.0 / (0.030 * f64::from(self.spec.out_rate))).exp() as f32;
         let (fast_rise, bg_rise) = (1.0 - fast_decay, 1.0 - bg_decay);
@@ -1568,13 +1574,9 @@ impl SourceModeEngine {
         let (ola, own, search, grain) = match &self.inner {
             ModeInner::TimeMachinePro(s) => {
                 let half = STFT_HALF as f64 * step.max(rate_ratio);
-                let at = if s.started {
-                    s.read_pos
-                } else {
-                    s.read_pos.max(start as f64)
-                };
+                let from = if s.started { 0.0 } else { start as f64 };
                 return Some(StretchReads {
-                    near: [range(at, half, half), (0, 0), (0, 0)],
+                    near: [range(s.read_pos.max(from), half, half), (0, 0), (0, 0)],
                     moves: moves(s.spec.speed),
                     loop_state: s.loop_state,
                 });
@@ -1582,24 +1584,23 @@ impl SourceModeEngine {
             ModeInner::TimeMachine1(s) => (&s.ola, s.spec.speed, 0.0, grain),
             ModeInner::TimeMachine2(s) => {
                 let search = (WSOLA_SEARCH * WSOLA_MAX_SCALE) as f64 * step;
+                // A copied transient plays on from a grain at the note's pitch.
+                let copied = s.spec.lock_frames() * u32::from(s.spec.transient_copy);
+                let grain = grain + f64::from(copied) * step;
                 (&s.ola, s.spec.speed, search, grain)
             }
             // At most 2048 steps, at up to four times the formant.
             ModeInner::ToneMachine(s) => (&s.ola, s.spec.speed, 0.0, 8192.0 * rate_ratio),
             ModeInner::None | ModeInner::BeatMachine(_) | ModeInner::Vintage(_) => return None,
         };
-        let (cursor, [a, b]) = if ola.init {
-            (ola.cursor, ola.grain_pos)
-        } else {
-            (start as f64, [start as f64; 2])
-        };
-        let near = [
-            range(cursor, search, search + grain),
-            range(a, 0.0, grain),
-            range(b, 0.0, grain),
-        ];
+        let begun = ola.init.then_some((ola.cursor, ola.grain_pos));
+        let (cursor, [a, b]) = begun.unwrap_or((start as f64, [start as f64; 2]));
         Some(StretchReads {
-            near,
+            near: [
+                range(cursor, search, search + grain),
+                range(a, 0.0, grain),
+                range(b, 0.0, grain),
+            ],
             moves: moves(own),
             loop_state: ola.loop_state,
         })
