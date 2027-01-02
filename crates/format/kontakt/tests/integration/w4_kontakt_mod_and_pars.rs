@@ -341,8 +341,7 @@ fn saved_time_machine_speed_drives_playback_without_a_script_write() {
         let scaled = synced_rms(240.0, false, Some(0.5));
         assert!((scaled - whole).abs() < 1e-6);
 
-        for (zone_flag, beats, unit) in [(1, -1.0_f32, 0.0_f32), (0, 4.0, 0.0), (0, 3.0, 1.0)] {
-            synced[start + 16] = zone_flag;
+        for (beats, unit) in [(4.0_f32, 0.0_f32), (3.0, 1.0)] {
             synced[start + 17..start + 21].copy_from_slice(&beats.to_le_bytes());
             synced[start + 21..start + 25].copy_from_slice(&unit.to_le_bytes());
             let instrument =
@@ -361,6 +360,22 @@ fn saved_time_machine_speed_drives_playback_without_a_script_write() {
                     .any(|h| h.1 == ir::held_key("$ENGINE_PAR_SPEED_UNIT"))
             );
         }
+        // The Zone unit follows the tempo the zone's sample was recorded at.
+        synced[start + 16] = 1;
+        synced[start + 17..start + 21].copy_from_slice(&(-1.0_f32).to_le_bytes());
+        synced[start + 21..start + 25].copy_from_slice(&0.0_f32.to_le_bytes());
+        let instrument = kontra_format_kontakt::load_chunks(&path, synced, status).unwrap();
+        assert!(instrument.groups[group].held.contains(&(
+            -1,
+            ir::held_key("$ENGINE_PAR_SPEED_UNIT"),
+            22
+        )));
+        assert!(
+            !instrument
+                .diagnostics
+                .iter()
+                .any(|d| d.feature == "Time Machine saved speed unit")
+        );
         let mut stopped = bytes.clone();
         stopped[start + 7..start + 11].copy_from_slice(&0.0_f32.to_le_bytes());
         let instrument = kontra_format_kontakt::load_chunks(&path, stopped, status).unwrap();
@@ -372,6 +387,79 @@ fn saved_time_machine_speed_drives_playback_without_a_script_write() {
                 .any(|d| d.feature == "Time Machine saved speed ratio"
                     && d.impact == ir::Impact::Audible)
         );
+    }
+}
+
+/// Where a Time Machine voice stands in a ramp sample after each of `spans`,
+/// (tempo, frames) played in turn.
+fn synced_positions(
+    zone: &Zone,
+    store: &Store,
+    (mode, unit): (i32, i32),
+    spans: &[(f32, usize)],
+) -> Vec<f64> {
+    let mut plan = Plan::new(vec![zone.clone()], 8);
+    plan.groups[0].speed = Some(1.0);
+    plan.groups[0].held = vec![
+        (-1, ir::held_key("$ENGINE_PAR_SOURCE_MODE"), mode),
+        (-1, ir::held_key("$ENGINE_PAR_SPEED_UNIT"), unit),
+    ];
+    let mut engine = Engine::new(Arc::new(plan), store.client(), RATE);
+    let mut events = vec![note_on(0, 60, 1.0)];
+    let position = |&(tempo, frames): &(f32, usize)| {
+        engine.set_tempo(tempo);
+        let mut audio = vec![[0.0; 2]; frames];
+        engine.process(&mut audio, &std::mem::take(&mut events));
+        let tail = &audio[frames - 2_000..];
+        let level = tail.iter().map(|f| f64::from(f[0])).sum::<f64>() / tail.len() as f64;
+        (level - 0.05) / 0.9 * zone.region.end as f64
+    };
+    spans.iter().map(position).collect()
+}
+
+#[test]
+fn zone_speed_sync_plays_each_sample_from_its_own_tempo_to_the_hosts() {
+    let mut store = Store::new(StoreConfig::DEFAULT).expect("store");
+    let mut zone = ramp_zone(&mut store, "zone_sync", 0, 192_000);
+    zone.saved_tempo = Some(100.0);
+    // Time Machine 1 and 2.
+    for mode in [3, 6] {
+        let at = |zone: &Zone, unit, spans: &[(f32, usize)]| {
+            synced_positions(zone, &store, (mode, unit), spans)
+        };
+        let near = |a: f64, b: f64| (a - b).abs() < 2_500.0;
+        let free = at(&zone, 0, &[(100.0, 48_000)])[0];
+        let own = at(&zone, 22, &[(100.0, 48_000)])[0];
+        let double = at(&zone, 22, &[(200.0, 48_000)])[0];
+        let half = at(&zone, 22, &[(50.0, 48_000)])[0];
+        eprintln!("mode {mode}: free {free:.0}, own {own:.0}, double {double:.0}, half {half:.0}");
+        assert!(near(own, free), "the sample's own tempo plays as recorded");
+        assert!(near(double, 2.0 * free), "twice the tempo, twice the speed");
+        assert!(near(half, 0.5 * free), "half the tempo, half the speed");
+
+        // A held note follows a tempo change.
+        let held = at(&zone, 22, &[(100.0, 48_000), (200.0, 48_000)]);
+        assert!(near(held[1] - held[0], 96_000.0), "held: {held:?}");
+
+        // 192000 frames at 48 kHz are 4 s: 8 beats at 120, Kontakt's guess.
+        let mut unknown = zone.clone();
+        unknown.saved_tempo = None;
+        let guessed = at(&unknown, 22, &[(120.0, 48_000)])[0];
+        assert!(near(guessed, free), "no saved tempo: {guessed:.0}");
+    }
+}
+
+/// A sample's own rate sets how long it lasts, not the engine's.
+#[test]
+fn note_speed_sync_fits_samples_of_any_rate_to_the_same_note() {
+    let mut store = Store::new(StoreConfig::DEFAULT).expect("store");
+    let mut zone = ramp_zone(&mut store, "rate_sync", 0, 96_000);
+    // A whole note at 120 lasts 2 s, so half of the sample plays in 1 s.
+    for rate in [RATE, 44_100, 96_000] {
+        zone.sample_rate = rate;
+        let at = synced_positions(&zone, &store, (3, 5), &[(120.0, 48_000)])[0];
+        eprintln!("{rate} Hz: {at:.0} of 96000");
+        assert!((at - 47_000.0).abs() < 2_500.0, "{rate} Hz: {at:.0}");
     }
 }
 

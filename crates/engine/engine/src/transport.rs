@@ -61,6 +61,13 @@ impl Engine {
                         slot.voice.set_tempo_bpm(f64::from(bpm));
                     }
                 }
+                // Sounding notes whose speed is synced follow the new tempo.
+                for group in 0..self.extras.group_speed_unit.len() {
+                    let unit = self.extras.group_speed_unit.get(group);
+                    if unit.is_some_and(|&u| u >= 5) {
+                        self.refresh_group_voices(group);
+                    }
+                }
                 self.reschedule_tick_waits();
                 self.rearm_beat_timers();
             }

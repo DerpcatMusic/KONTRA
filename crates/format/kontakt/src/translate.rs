@@ -761,6 +761,13 @@ pub(crate) fn instrument(
             &mut notes,
         ) {
             translated.id = zone_id;
+            if g.speed.is_some()
+                && let Some(s) = out.samples.get(sample)
+                && let Some(tempo) =
+                    crate::source_pars::zone_tempo(&zone.0.private_data, s.frames, s.rate)
+            {
+                g.zone_tempos.push((zone_id, tempo));
+            }
             if !zone.0.private_data.is_empty() {
                 match zone.zone_envelopes() {
                     Ok(envs) => {

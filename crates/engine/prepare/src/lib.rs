@@ -1581,7 +1581,9 @@ fn zone(
     } else {
         (z.root, source.rate)
     };
-    build_zone(region, pitch, group_id, rules, z, 0.0, z.start_mod)
+    let mut out = build_zone(region, pitch, group_id, rules, z, 0.0, z.start_mod);
+    out.saved_tempo = group.zone_tempo(z.id).filter(|&t| t > 0.0);
+    out
 }
 
 fn register_switches(

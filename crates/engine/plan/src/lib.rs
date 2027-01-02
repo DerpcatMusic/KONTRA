@@ -1257,6 +1257,9 @@ pub struct Zone {
     pub tune: f64,
     /// The sample's own rate, for the step against the engine rate.
     pub sample_rate: u32,
+    /// The sample's own tempo ([`ir::Group::zone_tempos`]), above 0 when
+    /// known; read it with [`Zone::tempo`].
+    pub saved_tempo: Option<f32>,
     pub region: Region,
     /// Frames a [`ir::ParamAddr::SampleStart`] route may move the start either way.
     pub start_mod: u64,
@@ -1284,6 +1287,19 @@ impl Zone {
     #[must_use]
     pub fn release_group(&self) -> Option<u32> {
         self.release_group_plus_one.map(|g| u32::from(g.get()) - 1)
+    }
+
+    /// The sample's own tempo in quarter notes per minute: as saved, or else
+    /// estimated from the sample's length ([`zones::guess_bpm`]).
+    #[must_use]
+    pub fn tempo(&self) -> f64 {
+        self.saved_tempo.map_or_else(
+            || {
+                let guess = zones::guess_bpm(self.region.sample.frames(), self.sample_rate);
+                f64::from(guess) * 1e-3
+            },
+            f64::from,
+        )
     }
 
     /// Sets the shared release group; one past `u16::MAX - 1` is dropped.
@@ -1342,6 +1358,7 @@ impl Zone {
             keytrack: 1.0,
             tune: 0.0,
             sample_rate,
+            saved_tempo: None,
             region,
             start_mod: 0,
             gain: 1.0,
